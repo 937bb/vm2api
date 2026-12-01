@@ -1,36 +1,45 @@
+import type { JevScopeAccount } from '@/types/panel-routing'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 
-/** Gate order matches `evaluateProtocolIntercept`: cheap rules first, the model last. */
-export type StageId = 'distill' | 'hard-regex' | 'refusal' | 'jev'
-export type ViewKey = 'all' | StageId | 'pass'
+export type PreflightRule = 'distill' | 'hard-regex' | 'refusal'
+export type StageId = PreflightRule | 'jev'
+export type RiskView = 'preflight' | 'jev' | 'status'
 
-export const STAGES: { id: StageId; name: string; does: string }[] = [
+export const PREFLIGHT_RULES = [
   {
     id: 'distill',
     name: '蒸馏',
-    does: '收割模板、结构特征、题目指纹。命中即 403，并封 device。',
+    does: '识别收割模板、结构特征和题目指纹，命中不出站。',
   },
   {
     id: 'hard-regex',
     name: '硬正则',
-    does: '按类别正则扫用户正文。命中即 403，不 hop。',
+    does: '按类别和自定义正则拦截。系统提示词改写可在前置策略单独开关。',
   },
   {
     id: 'refusal',
-    name: '拒答缓存',
-    does: '上游拒过的正文、近似正文和被封的 device，直接 503。',
+    name: '拒答与封禁',
+    does: '配置拒答指纹、设备和会话封禁、禁用工具与上游拒答短语。',
   },
-  {
-    id: 'jev',
-    name: '决策模型',
-    does: '把正文交给安全模型逐题打分，低于阈值就拦。',
-  },
-]
+] as const
 
-export const VIEW_KEYS: ViewKey[] = ['all', ...STAGES.map((s) => s.id), 'pass']
+export function isPreflightRule(value: unknown): value is PreflightRule {
+  return PREFLIGHT_RULES.some((rule) => rule.id === value)
+}
 
-export function isViewKey(value: unknown): value is ViewKey {
-  return typeof value === 'string' && VIEW_KEYS.includes(value as ViewKey)
+export function riskSearch(search: Record<string, unknown>): {
+  view?: RiskView
+  rule?: PreflightRule
+} {
+  if (isPreflightRule(search.view))
+    return { view: 'preflight', rule: search.view }
+  if (search.view === 'preflight') {
+    return {
+      view: 'preflight',
+      rule: isPreflightRule(search.rule) ? search.rule : 'distill',
+    }
+  }
+  return { view: search.view === 'jev' ? 'jev' : 'status' }
 }
 
 export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
@@ -42,10 +51,50 @@ export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
     label: 'OpenAI 平台未接入',
     hint: 'GPT / Codex 请求，「OpenAI 平台」开关关闭',
   },
+  scope: {
+    label: '账号不在范围',
+    hint: '请求落到的槽位不在选中的平台和套餐里',
+  },
+  'scope-wait': {
+    label: '等待账号判定',
+    hint: '范围含这个平台或指定了账号，等到槽位确定后再判',
+  },
   unknown: {
     label: '未经关卡',
     hint: '鉴权、请求体等错误在关卡前结束，或升级前的旧日志',
   },
+}
+
+/** 风控的账号范围。一对是 `claude:max` / `gpt:plus` 这种平台+套餐。 */
+export type AccountScope = {
+  account_platform_plans: string[]
+  account_ids: string[]
+}
+
+export function scopeConfigured(scope: AccountScope) {
+  return scope.account_platform_plans.length > 0 || scope.account_ids.length > 0
+}
+
+/**
+ * 与后端 `jevAccountInScope` 同一套判断：平台+套餐和指定账号取并集，
+ * 全空 = 所有账号。面板用它实时算「当前范围命中几个槽位」。
+ */
+export function accountInScope(scope: AccountScope, account: JevScopeAccount) {
+  if (!scopeConfigured(scope)) return true
+  const ids = scope.account_ids.map((item) => item.trim().toLowerCase())
+  const id = (account.id || '').trim().toLowerCase()
+  const email = (account.email || '').trim().toLowerCase()
+  const name = (account.name || '').trim().toLowerCase()
+  if (
+    ids.some((want) => want && (want === id || want === email || want === name))
+  )
+    return true
+  const key = (account.scope_key || '').trim().toLowerCase()
+  return !!key && scope.account_platform_plans.includes(key)
+}
+
+export function scopeMatches(scope: AccountScope, accounts: JevScopeAccount[]) {
+  return accounts.filter((account) => accountInScope(scope, account))
 }
 
 /** `upstream` = passed every gate and the upstream refused it. */
@@ -64,7 +113,19 @@ export function feedKindOf(row: UsageLogRow): FeedKind {
 const REFUSAL_MATCH: Record<string, string> = {
   refusal_guard: '精确指纹',
   refusal_similar: '近似正文',
-  refusal_device: '封禁 device',
+  refusal_device: '设备或会话封禁',
+  refusal_session: '封禁会话',
+}
+
+const STAGE_TO_VIA: Record<string, string> = {
+  distill: 'distill-detect',
+  'hard-regex': 'hard-regex',
+  refusal: 'refusal-guard',
+  jev: 'jev',
+}
+
+export function stageViaFilter(stage: string): string | undefined {
+  return STAGE_TO_VIA[stage]
 }
 
 /** The part of the stored block message that says why: `nsfw: 关键词`. */

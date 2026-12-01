@@ -4,7 +4,6 @@ import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
 import type { LeaderboardScope, StatsDimension } from '@/types/panel-statistics'
 import { Activity, Clock, DollarSign, TrendingUp } from 'lucide-react'
 import { formatCurrency, formatDuration } from '@/lib/usage-format'
-import { cn } from '@/lib/utils'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { meQueryOptions } from '@/features/auth/queries'
@@ -16,20 +15,22 @@ import { BentoMetricCard } from './metric-card'
 import { usageOverviewQueryOptions } from './queries'
 import { StatisticsChartCard } from './statistics-chart-card'
 import { browserTimeZone, percentChange } from './stats-format'
+import { TenantUsage } from './tenant-usage'
 
 const ADMIN_DIMENSIONS: StatsDimension[] = ['user', 'key', 'model', 'vm']
-// user 角色只能看本人数据，后端对 user / vm 维度回 400。
-const USER_DIMENSIONS: StatsDimension[] = ['key', 'model']
+const USER_DIMENSIONS: StatsDimension[] = ['vm', 'key', 'model']
 
 const ADMIN_CARDS: { scope: LeaderboardScope; title: string }[] = [
   { scope: 'user', title: '用户排行' },
-  { scope: 'vm', title: '供应商排行' },
+  { scope: 'vm', title: '虚拟机排行' },
   { scope: 'model', title: '模型排行' },
 ]
 const USER_CARDS: { scope: LeaderboardScope; title: string }[] = [
+  { scope: 'vm', title: '可用 VM' },
   { scope: 'key', title: '密钥排行' },
   { scope: 'model', title: '模型排行' },
 ]
+const TENANT_SCOPE_LABELS = { vm: '可用 VM' } as const
 const CARD_ACCENTS = ['primary', 'purple', 'blue'] as const
 
 export function StatisticsPage() {
@@ -53,7 +54,8 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
   const boardScopes = cards.map((card) => card.scope)
   const [boardScope, setBoardScope] = useState<LeaderboardScope>(boardScopes[0])
   const boardRef = useRef<HTMLDivElement>(null)
-  const overview = useQuery(usageOverviewQueryOptions(tz)).data
+  const overviewQuery = useQuery(usageOverviewQueryOptions(tz))
+  const overview = overviewQuery.data
 
   const openBoard = (scope: LeaderboardScope) => {
     setBoardScope(scope)
@@ -72,18 +74,20 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
       <BentoGrid>
         <BentoMetricCard
           title='活跃 Session'
-          value={overview?.activeSessions ?? 0}
+          value={overview ? overview.activeSessions : null}
           formatter={(v) => Math.round(v).toLocaleString()}
           icon={Activity}
           accentColor='emerald'
           className='min-h-[120px]'
-          comparisons={[
-            { value: overview?.rpm ?? 0, label: 'RPM', isPercentage: false },
-          ]}
+          comparisons={
+            overview?.rpm == null
+              ? undefined
+              : [{ value: overview.rpm, label: 'RPM', isPercentage: false }]
+          }
         />
         <BentoMetricCard
           title='今日请求'
-          value={overview?.todayRequests ?? 0}
+          value={overview ? overview.todayRequests : null}
           formatter={(v) => Math.round(v).toLocaleString()}
           icon={TrendingUp}
           accentColor='blue'
@@ -93,8 +97,8 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
           )}
         />
         <BentoMetricCard
-          title='今日消费'
-          value={overview?.todayCost ?? 0}
+          title='今日消费 · 官方价'
+          value={overview ? overview.todayCost : null}
           formatter={(v) => formatCurrency(v)}
           icon={DollarSign}
           accentColor='amber'
@@ -105,28 +109,26 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
         />
         <BentoMetricCard
           title='平均响应时间'
-          value={overview?.todayAvgDurationMs ?? 0}
+          value={overview?.todayAvgDurationMs ?? null}
           formatter={(v) => formatDuration(Math.round(v))}
           icon={Clock}
           accentColor='purple'
           className='min-h-[120px]'
-          // 响应时间变短是好事：取反让下降显示为绿色上箭头（与 hub 一致）。
-          comparisons={vsYesterday(
-            durationChange == null ? null : -durationChange
-          )}
+          // 响应时间变短是好事：保留下降箭头，只把颜色反过来。
+          comparisons={vsYesterday(durationChange)}
+          invertSentiment
         />
       </BentoGrid>
 
-      <StatisticsChartCard dimensions={dimensions} tz={tz} />
+      {isUser ? <TenantUsage tz={tz} /> : null}
 
-      <div
-        className={cn(
-          'grid grid-cols-1 gap-6 sm:grid-cols-2',
-          isUser
-            ? 'lg:grid-cols-[1fr_1fr_280px]'
-            : 'lg:grid-cols-[1fr_1fr_1fr_280px]'
-        )}
-      >
+      <StatisticsChartCard
+        dimensions={dimensions}
+        dimensionLabels={isUser ? TENANT_SCOPE_LABELS : undefined}
+        tz={tz}
+      />
+
+      <div className='grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_1fr_280px]'>
         {cards.map((card, index) => (
           <LeaderboardCard
             key={card.scope}
@@ -146,6 +148,8 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
           tz={tz}
           scope={boardScope}
           onScopeChange={setBoardScope}
+          scopeLabels={isUser ? TENANT_SCOPE_LABELS : undefined}
+          entryLimit={isUser ? 100 : undefined}
         />
       </div>
     </div>

@@ -1,6 +1,6 @@
 /**
- * Download linux amd64 kin-kernel, cli-node, cc-node, and kin-kernel-crag from one GitHub Release.
- * Callers install both and sync slots; this module only fetches bytes.
+ * Fetch amd64 runtime assets from vm2api application or CRAG component releases.
+ * Callers verify and install the assets, then sync slots.
  * Redirects stay on GitHub hosts so a release payload cannot point the
  * control plane at an internal URL.
  */
@@ -11,6 +11,25 @@ export const KERNEL_RELEASE_ASSET = 'kin-kernel'
 export const CLI_NODE_RELEASE_ASSET = 'cli-node'
 export const CC_NODE_RELEASE_ASSET = 'cc-node'
 export const KERNEL_CRAG_RELEASE_ASSET = 'kin-kernel-crag'
+export const CRAG_V2_RELEASE_ASSET = 'crag-v2-licensed-amd64.tar.gz'
+export const MAX_CRAG_V2_DOWNLOAD_BYTES = 512 * 1024 * 1024
+const CRAG_PAYLOAD_TAG_PATTERN = 'payload-\\d{4}\\.\\d{2}\\.\\d{2}-crag-(\\d+\\.\\d+\\.\\d+)(-legacy)?'
+const CRAG_PAYLOAD_TAG = new RegExp(`^${CRAG_PAYLOAD_TAG_PATTERN}$`)
+export const isCragPayloadTag = (tag) => typeof tag === 'string' && CRAG_PAYLOAD_TAG.test(tag)
+const GEMINI_PAYLOAD_TAG_PATTERN = 'payload-\\d{4}\\.\\d{2}\\.\\d{2}-gemini-(\\d+\\.\\d+\\.\\d+(?:-rc\\.\\d+)?)'
+const GEMINI_PAYLOAD_TAG = new RegExp(`^${GEMINI_PAYLOAD_TAG_PATTERN}$`)
+export const isGeminiPayloadTag = (tag) => typeof tag === 'string' && GEMINI_PAYLOAD_TAG.test(tag)
+export const geminiPayloadVersion = (tag) => (typeof tag === 'string' ? GEMINI_PAYLOAD_TAG.exec(tag)?.[1] || '' : '')
+export const GEMINI_REQUIRED_ASSETS = Object.freeze([
+  'craggemini',
+  'craggemini.payload.enc',
+  'libagy_bridge.so',
+  'crag-license-public.pem',
+  'manifest.json',
+])
+const CRAG_RELEASES_PAGE_SIZE = 30
+const CRAG_RELEASES_MAX_PAGES = 10
+const KERNEL_VERSION_LIST_MAX_PAGES = 3
 export const MAX_KERNEL_DOWNLOAD_BYTES = 32 * 1024 * 1024
 export const MAX_CLI_NODE_DOWNLOAD_BYTES = 64 * 1024 * 1024
 export const MAX_CC_NODE_DOWNLOAD_BYTES = MAX_CLI_NODE_DOWNLOAD_BYTES
@@ -18,6 +37,7 @@ export const MAX_CRAG_DOWNLOAD_BYTES = MAX_KERNEL_DOWNLOAD_BYTES
 
 const META_TIMEOUT_MS = 8000
 const DOWNLOAD_TIMEOUT_MS = 60_000
+const CRAG_DOWNLOAD_TIMEOUT_MS = 10 * 60_000
 const MAX_REDIRECTS = 3
 function coded(code, message) {
   const error = new Error(message)
@@ -51,22 +71,29 @@ export function kernelReleaseHttpStatus(code) {
   return 502
 }
 
-export function isAllowedKernelUrl(raw, { redirect = false } = {}) {
+export function isAllowedKernelUrl(raw, { redirect = false, crag = false } = {}) {
   let url
   try {
     url = new URL(String(raw || ''))
   } catch {
     return false
   }
-  if (url.protocol !== 'https:' || url.username || url.password) return false
+  if (url.protocol !== 'https:' || url.username || url.password || url.port) return false
   if (url.hostname === 'api.github.com') {
     return new RegExp(`^/repos/${GITHUB_REPO}/releases/(?:latest|tags/v\\d+\\.\\d+\\.\\d+|assets/\\d+)$`).test(
       url.pathname,
     )
   }
   if (url.hostname === 'github.com') {
+    if (
+      crag &&
+      new RegExp(
+        `^/${GITHUB_REPO}/releases/download/${CRAG_PAYLOAD_TAG_PATTERN}/crag-v2-licensed-amd64\\.tar\\.gz$`,
+      ).test(url.pathname)
+    )
+      return true
     return new RegExp(
-      `^/${GITHUB_REPO}/releases/download/v\\d+\\.\\d+\\.\\d+/(?:${KERNEL_RELEASE_ASSET}|${CLI_NODE_RELEASE_ASSET}|${CC_NODE_RELEASE_ASSET}|${KERNEL_CRAG_RELEASE_ASSET})$`,
+      `^/${GITHUB_REPO}/releases/download/v\\d+\\.\\d+\\.\\d+/(?:${KERNEL_RELEASE_ASSET}|${CLI_NODE_RELEASE_ASSET}|${CC_NODE_RELEASE_ASSET}|${KERNEL_CRAG_RELEASE_ASSET}|crag-v2-licensed-amd64\\.tar\\.gz)$`,
     ).test(url.pathname)
   }
   return (
@@ -87,7 +114,19 @@ export function selectReleaseAsset(payload, { name, maxBytes, missingCode, tooLa
   }
   const apiUrl = typeof asset.url === 'string' ? asset.url : ''
   const browserUrl = typeof asset.browser_download_url === 'string' ? asset.browser_download_url : ''
-  const url = isAllowedKernelUrl(apiUrl) ? apiUrl : isAllowedKernelUrl(browserUrl) ? browserUrl : ''
+  const scope = { crag: name === CRAG_V2_RELEASE_ASSET }
+  // A component download must belong to the exact published tag, not just the same version.
+  const expected =
+    scope.crag && isCragPayloadTag(payload.payload_tag)
+      ? `https://github.com/${GITHUB_REPO}/releases/download/${payload.payload_tag}/${name}`
+      : ''
+  const candidates = scope.crag ? [browserUrl, apiUrl] : [apiUrl, browserUrl]
+  const url =
+    expected && browserUrl !== ''
+      ? browserUrl === expected
+        ? browserUrl
+        : undefined
+      : candidates.find((candidate) => isAllowedKernelUrl(candidate, scope))
   if (!url)
     return {
       ok: false,
@@ -182,26 +221,26 @@ async function readCappedBody(res, maxBytes, label) {
   return Buffer.concat(chunks, total)
 }
 
-async function fetchReleaseBytes(startUrl, fetchImpl, maxBytes, label) {
+export async function openKernelReleaseAsset(startUrl, fetchImpl = globalThis.fetch, label = KERNEL_RELEASE_ASSET) {
   let current = startUrl
-  let headers = githubApiHeaders('application/octet-stream')
+  const publicHeaders = { Accept: 'application/octet-stream', 'User-Agent': 'vm2api-release-check' }
+  let headers = { ...publicHeaders }
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    if (!isAllowedKernelUrl(current, { redirect: hop > 0 })) {
+    if (!isAllowedKernelUrl(current, { redirect: hop > 0, crag: label === CRAG_V2_RELEASE_ASSET })) {
       throw coded('kernel_redirect_blocked', 'GitHub 跳转到了不允许的地址')
     }
+    if (hop === 0 && new URL(current).hostname === 'api.github.com')
+      headers = githubApiHeaders('application/octet-stream')
     const res = await fetchImpl(current, {
       headers,
       redirect: 'manual',
-      signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
+      signal: AbortSignal.timeout(label === CRAG_V2_RELEASE_ASSET ? CRAG_DOWNLOAD_TIMEOUT_MS : DOWNLOAD_TIMEOUT_MS),
     })
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location')
       if (!loc) throw coded('kernel_download_failed', 'GitHub 下载缺少跳转地址')
       current = new URL(loc, current).href
-      headers = {
-        Accept: 'application/octet-stream',
-        'User-Agent': 'vm2api-release-check',
-      }
+      headers = publicHeaders
       continue
     }
     if (!res.ok) {
@@ -215,9 +254,147 @@ async function fetchReleaseBytes(startUrl, fetchImpl, maxBytes, label) {
               : 'kernel_download_failed'
       throw coded(code, `GitHub ${label} 下载失败 (${res.status})`)
     }
-    return readCappedBody(res, maxBytes, label)
+    return res
   }
   throw coded('kernel_redirect_blocked', 'GitHub 下载跳转过多')
+}
+
+async function fetchReleaseBytes(startUrl, fetchImpl, maxBytes, label) {
+  return readCappedBody(await openKernelReleaseAsset(startUrl, fetchImpl, label), maxBytes, label)
+}
+
+async function fetchReleaseJson(url, fetchImpl, maxBytes = 1024 * 1024) {
+  const res = await fetchImpl(url, {
+    headers: githubApiHeaders(),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(META_TIMEOUT_MS),
+  })
+  if (res.status !== 200) throw coded(`github_http_${res.status}`, `GitHub Release 查询失败 (${res.status})`)
+  try {
+    return JSON.parse((await readCappedBody(res, maxBytes, 'metadata')).toString('utf8'))
+  } catch (error) {
+    if (error.code) throw error
+    throw coded('github_bad_json', 'GitHub Release 响应不是 JSON')
+  }
+}
+
+async function* kernelReleasePages(fetchImpl, maxPages) {
+  const releasesUrl = `https://api.github.com/repos/${GITHUB_REPO}/releases`
+  for (let page = 1; page <= maxPages; page++) {
+    const rows = await fetchReleaseJson(
+      `${releasesUrl}?per_page=${CRAG_RELEASES_PAGE_SIZE}&page=${page}`,
+      fetchImpl,
+      4 * 1024 * 1024,
+    )
+    if (!Array.isArray(rows)) throw coded('github_bad_json', 'GitHub Release 列表格式无效')
+    yield rows
+    if (rows.length < CRAG_RELEASES_PAGE_SIZE) return
+  }
+}
+
+export function selectCragV2Asset(payload) {
+  return selectReleaseAsset(payload, {
+    name: CRAG_V2_RELEASE_ASSET,
+    maxBytes: MAX_CRAG_V2_DOWNLOAD_BYTES,
+    missingCode: 'crag_v2_asset_missing',
+    tooLargeCode: 'crag_v2_too_large',
+  })
+}
+
+function hasUniqueAssets(row, specs) {
+  return specs.every((spec) => spec.ok && row.assets.filter((asset) => asset?.name === spec.asset).length === 1)
+}
+
+function hasValidGeminiReleaseAssets(row, tag) {
+  return GEMINI_REQUIRED_ASSETS.every((name) => {
+    const matches = row.assets.filter((asset) => asset?.name === name)
+    if (matches.length !== 1) return false
+    const asset = matches[0]
+    const size = Number(asset.size)
+    if (Number.isFinite(size) && size > MAX_CRAG_V2_DOWNLOAD_BYTES) return false
+    const expected = `https://github.com/${GITHUB_REPO}/releases/download/${tag}/${name}`
+    const browserUrl = typeof asset.browser_download_url === 'string' ? asset.browser_download_url : ''
+    const apiUrl = typeof asset.url === 'string' ? asset.url : ''
+    if (browserUrl) return browserUrl === expected
+    return isAllowedKernelUrl(apiUrl)
+  })
+}
+
+export async function listKernelReleaseVersions({ fetchImpl = globalThis.fetch } = {}) {
+  const versions = { 'cli-node': new Set(), crag: new Set(), craggemini: new Set() }
+  for await (const rows of kernelReleasePages(fetchImpl, KERNEL_VERSION_LIST_MAX_PAGES)) {
+    for (const row of rows) {
+      if (row?.draft !== false || !Array.isArray(row.assets)) continue
+      const component = CRAG_PAYLOAD_TAG.exec(row.tag_name || '')
+      if (component) {
+        if (component[2]) continue
+        const tag = `v${component[1]}`
+        const release = { ...row, tag_name: tag, payload_tag: row.tag_name }
+        if (hasUniqueAssets(release, [selectCragV2Asset(release)])) versions.crag.add(row.tag_name)
+      } else if (isGeminiPayloadTag(row.tag_name || '')) {
+        if (hasValidGeminiReleaseAssets(row, row.tag_name)) versions.craggemini.add(row.tag_name)
+      } else if (
+        row.prerelease === false &&
+        isReleaseTag(row.tag_name) &&
+        hasUniqueAssets(row, [selectKernelAsset(row), selectCliNodeAsset(row)])
+      ) {
+        versions['cli-node'].add(row.tag_name)
+      }
+    }
+  }
+  return {
+    'cli-node': [...versions['cli-node']],
+    crag: [...versions.crag],
+    craggemini: [...versions.craggemini],
+  }
+}
+
+async function fetchCragPayloadRelease(version, fetchImpl) {
+  // CRAG source is private. Only published component payloads are the public distribution channel.
+  let incomplete
+  for await (const rows of kernelReleasePages(fetchImpl, CRAG_RELEASES_MAX_PAGES)) {
+    for (const row of rows) {
+      const match = CRAG_PAYLOAD_TAG.exec(row?.tag_name || '')
+      if (!match || match[2] || row.draft !== false) continue
+      const tag = `v${match[1]}`
+      if (version && version !== tag) continue
+      const release = { ...row, tag_name: tag, payload_tag: row.tag_name }
+      if (hasUniqueAssets(release, [selectCragV2Asset(release)])) return release
+      incomplete ||= release
+    }
+  }
+  if (incomplete) return incomplete
+  throw coded('github_http_404', `vm2api 没有发布对应的 CRAG 载荷${version ? ` (${version})` : ''}`)
+}
+
+export async function fetchKernelReleaseMetadata({
+  tag = '',
+  kernel = 'cli-node',
+  cragReleaseTag = '',
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const requested = String(tag || '').trim()
+  const configured = kernel === 'crag' ? String(cragReleaseTag || '').trim() : ''
+  const trimmed = requested || configured
+  if (!fetchImpl) throw coded('fetch_unavailable', 'fetch unavailable')
+  const releasesUrl = `https://api.github.com/repos/${GITHUB_REPO}/releases`
+  if (kernel === 'crag' && isCragPayloadTag(trimmed)) {
+    const row = await fetchReleaseJson(`${releasesUrl}/tags/${trimmed}`, fetchImpl, 4 * 1024 * 1024)
+    if (row?.tag_name !== trimmed || row.draft !== false)
+      throw coded('github_http_404', `vm2api 没有发布对应的 CRAG 载荷 (${trimmed})`)
+    return { ...row, tag_name: `v${CRAG_PAYLOAD_TAG.exec(trimmed)[1]}`, payload_tag: trimmed }
+  }
+  const normalized = trimmed ? normalizeTag(trimmed) : ''
+  if (trimmed && (!normalized || !isReleaseTag(normalized)))
+    throw coded(
+      'kernel_tag_invalid',
+      kernel === 'crag' ? '请选择有效的 CRAG 版本或完整载荷标签' : 'Release tag 必须是 vX.Y.Z',
+    )
+  if (kernel === 'crag') return fetchCragPayloadRelease(normalized, fetchImpl)
+  const payload = await fetchReleaseJson(`${releasesUrl}/${normalized ? `tags/${normalized}` : 'latest'}`, fetchImpl)
+  if (!isReleaseTag(payload?.tag_name) || (normalized && payload.tag_name !== normalized))
+    throw coded('kernel_tag_invalid', 'GitHub Release 版本号不匹配')
+  return payload
 }
 
 export async function downloadReleaseKernel({ tag = '', fetchImpl = globalThis.fetch } = {}) {

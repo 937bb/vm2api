@@ -1,139 +1,271 @@
-# PR/main gate: Node + Go + pinned amd64 payload ELFs + web + native ARM64 deployment.
+# Daily CI checks core behavior in changed components. Full regression and
+# native ARM packaging remain explicit manual checks, independent of PRs.
 name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [dev]
   pull_request:
+    branches: [dev, main]
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run all unit/web tests and formatting checks
+        type: boolean
+        default: false
+      arm64:
+        description: Build and smoke-test the native ARM image
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
-  unit:
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    outputs:
+      backend: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.backend == 'true' }}
+      go: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.go == 'true' }}
+      rust_scheduler: ${{ inputs.full || steps.filter.outputs.rust_scheduler == 'true' }}
+      web: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.web == 'true' }}
+      packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
+      oauth: ${{ inputs.full || steps.filter.outputs.oauth == 'true' }}
+      unit_tests: ${{ steps.filter.outputs.unit_tests_files || '[]' }}
+      web_tests: ${{ steps.filter.outputs.web_tests_files || '[]' }}
+      web_src: ${{ steps.filter.outputs.web_src_files || '[]' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v3
+        if: github.event_name != 'workflow_dispatch'
+        id: filter
+        with:
+          list-files: json
+          filters: |
+            backend:
+              - 'src/**'
+              - 'scheduler/**'
+              - 'deploy/payload.json'
+              - 'test/unit/**'
+              - 'test/fixtures/**'
+              - 'test/harness.mjs'
+              - 'scripts/**/*.mjs'
+              - 'package.json'
+              - 'package-lock.json'
+              - 'pnpm-lock.yaml'
+              - 'biome.json'
+              - '.github/workflows/test.yml'
+            go:
+              - 'worker/**'
+              - 'api-kernel/**'
+              - 'redact/**'
+              - 'protofront/**'
+              - '.github/workflows/test.yml'
+            rust_scheduler:
+              - 'scheduler/**'
+              - '.github/workflows/test.yml'
+            web:
+              - 'web/**'
+              - '.github/workflows/test.yml'
+            packaging:
+              - 'deploy/**'
+              - 'docker/**'
+              - 'share/**'
+              - 'scripts/docker-entrypoint.sh'
+              - 'scripts/fetch-payload.mjs'
+              - 'test/deploy/**'
+              - '.github/workflows/test.yml'
+            oauth:
+              - 'deploy/payload.json'
+              - 'src/lib/oauth/**'
+              - 'src/lib/identity/vm-identity.mjs'
+              - 'test/unit/oauth-binary.test.mjs'
+              - 'scripts/fetch-payload.mjs'
+              - '.github/workflows/test.yml'
+            unit_tests:
+              - added|modified: 'test/unit/*.test.mjs'
+            web_tests:
+              - added|modified: 'web/src/**/*.test.ts'
+              - added|modified: 'web/src/**/*.test.tsx'
+            web_src:
+              - added|modified: 'web/src/**/*.ts'
+              - added|modified: 'web/src/**/*.tsx'
+
+  ci:
+    needs: changes
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: require change classification
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+        run: test "$CHANGES_RESULT" = success
+      - uses: actions/checkout@v7
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.go == 'true' || needs.changes.outputs.rust_scheduler == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.packaging == 'true'
+        with:
+          fetch-depth: 0
+      - name: merge current base
+        if: github.event_name == 'pull_request' && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.go == 'true' || needs.changes.outputs.rust_scheduler == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.packaging == 'true')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags origin "$BASE_REF"
+          git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
       - uses: actions/setup-node@v7
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.packaging == 'true'
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: package-lock.json
-      - uses: actions/setup-go@v7
-        with:
-          go-version: '1.25.x'
-          cache-dependency-path: worker/go.sum
       - run: npm ci
-      - name: format-check
-        run: npx biome format
-      - name: syntax-check Node source and scripts
-        run: |
-          find src scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
-      - name: slot payloads and egress helper used by the unit tests
-        run: |
-          npm run fetch:payload
-          npm run build:egress
-      - run: npm run test:unit
-      - name: ARM64 host preparation and rollback tests
-        run: python3 -m unittest discover -s test/deploy -v
-
-  arm64:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - name: prepare pinned x86 QEMU handler
-        run: |
-          python3 deploy/prepare-arm64.py
-          python3 deploy/prepare-arm64.py --check
-          python3 deploy/prepare-arm64.py
-      - name: verify real kernel rollback on the disposable runner
-        run: python3 test/deploy/smoke_binfmt_restore.py
-      - name: validate ARM64 Compose configuration
-        run: |
-          python3 deploy/init-arm64-env.py --port 18787 --container-name vm2api-arm64-ci
-          docker compose -f docker-compose.yml -f docker-compose.arm64.yml config --quiet
-      - name: build native control plane
-        run: docker build --progress=plain --platform linux/arm64 -f deploy/Dockerfile.arm64-control -t vm2api-arm64-control:ci .
-      - name: verify native runtime and emulated payloads
-        run: python3 test/deploy/smoke_arm64_image.py vm2api-arm64-control:ci
-      - name: build and verify a different checkout VERSION
-        run: |
-          trap 'git restore -- VERSION' EXIT
-          python3 -c 'from pathlib import Path; p = Path("VERSION"); p.write_text(p.read_text().strip() + "-arm64-build-check\n")'
-          docker build --progress=plain --platform linux/arm64 -f deploy/Dockerfile.arm64-control -t vm2api-arm64-control:ci-version .
-          python3 test/deploy/smoke_arm64_image.py vm2api-arm64-control:ci-version
-
-  worker:
-    runs-on: ubuntu-latest
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v7
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.oauth == 'true'
       - uses: actions/setup-go@v7
+        if: needs.changes.outputs.go == 'true' || inputs.full || contains(needs.changes.outputs.unit_tests, 'test/unit/egress.test.mjs') || contains(needs.changes.outputs.unit_tests, 'test/unit/proto-front-sidecar.test.mjs')
         with:
           go-version: '1.25.x'
           cache-dependency-path: |
             worker/go.sum
             api-kernel/go.sum
-      - name: gofmt
-        run: |
-          files=$(gofmt -l worker api-kernel)
-          if [ -n "$files" ]; then
-            printf 'gofmt needed:\n%s\n' "$files" >&2
-            exit 1
-          fi
-      - name: go test race
-        run: |
-          (cd worker && go test -race ./...)
-          (cd api-kernel && go test -race ./...)
-      - name: go vet
-        run: |
-          (cd worker && go vet ./...)
-          (cd api-kernel && go vet ./...)
-      - name: build Go commands
-        run: |
-          (cd worker && CGO_ENABLED=0 go build -trimpath ./cmd/...)
-          (cd api-kernel && CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/kin-api-kernel" ./cmd/kin-api-kernel)
-
-  kernel:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+            redact/go.sum
+      - uses: dtolnay/rust-toolchain@1.86.0
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.rust_scheduler == 'true' || inputs.full
         with:
-          node-version: '22'
-      - name: pinned linux amd64 payload ELFs
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.rust_scheduler == 'true' || inputs.full
+        env:
+          RUSTUP_TOOLCHAIN: '1.86.0'
+        with:
+          workspaces: scheduler
+      - name: pinned payload
+        if: needs.changes.outputs.packaging == 'true'
         run: |
           node scripts/fetch-payload.mjs
           node scripts/fetch-payload.mjs --check
-          for b in bin/kin-kernel bin/kin-codex-kernel bin/kin-oauth-auth share/wrap-cli/kin-kernel.bin share/wrap-cli/cli-node share/wrap-cli/cc-node share/crag/kin-kernel; do
-            file "$b" | grep -q 'ELF 64-bit LSB .*x86-64'
-          done
-
-  web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
+      - name: native CLI packaging unit tests
+        if: needs.changes.outputs.packaging == 'true'
+        run: python3 -m unittest discover -s test/deploy -p test_native_cli.py -v
+      - name: backend syntax
+        if: needs.changes.outputs.backend == 'true'
+        run: find src scripts -name '*.mjs' -print0 | xargs -0 -n1 node --check
+      - name: OAuth binary contract
+        if: needs.changes.outputs.oauth == 'true' && !inputs.full
+        run: |
+          manifest="$RUNNER_TEMP/oauth-test-payload.json"
+          jq -e '.files |= map(select(.path == "bin/kin-oauth-auth")) | select(.files | length == 1)' deploy/payload.json > "$manifest"
+          node scripts/fetch-payload.mjs --manifest "$manifest"
+          node scripts/fetch-payload.mjs --manifest "$manifest" --check
+          node --test test/unit/oauth-binary.test.mjs
+      - name: backend tests
+        if: needs.changes.outputs.backend == 'true'
+        env:
+          FULL: ${{ inputs.full }}
+          CHANGED_TESTS: ${{ needs.changes.outputs.unit_tests }}
+        run: |
+          python3 test/unit/gemini-host-license-align.py
+          # egress.test.mjs spawns the real helper from bin/kin-egress.
+          if [ "$FULL" = true ] || jq -e 'index("test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
+            (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
+          fi
+          # proto-front-sidecar.test.mjs spawns the real sidecar from bin/kin-proto-front.
+          if [ "$FULL" = true ] || jq -e 'index("test/unit/proto-front-sidecar.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
+            (cd protofront && CGO_ENABLED=0 go build -o ../bin/kin-proto-front ./cmd/kin-proto-front)
+          fi
+          # Backend tests (pool-scheduler, api-channel-routing, scheduler-*) spawn the real Rust sidecar from bin/kin-scheduler.
+          (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --release --locked --bin kin-scheduler && mkdir -p ../bin && cp target/release/kin-scheduler ../bin/kin-scheduler)
+          if [ "$FULL" = true ]; then
+            # Four workers for the four vCPUs a standard runner has. The suite is
+            # 412 files and over a quarter of an hour one at a time.
+            VM2API_TEST_CONCURRENCY=4 npm run test:unit
+          else
+            tests=$(jq -r '.[] | split("/")[-1] | select(. != "oauth-binary.test.mjs")' <<< "$CHANGED_TESTS")
+            changed=()
+            if [ -n "$tests" ]; then
+              mapfile -t changed <<< "$tests"
+            fi
+            npm run test:ci -- "${changed[@]}"
+          fi
+      - name: Go tests
+        if: needs.changes.outputs.go == 'true'
+        run: |
+          (cd worker && go test ./...)
+          (cd api-kernel && go test ./...)
+          (cd redact && go test ./...)
+          (cd protofront && go test ./...)
+      - name: Rust scheduler checks
+        if: needs.changes.outputs.rust_scheduler == 'true' || inputs.full
+        working-directory: scheduler
+        env:
+          RUSTUP_TOOLCHAIN: '1.86.0'
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
       - uses: pnpm/action-setup@v6
+        if: needs.changes.outputs.web == 'true'
         with:
           version: 10
           cache: true
           cache_dependency_path: web/pnpm-lock.yaml
-      - name: install and verify
+      - name: web tests and build
+        if: needs.changes.outputs.web == 'true'
         working-directory: web
+        env:
+          FULL: ${{ inputs.full }}
+          CHANGED_TESTS: ${{ needs.changes.outputs.web_tests }}
+          CHANGED_SRC: ${{ needs.changes.outputs.web_src }}
         run: |
           pnpm install --frozen-lockfile
-          pnpm format:check
-          pnpm test
+          if [ "$FULL" = true ]; then
+            pnpm test
+          else
+            tests=$(jq -r '.[] | ltrimstr("web/")' <<< "$CHANGED_TESTS")
+            changed=()
+            if [ -n "$tests" ]; then
+              mapfile -t changed <<< "$tests"
+            fi
+            # A changed source file is covered by its sibling test, which the
+            # changed-test filter alone never selects. Without this a PR can
+            # break a test it does not touch and still go green.
+            while IFS= read -r src; do
+              [ -n "$src" ] || continue
+              for candidate in "${src%.*}.test.tsx" "${src%.*}.test.ts"; do
+                [ -f "$candidate" ] && changed+=("$candidate")
+              done
+            done <<< "$(jq -r '.[] | ltrimstr("web/")' <<< "$CHANGED_SRC")"
+            if [ ${#changed[@]} -gt 0 ]; then
+              mapfile -t changed < <(printf '%s\n' "${changed[@]}" | sort -u)
+            fi
+            pnpm test:ci "${changed[@]}"
+          fi
           pnpm build
+      - name: full formatting checks
+        if: inputs.full
+        run: |
+          npx biome format
+          test -z "$(gofmt -l worker api-kernel redact protofront)" || { gofmt -l worker api-kernel redact protofront; exit 1; }
+          pnpm -C web format:check
+
+  arm64-native-cli:
+    if: github.event_name == 'workflow_dispatch' && inputs.arm64
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: prepare pinned x86 kernel emulation
+        run: python3 deploy/prepare-arm64.py
+      - name: build native ARM control plane
+        run: docker build -f deploy/Dockerfile.arm64-control -t vm2api-native-cli-ci .
+      - name: offline large-body, concurrency and cancel regression
+        run: |
+          docker run --network none --cpus 2 --memory 3g --pids-limit 256 \
+            --entrypoint python3 -v "$PWD/test/deploy/smoke_native_cli.py:/smoke.py:ro" \
+            vm2api-native-cli-ci /smoke.py

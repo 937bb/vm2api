@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
+import { materializeWrapCli } from '../../src/lib/vm/wrap-cli-runtime.mjs'
+import { getVm, markKernelRestartPending } from '../../src/lib/vm/vm-registry.mjs'
 
 const prevKernelBin = process.env.KIN_KERNEL_BIN
 
@@ -214,12 +216,14 @@ function releaseFetch(
   }
 }
 
-function panelFor(project, { readBody, readRawBody, fetchImpl } = {}) {
+function panelFor(project, { readBody, readRawBody, fetchImpl, refreshClusterSlotPayloads, restartRustKernel } = {}) {
   const response = {}
   const handlePanel = createPanelHandler({
     cfg: { paths: { project } },
     routingConfig: {},
     fetchImpl,
+    refreshClusterSlotPayloads,
+    restartRustKernel,
     requireAuth(req) {
       req.apiKeyKind = 'master'
       req.panelRole = 'admin'
@@ -234,6 +238,48 @@ function panelFor(project, { readBody, readRawBody, fetchImpl } = {}) {
     readRawBody,
   })
   return { response, handlePanel }
+}
+
+for (const scenario of ['check', 'success', 'failure', 'throw', 'stopped']) {
+  test(`unchanged wrap payload reconciles persisted restart pending (${scenario})`, async (t) => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-pending-sync-'))
+    t.after(() => fs.rmSync(project, { recursive: true, force: true }))
+    seedWrapTemplate(project)
+    const vm = {
+      id: 'pending-slot',
+      status: scenario === 'stopped' ? 'stopped' : 'running',
+      inference_engine: 'rust',
+      proxy: { id: 'px-local', kind: 'local' },
+    }
+    fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+    fs.writeFileSync(path.join(project, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+    assert.equal(materializeWrapCli(project, vm).ok, true)
+    markKernelRestartPending(project, vm.id, 'legacy_telemetry_stop_failed')
+    let restarts = 0
+    const { response, handlePanel } = panelFor(project, {
+      readBody: async () => ({ ids: [vm.id], restart: scenario !== 'check' }),
+      restartRustKernel: async (exec) => {
+        restarts++
+        assert.equal(exec.vm.kernel_restart_pending, 'legacy_telemetry_stop_failed')
+        if (scenario === 'throw') throw new Error('fixture restart failure')
+        return scenario === 'failure' ? { ok: false, reason: 'fixture_restart_failed' } : { ok: true }
+      },
+    })
+    await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/sync'))
+    const failed = scenario === 'failure' || scenario === 'throw'
+    assert.equal(response.status, failed ? 400 : 200, JSON.stringify(response.body))
+    assert.equal(response.body.data.items[0].kernel_changed, true)
+    assert.equal(restarts, scenario === 'check' || scenario === 'stopped' ? 0 : 1)
+    const pending = getVm(project, vm.id).kernel_restart_pending
+    if (scenario === 'success') {
+      assert.equal(pending, undefined)
+      await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/sync'))
+      assert.equal(response.body.data.items[0].kernel_changed, false)
+      assert.equal(restarts, 1)
+    } else {
+      assert.ok(pending, 'a check, failed restart or stopped slot must retain the pending state')
+    }
+  })
 }
 
 test('github kernel release replaces host kernel and syncs stopped slots', async () => {
@@ -293,6 +339,128 @@ test('github kernel release does not write a non-ELF payload', async () => {
     assert.equal(response.status, 400)
     assert.equal(response.body.error.code, 'kernel_not_elf')
     assert.equal(fs.existsSync(path.join(project, 'bin', 'kin-kernel')), false)
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('wrap sync refreshes a cluster slot with the same kernel payload', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-cluster-sync-'))
+  const seen = []
+  try {
+    seedWrapTemplate(project)
+    fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+    fs.writeFileSync(
+      path.join(project, 'vms', 'local-slot.json'),
+      JSON.stringify({ id: 'local-slot', name: 'local', status: 'stopped' }),
+    )
+    fs.writeFileSync(
+      path.join(project, 'vms', 'node-slot.json'),
+      JSON.stringify({ id: 'node-slot', name: 'node', status: 'stopped', node_id: 'node-a', kernel: 'ubuntu-24.04' }),
+    )
+    const { response, handlePanel } = panelFor(project, {
+      refreshClusterSlotPayloads: async (_root, vms) => {
+        seen.push(vms.map((vm) => vm.id))
+        return {
+          ok: true,
+          changed: true,
+          total: vms.length,
+          ok_count: vms.length,
+          failed_count: 0,
+          changed_count: vms.length,
+          items: vms.map((vm) => ({
+            id: vm.id,
+            node_id: vm.node_id,
+            ok: true,
+            kernel_changed: true,
+            image: 'vm2api/kin-slot-ubuntu-24.04:abc',
+            kernel: { ok: true, skipped: true, reason: 'vm_stopped' },
+          })),
+        }
+      },
+    })
+    await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/sync'))
+    assert.equal(response.status, 200, JSON.stringify(response.body))
+    assert.deepEqual(seen, [['node-slot']])
+    assert.equal(response.body.data.total, 2)
+    assert.equal(response.body.data.cluster.total, 1)
+    assert.equal(
+      response.body.data.items.find((item) => item.id === 'node-slot').image,
+      'vm2api/kin-slot-ubuntu-24.04:abc',
+    )
+    assert.equal(
+      fs.readFileSync(path.join(project, 'vms', 'local-slot', 'cli-home', '.kin', 'kin-kernel.bin'), 'utf8'),
+      'kin-kernel',
+    )
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('kernel update keeps slot data unless traits mode is explicit', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-update-mode-'))
+  const cred = path.join(project, 'vms', 'local-slot', 'cli-home', '.claude', 'credentials.json')
+  try {
+    seedWrapTemplate(project)
+    fs.mkdirSync(path.dirname(cred), { recursive: true })
+    fs.writeFileSync(cred, '{"keep":true}')
+    fs.writeFileSync(
+      path.join(project, 'vms', 'local-slot.json'),
+      JSON.stringify({
+        id: 'local-slot',
+        name: 'local',
+        status: 'stopped',
+        claude: { email: 'keep@kin.test', has_access: true },
+        fingerprint: { hostname: 'kept-host', device_id: 'a'.repeat(64), guest_machine_id: 'b'.repeat(32) },
+      }),
+    )
+    const kept = panelFor(project, { readBody: async () => ({ restart: true, mode: 'keep' }) })
+    await kept.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/sync'))
+    assert.equal(kept.response.status, 200, JSON.stringify(kept.response.body))
+    assert.equal(kept.response.body.data.mode, 'keep')
+    assert.equal(fs.readFileSync(cred, 'utf8'), '{"keep":true}')
+    const record = JSON.parse(fs.readFileSync(path.join(project, 'vms', 'local-slot.json'), 'utf8'))
+    assert.equal(record.claude.email, 'keep@kin.test')
+    assert.equal(record.fingerprint.hostname, 'kept-host')
+  } finally {
+    fs.rmSync(project, { recursive: true, force: true })
+  }
+})
+
+test('concurrent wrap syncs run one after another', async () => {
+  const project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-sync-serial-'))
+  const events = []
+  try {
+    seedWrapTemplate(project)
+    fs.mkdirSync(path.join(project, 'vms'), { recursive: true })
+    fs.writeFileSync(
+      path.join(project, 'vms', 'node-slot.json'),
+      JSON.stringify({ id: 'node-slot', name: 'node', status: 'running', node_id: 'node-a', kernel: 'ubuntu-24.04' }),
+    )
+    let calls = 0
+    const refreshClusterSlotPayloads = async (_root, vms) => {
+      const n = ++calls
+      events.push(`start ${n}`)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      events.push(`end ${n}`)
+      return {
+        ok: true,
+        total: vms.length,
+        ok_count: vms.length,
+        failed_count: 0,
+        items: vms.map((vm) => ({ id: vm.id, ok: true, kernel_changed: false })),
+      }
+    }
+    // The entrypoint auto-sync and the upgrade helper are separate requests to one server.
+    const first = panelFor(project, { refreshClusterSlotPayloads })
+    const second = panelFor(project, { refreshClusterSlotPayloads })
+    await Promise.all([
+      first.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/sync')),
+      second.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/wrap-cli/sync')),
+    ])
+    assert.deepEqual(events, ['start 1', 'end 1', 'start 2', 'end 2'])
+    assert.equal(first.response.status, 200)
+    assert.equal(second.response.status, 200)
   } finally {
     fs.rmSync(project, { recursive: true, force: true })
   }

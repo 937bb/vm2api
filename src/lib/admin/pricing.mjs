@@ -1,71 +1,13 @@
 /**
- * Official Anthropic Messages API list prices (USD).
- * Source: https://docs.anthropic.com/en/docs/about-claude/pricing (2026-08)
- *
- * KIN is an OAuth proxy — this is the official standard cost of the tokens
- * that went through the gateway, not Claude Code included-quota or extra-usage.
+ * Official request cost from the three-layer price catalog.
+ * Usage reaching this module is treated as DISJOINT after normalizeUsage:
+ * input_tokens excludes cache read/write.
  */
-import { normalizeCacheTtl } from '../protocol/cache-ttl.mjs'
-import { extractOpenaiUsage } from '../protocol/openai-usage.mjs'
-import { OPENAI_PRICING_SOURCE, resolveOpenaiOfficialRates, selectOpenaiRates } from './openai-pricing.mjs'
+import { extractOpenaiUsage, isOpenaiWireUsage } from '../protocol/openai-usage.mjs'
+import { resolvePrice } from './price-catalog.mjs'
 
-export const PRICING_SOURCE = 'anthropic-official-2026-08'
 export const PRICING_CURRENCY = 'USD'
-
-/** USD per million tokens. Cache write 5m = 1.25× input, 1h = 2×, read = 0.1×. */
-export const OFFICIAL_RATES = {
-  'fable-5': { input: 10, output: 50, cache_5m: 12.5, cache_1h: 20, cache_read: 1 },
-  'mythos-5': { input: 10, output: 50, cache_5m: 12.5, cache_1h: 20, cache_read: 1 },
-  'opus-5': { input: 5, output: 25, cache_5m: 6.25, cache_1h: 10, cache_read: 0.5 },
-  // 2.1.280 tier_4_20_cache_read_0_20. Write stays 1.25× / 2×; read is the published $0.20, not 0.1×.
-  'opus-5.5': { input: 4, output: 20, cache_5m: 5, cache_1h: 8, cache_read: 0.2 },
-  'opus-4.5': { input: 5, output: 25, cache_5m: 6.25, cache_1h: 10, cache_read: 0.5 },
-  'opus-4': { input: 15, output: 75, cache_5m: 18.75, cache_1h: 30, cache_read: 1.5 },
-  'sonnet-5': { input: 2, output: 10, cache_5m: 2.5, cache_1h: 4, cache_read: 0.2 },
-  'sonnet-4.6': { input: 3, output: 15, cache_5m: 3.75, cache_1h: 6, cache_read: 0.3 },
-  'sonnet-4': { input: 3, output: 15, cache_5m: 3.75, cache_1h: 6, cache_read: 0.3 },
-  // Claude Code 2.1.293 haiku_55. Over 100K prompt tokens uses the premium band below.
-  'haiku-5.5': { input: 0.1, output: 0.5, cache_5m: 0.125, cache_1h: 0.2, cache_read: 0.01 },
-  'haiku-4.5': { input: 1, output: 5, cache_5m: 1.25, cache_1h: 2, cache_read: 0.1 },
-  'haiku-3.5': { input: 0.8, output: 4, cache_5m: 1, cache_1h: 1.6, cache_read: 0.08 },
-}
-
-/**
- * Long-context premium.
- * Sonnet 4 / 4.5: above 200K prompt tokens (input + cache read + cache write),
- * input/cache 2× and output 1.5×. Claude 4.6+ otherwise bill the full 1M at standard rates.
- * Haiku 5.5: above 100K prompt tokens the whole request switches to $0.50 / $2.50,
- * cache read $0.05. Cache writes stay 1.25× / 2× of that premium input.
- */
-export const ANTHROPIC_LONG_CONTEXT_THRESHOLD = 200_000
-export const HAIKU_55_LONG_CONTEXT_THRESHOLD = 100_000
-export const LONG_CONTEXT_RATES = {
-  'sonnet-4': { input: 6, output: 22.5, cache_5m: 7.5, cache_1h: 12, cache_read: 0.6 },
-  'haiku-5.5': { input: 0.5, output: 2.5, cache_5m: 0.625, cache_1h: 1, cache_read: 0.05 },
-}
-const LONG_CONTEXT_THRESHOLDS = {
-  'sonnet-4': ANTHROPIC_LONG_CONTEXT_THRESHOLD,
-  'haiku-5.5': HAIKU_55_LONG_CONTEXT_THRESHOLD,
-}
-
-/**
- * Fast mode (research preview, Claude API only): Opus 5.5 $8/$40, Opus 5 / 4.8 $10/$50.
- * Applies across the full context; cache multipliers stack on the fast input price
- * (5m 1.25×, 1h 2×, read 0.1× — Opus 5.5 read 0.05×).
- */
-export const FAST_MODE_RATES = {
-  'opus-5.5': { input: 8, output: 40, cache_5m: 10, cache_1h: 16, cache_read: 0.4 },
-  'opus-5': { input: 10, output: 50, cache_5m: 12.5, cache_1h: 20, cache_read: 1 },
-  'opus-4.8': { input: 10, output: 50, cache_5m: 12.5, cache_1h: 20, cache_read: 1 },
-}
-
-/** Fast-mode pricing row for a model, or null when the model has no fast mode (4.6 runs standard, 4.7 errors). */
-export function resolveFastModeKey(raw) {
-  const key = resolvePricingKey(raw)
-  if (key === 'opus-5.5' || key === 'opus-5') return key
-  if (key === 'opus-4.5' && /opus-4[-.]8(?![0-9])/.test(normalizeModelId(raw))) return 'opus-4.8'
-  return null
-}
+export const UNPRICED_MODEL = 'unpriced'
 
 /** Response `usage.speed` is authoritative; request `speed` is the fallback. */
 export function billedSpeed(usage = {}) {
@@ -77,12 +19,15 @@ export function billedSpeed(usage = {}) {
     : 'standard'
 }
 
-const FAMILY_ALIASES = {
-  fable: 'fable-5',
-  mythos: 'mythos-5',
-  opus: 'opus-5',
-  sonnet: 'sonnet-4',
-  haiku: 'haiku-4.5',
+/** Request/response `service_tier` → billing band. Unknown tiers stay unpriced. */
+export function normalizeOpenaiServiceTier(raw) {
+  const t = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+  if (!t || t === 'default' || t === 'standard' || t === 'auto') return 'standard'
+  if (t === 'flex' || t === 'ultrafast') return t
+  if (t === 'fast' || t === 'priority') return 'fast'
+  return null
 }
 
 export function shanghaiDay(d = new Date()) {
@@ -99,58 +44,94 @@ export function shanghaiDayStartIso(d = new Date()) {
   return new Date(`${shanghaiDay(d)}T00:00:00+08:00`).toISOString()
 }
 
-export function normalizeModelId(raw) {
-  const s =
-    String(raw || '')
-      .split('/')
-      .filter(Boolean)
-      .pop() || ''
-  return s
-    .replace(/\[[^\]]+\]$/g, '')
-    .replace(/-fast$/i, '')
-    .trim()
-    .toLowerCase()
-}
-
-export function resolvePricingKey(raw) {
-  const m = normalizeModelId(raw)
-  if (!m) return null
-  if (FAMILY_ALIASES[m]) return FAMILY_ALIASES[m]
-  if (/fable/.test(m)) return 'fable-5'
-  if (/mythos/.test(m)) return 'mythos-5'
-  if (/haiku-5(?:[-.]5)?(?:-|$)/.test(m)) return 'haiku-5.5'
-  if (/haiku-3-5|haiku-3\.5/.test(m)) return 'haiku-3.5'
-  if (/haiku/.test(m)) return 'haiku-4.5'
-  if (/sonnet-5/.test(m)) return 'sonnet-5'
-  if (/sonnet-4[-.][6-9]/.test(m)) return 'sonnet-4.6'
-  if (/sonnet/.test(m)) return 'sonnet-4'
-  if (/opus-5(?:[-.]5)(?:-|$)/.test(m)) return 'opus-5.5'
-  if (/opus-5/.test(m)) return 'opus-5'
-  if (/opus-4-[5-9]|opus-4\.[5-9]/.test(m)) return 'opus-4.5'
-  if (/opus/.test(m)) return 'opus-4'
-  return null
-}
-
-export function resolveOfficialRates(raw) {
-  const key = resolvePricingKey(raw)
-  const rates = key ? OFFICIAL_RATES[key] : null
-  return {
-    key,
-    rates: rates ? { ...rates } : null,
-    source: PRICING_SOURCE,
-    known: !!rates,
-  }
-}
-
 function n(v) {
   const x = Number(v)
   return Number.isFinite(x) && x > 0 ? x : 0
 }
 
+function webSearchRequestsOf(usage) {
+  const v = usage?.server_tool_use?.web_search_requests ?? usage?.web_search_requests ?? 0
+  const x = Number(v)
+  return Number.isFinite(x) && x > 0 ? x : 0
+}
+
 /**
- * Accept Anthropic usage plus OpenAI-shaped aliases
- * (prompt_tokens / completion_tokens / prompt_tokens_details).
- * Does not invent zeros — missing fields stay undefined.
+ * Per-model advisor token detail, read out of `usage.iterations` (or a persisted
+ * `usage.advisor_usage` array during backfill/reprice).
+ *
+ * Anthropic's top-level usage counts the executor model alone (`type: 'message'`
+ * iterations); each `advisor_message` entry reports the advisor model's own
+ * tokens and bills independently at that model's rates.
+ *
+ * @returns {Array<{model: string|null, iterations: number, input_tokens: number,
+ *   output_tokens: number, cache_read_tokens: number, cache_creation_tokens: number,
+ *   cache_creation_5m_tokens: number, cache_creation_1h_tokens: number}>|null}
+ */
+export function advisorUsageFromIterations(usage = {}) {
+  const iterations = usage?.iterations
+  if (Array.isArray(iterations) && iterations.length) {
+    const byModel = new Map()
+    for (const entry of iterations) {
+      if (!entry || typeof entry !== 'object' || entry.type !== 'advisor_message') continue
+      const model = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : null
+      const key = model ?? ''
+      const acc = byModel.get(key) || {
+        model,
+        iterations: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_creation_5m_tokens: 0,
+        cache_creation_1h_tokens: 0,
+      }
+      const raw5m = n(entry.cache_creation_5m_tokens ?? entry.cache_creation?.ephemeral_5m_input_tokens)
+      const raw1h = n(entry.cache_creation_1h_tokens ?? entry.cache_creation?.ephemeral_1h_input_tokens)
+      const rawCreate = n(entry.cache_creation_tokens ?? entry.cache_creation_input_tokens)
+      const cacheCreate = Math.max(rawCreate, raw5m + raw1h)
+      const unsplit = cacheCreate - raw5m - raw1h
+      const cache5m = raw5m + (unsplit > 0 && entry.cache_ttl !== '1h' ? unsplit : 0)
+      const cache1h = raw1h + (unsplit > 0 && entry.cache_ttl === '1h' ? unsplit : 0)
+      acc.iterations += 1
+      acc.input_tokens += n(entry.input_tokens)
+      acc.output_tokens += n(entry.output_tokens)
+      // Accept both the Anthropic wire names and the shortened ones used here.
+      acc.cache_read_tokens += n(entry.cache_read_tokens ?? entry.cache_read_input_tokens)
+      acc.cache_creation_tokens += cacheCreate
+      acc.cache_creation_5m_tokens += cache5m
+      acc.cache_creation_1h_tokens += cache1h
+      byModel.set(key, acc)
+    }
+    return byModel.size ? [...byModel.values()] : null
+  }
+  const stored = usage?.advisor_usage
+  if (!Array.isArray(stored) || !stored.length) return null
+  const out = []
+  for (const entry of stored) {
+    if (!entry || typeof entry !== 'object') continue
+    const model = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : null
+    const raw5m = n(entry.cache_creation_5m_tokens ?? entry.cache_creation?.ephemeral_5m_input_tokens)
+    const raw1h = n(entry.cache_creation_1h_tokens ?? entry.cache_creation?.ephemeral_1h_input_tokens)
+    const rawCreate = n(entry.cache_creation_tokens ?? entry.cache_creation_input_tokens)
+    const cacheCreate = Math.max(rawCreate, raw5m + raw1h)
+    const unsplit = cacheCreate - raw5m - raw1h
+    out.push({
+      model,
+      iterations: Math.max(1, Math.trunc(n(entry.iterations)) || 1),
+      input_tokens: n(entry.input_tokens),
+      output_tokens: n(entry.output_tokens),
+      cache_read_tokens: n(entry.cache_read_tokens ?? entry.cache_read_input_tokens),
+      cache_creation_tokens: cacheCreate,
+      cache_creation_5m_tokens: raw5m + (unsplit > 0 && entry.cache_ttl !== '1h' ? unsplit : 0),
+      cache_creation_1h_tokens: raw1h + (unsplit > 0 && entry.cache_ttl === '1h' ? unsplit : 0),
+    })
+  }
+  return out.length ? out : null
+}
+
+/**
+ * DISJOINT usage, idempotent. OpenAI wire shape (inclusive input) is converted
+ * to Anthropic cache names so a second pass is a no-op.
  */
 export function normalizeUsage(usage = {}) {
   if (!usage || typeof usage !== 'object') return {}
@@ -166,6 +147,28 @@ export function normalizeUsage(usage = {}) {
     details.cache_creation_tokens ??
     details.cache_write_tokens ??
     extracted?.cache_write_tokens
+  const web_search_requests = webSearchRequestsOf(usage)
+  // Detail only, never priced. Recomputed from `iterations` on every pass, and
+  // `iterations` survives the spread below, so a second pass is a no-op.
+  const advisor_usage = advisorUsageFromIterations(usage)
+  if (isOpenaiWireUsage(usage)) {
+    const hasRead = cacheRead != null
+    const hasWrite = cacheCreate != null
+    const read = hasRead ? n(cacheRead) : 0
+    const write = hasWrite ? n(cacheCreate) : 0
+    const inp = n(input)
+    return {
+      ...usage,
+      input_tokens: Math.max(inp - read - write, 0),
+      output_tokens: output,
+      cache_read_tokens: hasRead ? read : cacheRead,
+      cache_read_input_tokens: hasRead ? read : cacheRead,
+      cache_creation_tokens: hasWrite ? write : cacheCreate,
+      cache_creation_input_tokens: hasWrite ? write : cacheCreate,
+      web_search_requests,
+      ...(advisor_usage ? { advisor_usage } : {}),
+    }
+  }
   return {
     ...usage,
     input_tokens: input,
@@ -174,6 +177,8 @@ export function normalizeUsage(usage = {}) {
     cache_read_input_tokens: usage.cache_read_input_tokens ?? cacheRead,
     cache_creation_tokens: cacheCreate,
     cache_creation_input_tokens: usage.cache_creation_input_tokens ?? cacheCreate,
+    web_search_requests,
+    ...(advisor_usage ? { advisor_usage } : {}),
   }
 }
 
@@ -186,150 +191,253 @@ function round8(v) {
   return Math.round((Number(v) || 0) * 1e8) / 1e8
 }
 
-/**
- * Official standard cost for one request's usage object.
- * Anthropic `input_tokens` is the uncached bucket.
- * OpenAI Responses `input_tokens` includes cache; uncached = input - cached - billed cache-write.
- */
-export function calculateCost(usage = {}, model = null) {
-  const u = normalizeUsage(usage)
-  const mid = model || u.model || u.upstream_model || u.requested_model || ''
-  const openai = resolveOpenaiOfficialRates(mid)
-  const anthropic = resolveOfficialRates(mid)
-  const resolved = openai.known ? openai : anthropic
-  let rates = resolved.rates
-  const outputTokens = n(u.output_tokens)
-  const cacheRead = n(u.cache_read_tokens)
+// The usage-logs billing aggregation sums cost rows itself instead of building
+// an intermediate row object per event (#1497). It has to keep the exact per-row
+// coercion and rounding sumCostBuckets applies, so both come from here.
+export { n as positiveAmount, round8 }
+
+function cacheSplit(u) {
   let cache5m = n(u.cache_creation_5m_tokens ?? u.cache_creation?.ephemeral_5m_input_tokens)
   let cache1h = n(u.cache_creation_1h_tokens ?? u.cache_creation?.ephemeral_1h_input_tokens)
-  const cacheCreate = n(u.cache_creation_tokens)
-  const inputTokens = n(u.input_tokens)
-
-  if (openai.known) {
-    const selected = selectOpenaiRates(resolved.key, { serviceTier: u.service_tier, inputTokens })
-    if (cacheRead + cacheCreate > inputTokens || !selected) {
-      return emptyCost({
-        model: mid || null,
-        pricing_key: null,
-        pricing_source: OPENAI_PRICING_SOURCE,
-        input_tokens: inputTokens,
-        output_tokens: outputTokens,
-        cache_read_tokens: cacheRead,
-        cache_creation_5m_tokens: cacheCreate,
-        cache_creation_1h_tokens: 0,
-      })
-    }
-    rates = selected.rates
-    const billedRead = rates.cache_read ? cacheRead : 0
-    const billedWrite = rates.cache_write ? cacheCreate : 0
-    const uncached = inputTokens - billedRead - billedWrite
-    const input_cost = usd(uncached, rates.input)
-    const output_cost = usd(outputTokens, rates.output)
-    const cache_read_cost = usd(billedRead, rates.cache_read)
-    const cache_creation_cost = usd(billedWrite, rates.cache_write)
-    const total_cost = input_cost + output_cost + cache_read_cost + cache_creation_cost
-    return {
-      model: mid || null,
-      pricing_key: resolved.key,
-      pricing_source: OPENAI_PRICING_SOURCE,
-      currency: PRICING_CURRENCY,
-      known: true,
-      rates,
-      service_tier: selected.service_tier,
-      long_context: selected.long_context,
-      input_tokens: uncached,
-      output_tokens: outputTokens,
-      cache_read_tokens: billedRead,
-      cache_creation_5m_tokens: billedWrite,
-      cache_creation_1h_tokens: 0,
-      input_cost: round8(input_cost),
-      output_cost: round8(output_cost),
-      cache_read_cost: round8(cache_read_cost),
-      cache_creation_cost: round8(cache_creation_cost),
-      cache_creation_5m_cost: round8(cache_creation_cost),
-      cache_creation_1h_cost: 0,
-      total_cost: round8(total_cost),
-    }
+  const cacheCreate = n(u.cache_creation_tokens ?? u.cache_creation_input_tokens)
+  // Unsplit total (none, or beyond a stale message_start split) — explicit TTL only,
+  // never DEFAULT_CACHE_TTL (which is 1h for upstream).
+  const unsplit = cacheCreate - cache5m - cache1h
+  if (unsplit > 0) {
+    if (u.cache_ttl === '1h') cache1h += unsplit
+    else cache5m += unsplit
   }
-
-  if (!cache5m && !cache1h && cacheCreate) {
-    if (normalizeCacheTtl(u.cache_ttl) === '1h') cache1h = cacheCreate
-    else cache5m = cacheCreate
-  } else if (normalizeCacheTtl(u.cache_ttl) === '1h' && cache5m && !cache1h) {
-    cache1h = cache5m
-    cache5m = 0
-  }
-
-  if (!rates) {
-    return emptyCost({
-      model: mid || null,
-      pricing_key: null,
-      known: false,
-      input_tokens: inputTokens,
-      output_tokens: outputTokens,
-      cache_read_tokens: cacheRead,
-      cache_creation_5m_tokens: cache5m,
-      cache_creation_1h_tokens: cache1h,
-    })
-  }
-
-  const fastKey = billedSpeed(u) === 'fast' ? resolveFastModeKey(mid) : null
-  const promptTokens = inputTokens + cacheRead + cache5m + cache1h
-  const longThreshold = LONG_CONTEXT_THRESHOLDS[resolved.key]
-  const longContext = !fastKey && longThreshold != null && promptTokens > longThreshold
-  if (fastKey) rates = { ...FAST_MODE_RATES[fastKey] }
-  else if (longContext) rates = { ...LONG_CONTEXT_RATES[resolved.key] }
-
-  const input_cost = usd(inputTokens, rates.input)
-  const output_cost = usd(outputTokens, rates.output)
-  const cache_read_cost = usd(cacheRead, rates.cache_read)
-  const cache_creation_5m_cost = usd(cache5m, rates.cache_5m)
-  const cache_creation_1h_cost = usd(cache1h, rates.cache_1h)
-  const cache_creation_cost = cache_creation_5m_cost + cache_creation_1h_cost
-  const total_cost = input_cost + output_cost + cache_read_cost + cache_creation_cost
-
-  return {
-    model: mid || null,
-    pricing_key: resolved.key,
-    pricing_source: PRICING_SOURCE,
-    currency: PRICING_CURRENCY,
-    known: true,
-    rates,
-    speed: fastKey ? 'fast' : 'standard',
-    long_context: longContext,
-    input_tokens: inputTokens,
-    output_tokens: outputTokens,
-    cache_read_tokens: cacheRead,
-    cache_creation_5m_tokens: cache5m,
-    cache_creation_1h_tokens: cache1h,
-    input_cost: round8(input_cost),
-    output_cost: round8(output_cost),
-    cache_read_cost: round8(cache_read_cost),
-    cache_creation_cost: round8(cache_creation_cost),
-    cache_creation_5m_cost: round8(cache_creation_5m_cost),
-    cache_creation_1h_cost: round8(cache_creation_1h_cost),
-    total_cost: round8(total_cost),
-  }
+  return { cache5m, cache1h, cacheCreate }
 }
 
 function emptyCost(extra = {}) {
   return {
-    pricing_source: PRICING_SOURCE,
+    price_source: extra.price_source ?? null,
+    price_version: extra.price_version ?? null,
     currency: PRICING_CURRENCY,
     known: false,
     rates: null,
+    mode: extra.mode ?? 'standard',
+    long_context: extra.long_context ?? false,
     input_cost: 0,
     output_cost: 0,
     cache_read_cost: 0,
     cache_creation_cost: 0,
     cache_creation_5m_cost: 0,
     cache_creation_1h_cost: 0,
+    web_search_cost: 0,
+    advisor_cost: 0,
     total_cost: 0,
     ...extra,
   }
 }
 
-export const UNPRICED_MODEL = 'unpriced'
+function openaiBillingMode(usage) {
+  const tier = normalizeOpenaiServiceTier(usage.service_tier)
+  if (!tier) return { tier: null, mode: null }
+  return { tier, mode: tier === 'fast' ? 'priority' : tier }
+}
+
+function selectBand(price, mode, prompt) {
+  let band = price
+  let selectedMode = 'standard'
+  if (mode && mode !== 'standard') {
+    if (!price.modes?.[mode]) return { unpriced: true, mode, long_context: false }
+    band = price.modes[mode]
+    selectedMode = mode
+  }
+  let long_context = false
+  if (Array.isArray(band.tiers) && band.tiers.length) {
+    let chosen = null
+    for (const t of band.tiers) {
+      if (prompt > t.above) chosen = t
+    }
+    if (chosen) {
+      long_context = true
+      if (chosen.unpriced) return { unpriced: true, mode: selectedMode, long_context }
+      band = chosen
+    }
+  }
+  return { rates: band, mode: selectedMode, long_context, unpriced: false }
+}
+
+function calculateSingleModelCost(u, model = null, at) {
+  const mid = model || u.model || u.upstream_model || u.requested_model || ''
+  const resolved = resolvePrice(mid, at)
+  const outputTokens = n(u.output_tokens)
+  const cacheRead = n(u.cache_read_tokens)
+  const { cache5m, cache1h } = cacheSplit(u)
+  const inputTokens = n(u.input_tokens)
+  const webSearchRequests = n(u.web_search_requests)
+  const tokens = {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cache_read_tokens: cacheRead,
+    cache_creation_5m_tokens: cache5m,
+    cache_creation_1h_tokens: cache1h,
+    web_search_requests: webSearchRequests,
+  }
+
+  if (!resolved) {
+    return emptyCost({
+      model: mid || null,
+      pricing_key: null,
+      ...tokens,
+    })
+  }
+
+  const { platform, price, source, version, id } = resolved
+  let mode = 'standard'
+  let service_tier = null
+  if (platform === 'openai') {
+    const billed = openaiBillingMode(u)
+    service_tier = billed.tier
+    if (!billed.mode) {
+      return emptyCost({
+        model: mid || null,
+        pricing_key: id,
+        price_source: source,
+        price_version: version,
+        service_tier: null,
+        ...tokens,
+      })
+    }
+    mode = billed.mode
+  } else if (billedSpeed(u) === 'fast' && price.modes?.fast) {
+    mode = 'fast'
+  }
+
+  const prompt = inputTokens + cacheRead + cache5m + cache1h
+  const selected = selectBand(price, mode, prompt)
+  if (selected.unpriced) {
+    return emptyCost({
+      model: mid || null,
+      pricing_key: id,
+      price_source: source,
+      price_version: version,
+      mode: selected.mode,
+      service_tier,
+      speed: selected.mode === 'fast' ? 'fast' : platform === 'anthropic' ? 'standard' : billedSpeed(u),
+      long_context: selected.long_context,
+      ...tokens,
+    })
+  }
+
+  const rates = selected.rates
+  const input_cost = usd(inputTokens, rates.input)
+  const output_cost = usd(outputTokens, rates.output)
+  const cache_read_cost = usd(cacheRead, rates.cache_read)
+  const cache_creation_5m_cost = usd(cache5m, rates.cache_5m)
+  const cache_creation_1h_cost = usd(cache1h, rates.cache_1h)
+  const cache_creation_cost = cache_creation_5m_cost + cache_creation_1h_cost
+  const web_search_cost = webSearchRequests * (price.per_call?.web_search || 0)
+  const total_cost = input_cost + output_cost + cache_read_cost + cache_creation_cost + web_search_cost
+  const speed = selected.mode === 'fast' ? 'fast' : 'standard'
+
+  return {
+    model: mid || null,
+    pricing_key: id,
+    price_source: source,
+    price_version: version,
+    currency: PRICING_CURRENCY,
+    known: true,
+    rates,
+    mode: selected.mode,
+    service_tier,
+    speed,
+    long_context: selected.long_context,
+    ...tokens,
+    input_cost: round8(input_cost),
+    output_cost: round8(output_cost),
+    cache_read_cost: round8(cache_read_cost),
+    cache_creation_cost: round8(cache_creation_cost),
+    cache_creation_5m_cost: round8(cache_creation_5m_cost),
+    cache_creation_1h_cost: round8(cache_creation_1h_cost),
+    web_search_cost: round8(web_search_cost),
+    advisor_cost: 0,
+    total_cost: round8(total_cost),
+  }
+}
+
+/**
+ * Price per-model `advisor_message` usage independently at each advisor model's rates.
+ * Fail-closed: if any advisor entry lacks a known priced model, `known` is false.
+ */
+export function advisorCostFromUsage(usage = {}, at) {
+  const detail = advisorUsageFromIterations(usage)
+  if (!detail || !detail.length) {
+    return { known: true, has_advisor: false, advisor_cost: 0, breakdown: null }
+  }
+  let total = 0
+  let known = true
+  const breakdown = []
+  for (const item of detail) {
+    const priced = item.model
+      ? calculateSingleModelCost(
+          {
+            input_tokens: item.input_tokens,
+            output_tokens: item.output_tokens,
+            cache_read_tokens: item.cache_read_tokens,
+            cache_creation_tokens: item.cache_creation_tokens,
+            cache_creation_5m_tokens: item.cache_creation_5m_tokens,
+            cache_creation_1h_tokens: item.cache_creation_1h_tokens,
+          },
+          item.model,
+          at,
+        )
+      : emptyCost({ model: null })
+    if (!priced.known) known = false
+    else total += priced.total_cost
+    breakdown.push({
+      ...item,
+      known: priced.known,
+      pricing_key: priced.pricing_key ?? null,
+      cost: priced.known ? priced.total_cost : null,
+    })
+  }
+  return {
+    known,
+    has_advisor: true,
+    advisor_cost: known ? round8(total) : null,
+    breakdown,
+  }
+}
+
+/**
+ * Official standard cost for one request's usage object.
+ * After normalizeUsage, input_tokens is the uncached bucket for every vendor.
+ * Independent `advisor_message` iterations are priced at each advisor model's rates
+ * and added to `total_cost`.
+ */
+export function calculateCost(usage = {}, model = null, at) {
+  const u = normalizeUsage(usage)
+  const base = calculateSingleModelCost(u, model, at)
+  const adv = advisorCostFromUsage(u, at)
+  if (!adv.has_advisor) return base
+  if (!base.known || !adv.known) {
+    return emptyCost({
+      model: base.model,
+      pricing_key: base.pricing_key,
+      price_source: base.price_source,
+      price_version: base.price_version,
+      mode: base.mode,
+      service_tier: base.service_tier,
+      speed: base.speed,
+      long_context: base.long_context,
+      input_tokens: base.input_tokens,
+      output_tokens: base.output_tokens,
+      cache_read_tokens: base.cache_read_tokens,
+      cache_creation_5m_tokens: base.cache_creation_5m_tokens,
+      cache_creation_1h_tokens: base.cache_creation_1h_tokens,
+      web_search_requests: base.web_search_requests,
+    })
+  }
+  return {
+    ...base,
+    advisor_cost: adv.advisor_cost,
+    total_cost: round8(base.total_cost + adv.advisor_cost),
+  }
+}
 
 /** Raw billing band inputs, persisted so a later backfill re-prices with the same band. */
 export function billingBandFromUsage(usage = {}) {
@@ -342,18 +450,115 @@ export function billingBandFromUsage(usage = {}) {
   return { service_tier: tier || null, speed: speed || null }
 }
 
-export function costColumnsFromUsage(usage, model) {
-  const c = calculateCost(usage, model)
+// GPT Image variants share one price; an omitted model is priced with it.
+const IMAGE_DEFAULT_PRICE_ID = 'gpt-image-2.6-flare'
+
+function tokenCount(v) {
+  return Number.isSafeInteger(v) && v >= 0 ? v : null
+}
+
+/**
+ * Image generation usage (`tool_usage.image_gen`, or an Images response `usage`), priced like
+ * codex-proxy-rs `image_calculated_cost`: text input at the base rates, image input and output
+ * at `price.image`. A split that does not add up stays unpriced; nothing is guessed.
+ */
+export function imageCostFromUsage(usage, imageModel = null) {
+  const unknown = {
+    known: false,
+    image_cost: null,
+    image_input_tokens: tokenCount(usage?.input_tokens) ?? 0,
+    image_output_tokens: tokenCount(usage?.output_tokens) ?? 0,
+    pricing_key: null,
+    price_source: null,
+    price_version: null,
+  }
+  if (!usage || typeof usage !== 'object') return unknown
+  const resolved = resolvePrice(imageModel || IMAGE_DEFAULT_PRICE_ID)
+  const rates = resolved?.price
+  if (!rates?.image) return unknown
+  const input = tokenCount(usage.input_tokens)
+  const output = tokenCount(usage.output_tokens)
+  const text = tokenCount(usage.input_tokens_details?.text_tokens)
+  const image = tokenCount(usage.input_tokens_details?.image_tokens)
+  const cached =
+    usage.input_tokens_details?.cached_tokens == null ? 0 : tokenCount(usage.input_tokens_details.cached_tokens)
+  if (input == null || output == null || text == null || image == null || cached == null) return unknown
+  if (text + image !== input || cached > input) return unknown
+  if (usage.total_tokens != null && usage.total_tokens !== input + output) return unknown
+  // The model only outputs images; any other output modality cannot use the image rate.
+  const outDetails = usage.output_tokens_details
+  if (outDetails != null && (outDetails.image_tokens !== output || outDetails.text_tokens !== 0)) return unknown
+  // A cached total alone cannot be split across mixed text and image input.
+  let cachedText = 0
+  let cachedImage = 0
+  if (cached) {
+    if (image === 0) cachedText = cached
+    else if (text === 0) cachedImage = cached
+    else if (cached === input) {
+      cachedText = text
+      cachedImage = image
+    } else return unknown
+  }
+  const cost =
+    usd(text - cachedText, rates.input) +
+    usd(cachedText, rates.cache_read) +
+    usd(image - cachedImage, rates.image.input) +
+    usd(cachedImage, rates.image.cache_read) +
+    usd(output, rates.image.output)
   return {
-    input_cost: c.known ? c.input_cost : null,
-    output_cost: c.known ? c.output_cost : null,
-    cache_read_cost: c.known ? c.cache_read_cost : null,
-    cache_creation_cost: c.known ? c.cache_creation_cost : null,
-    total_cost: c.known ? c.total_cost : null,
-    // 'unpriced' marks a deliberate no-estimate so backfill never guesses a price for it.
-    pricing_model: c.known ? c.pricing_key : UNPRICED_MODEL,
-    ...billingBandFromUsage(normalizeUsage(usage)),
-    long_context: c.known ? (c.long_context ? 1 : 0) : null,
+    known: true,
+    image_cost: round8(cost),
+    image_input_tokens: input,
+    image_output_tokens: output,
+    pricing_key: resolved.id,
+    price_source: resolved.source,
+    price_version: resolved.version,
+  }
+}
+
+/**
+ * `image` = `{ usage, model, only }`: image generation usage on the same row. `only` marks an
+ * Images endpoint row, which has no text-model usage. Either part unpriced → the whole row is.
+ */
+export function costColumnsFromUsage(usage, model, image = null, at) {
+  const img = image ? imageCostFromUsage(image.usage, image.model) : null
+  const normalized = normalizeUsage(usage)
+  const band = billingBandFromUsage(normalized)
+  if (image?.only) {
+    const known = img.known
+    return {
+      input_cost: known ? 0 : null,
+      output_cost: known ? 0 : null,
+      cache_read_cost: known ? 0 : null,
+      cache_creation_cost: known ? 0 : null,
+      web_search_cost: known ? 0 : null,
+      image_cost: known ? img.image_cost : null,
+      advisor_cost: null,
+      total_cost: known ? img.image_cost : null,
+      pricing_model: known ? img.pricing_key : UNPRICED_MODEL,
+      price_source: known ? img.price_source : null,
+      price_version: known ? img.price_version : null,
+      ...band,
+      long_context: known ? 0 : null,
+    }
+  }
+  const c = calculateCost(normalized, model, at)
+  const hasAdvisor = Array.isArray(normalized.advisor_usage) && normalized.advisor_usage.length > 0
+  const known = c.known && (!img || img.known)
+  return {
+    input_cost: known ? c.input_cost : null,
+    output_cost: known ? c.output_cost : null,
+    cache_read_cost: known ? c.cache_read_cost : null,
+    cache_creation_cost: known ? c.cache_creation_cost : null,
+    web_search_cost: known ? c.web_search_cost : null,
+    image_cost: known && img ? img.image_cost : null,
+    advisor_cost: known && hasAdvisor ? c.advisor_cost : null,
+    total_cost: known ? round8(c.total_cost + (img?.image_cost || 0)) : null,
+    pricing_model: known ? c.pricing_key : UNPRICED_MODEL,
+    price_source: known ? c.price_source : null,
+    price_version: known ? c.price_version : null,
+    ...band,
+    long_context: known ? (c.long_context ? 1 : 0) : null,
   }
 }
 
@@ -366,7 +571,6 @@ export function emptyCostBucket() {
     output_tokens: 0,
     cache_read_tokens: 0,
     cache_creation_tokens: 0,
-    prompt_tokens: 0,
     input_cost: 0,
     output_cost: 0,
     cache_read_cost: 0,
@@ -385,7 +589,6 @@ export function sumCostBuckets(rows = []) {
     out.output_tokens += n(r.output_tokens)
     out.cache_read_tokens += n(r.cache_read_tokens)
     out.cache_creation_tokens += n(r.cache_creation_tokens)
-    out.prompt_tokens += n(r.prompt_tokens)
     out.input_cost = round8(out.input_cost + n(r.input_cost))
     out.output_cost = round8(out.output_cost + n(r.output_cost))
     out.cache_read_cost = round8(out.cache_read_cost + n(r.cache_read_cost))

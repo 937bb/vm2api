@@ -1,11 +1,24 @@
 /**
  * Global `routing.vm` defaults and the per-slot `vm.machine` record.
- * Docker slots only consume memory; KVM uses the full spec. Invalid values
+ * Docker slots consume memory and an optional explicit CPU quota; KVM uses its own spec. Invalid values
  * never persist through normalize (defaults) or a PUT/create patch (400).
  */
 import crypto from 'node:crypto'
 
-export const VM_MEMORY_OPTIONS = Object.freeze(['256m', '512m', '1g', '2g', '4g', '8g', '16g'])
+export const VM_MEMORY_OPTIONS = Object.freeze(['256m', '512m', '1g', '1536m', '2g', '4g', '8g', '16g'])
+export const VM_PLATFORMS = Object.freeze(['anthropic', 'openai'])
+export const VM_DATAPLANES = Object.freeze(['wrap', 'crag'])
+export const VM_KERNELS = Object.freeze(['ubuntu-24.04', 'debian-12', 'archlinux', 'fedora-41', 'crag-debian13'])
+export const VM_REGIONS = Object.freeze([
+  'auto',
+  'us-west',
+  'us-central',
+  'us-east',
+  'eu-west',
+  'ap-east',
+  'ap-southeast',
+])
+export const VM_LOCALES = Object.freeze(['en_US.UTF-8', 'zh_CN.UTF-8', 'ja_JP.UTF-8', 'C.UTF-8'])
 export const VM_CPU_MODELS = Object.freeze([
   'host',
   'qemu64',
@@ -15,11 +28,21 @@ export const VM_CPU_MODELS = Object.freeze([
   'Haswell-noTSX-IBRS',
 ])
 
+export const VM_DISK_GB_MIN = 1
+export const VM_DISK_GB_MAX = 200
+export const VM_DISK_GB_DEFAULT = 1
+export const VM_DISK_GB_MAX_TIER = 2
+
 export const VM_CONFIG_DEFAULTS = Object.freeze({
+  default_platform: 'anthropic',
+  default_dataplane: 'wrap',
   default_runtime: 'docker',
+  default_kernel: 'ubuntu-24.04',
+  default_region: 'auto',
+  default_locale: 'en_US.UTF-8',
   memory: '512m',
   vcpus: 2,
-  disk_gb: 20,
+  disk_gb: VM_DISK_GB_DEFAULT,
   cpu_model: 'host',
   smbios: Object.freeze({
     manufacturer: 'Dell Inc.',
@@ -135,6 +158,32 @@ function runtimeOk(value) {
   return value === 'docker' || value === 'kvm'
 }
 
+function platformOk(value) {
+  return VM_PLATFORMS.includes(value)
+}
+
+function dataplaneOk(value) {
+  return VM_DATAPLANES.includes(value)
+}
+
+function normalizeKernelValue(value) {
+  if (typeof value !== 'string') return ''
+  const raw = value.trim()
+  return raw === 'debian-13' ? 'crag-debian13' : raw
+}
+
+function kernelOk(value) {
+  return VM_KERNELS.includes(normalizeKernelValue(value))
+}
+
+function regionOk(value) {
+  return typeof value === 'string' && VM_REGIONS.includes(value.trim())
+}
+
+function localeOk(value) {
+  return typeof value === 'string' && VM_LOCALES.includes(value.trim())
+}
+
 /** QEMU `-smbios` splits on commas; keep the type-1 strings printable and comma-free. */
 function smbiosOk(value) {
   if (typeof value !== 'string') return false
@@ -162,9 +211,22 @@ function invalidField(field, message) {
 
 export function normalizeVmConfig(raw) {
   const src = isPlainObject(raw) ? raw : {}
+  const default_platform = platformOk(src.default_platform) ? src.default_platform : VM_CONFIG_DEFAULTS.default_platform
+  const normalizedKernel = kernelOk(src.default_kernel)
+    ? normalizeKernelValue(src.default_kernel)
+    : VM_CONFIG_DEFAULTS.default_kernel
+  const default_kernel =
+    default_platform === 'openai' && normalizedKernel === 'crag-debian13'
+      ? VM_CONFIG_DEFAULTS.default_kernel
+      : normalizedKernel
+  const rawDataplane = dataplaneOk(src.default_dataplane) ? src.default_dataplane : VM_CONFIG_DEFAULTS.default_dataplane
+  const default_dataplane =
+    default_platform === 'openai' ? 'wrap' : default_kernel === 'crag-debian13' ? 'crag' : rawDataplane
+  const default_region = regionOk(src.default_region) ? src.default_region.trim() : VM_CONFIG_DEFAULTS.default_region
+  const default_locale = localeOk(src.default_locale) ? src.default_locale.trim() : VM_CONFIG_DEFAULTS.default_locale
   const memory = memoryOk(src.memory) ? String(src.memory).trim().toLowerCase() : VM_CONFIG_DEFAULTS.memory
   const vcpus = isIntInRange(src.vcpus, 1, 16) ? src.vcpus : VM_CONFIG_DEFAULTS.vcpus
-  const disk_gb = isIntInRange(src.disk_gb, 10, 200) ? src.disk_gb : VM_CONFIG_DEFAULTS.disk_gb
+  const disk_gb = isIntInRange(src.disk_gb, VM_DISK_GB_MIN, VM_DISK_GB_MAX) ? src.disk_gb : VM_CONFIG_DEFAULTS.disk_gb
   const cpu_model = cpuModelOk(src.cpu_model) ? src.cpu_model : VM_CONFIG_DEFAULTS.cpu_model
   const default_runtime = runtimeOk(src.default_runtime) ? src.default_runtime : VM_CONFIG_DEFAULTS.default_runtime
   const mac_oui = macOuiOk(src.mac_oui) ? String(src.mac_oui).trim().toLowerCase() : VM_CONFIG_DEFAULTS.mac_oui
@@ -175,20 +237,58 @@ export function normalizeVmConfig(raw) {
     const value = smbiosSrc[key]
     smbios[key] = smbiosOk(value) && value.length ? value : VM_CONFIG_DEFAULTS.smbios[key]
   }
-  return { default_runtime, memory, vcpus, disk_gb, cpu_model, smbios, mac_oui, allow_tcg }
+  return {
+    default_platform,
+    default_dataplane,
+    default_runtime,
+    default_kernel,
+    default_region,
+    default_locale,
+    memory,
+    vcpus,
+    disk_gb,
+    cpu_model,
+    smbios,
+    mac_oui,
+    allow_tcg,
+  }
 }
 
 export function validateVmConfigPatch(patch) {
   if (patch == null) return { ok: true }
   if (!isPlainObject(patch)) return invalidField('vm', '必须是对象')
+  if (Object.prototype.hasOwnProperty.call(patch, 'default_platform') && !platformOk(patch.default_platform)) {
+    return invalidField('default_platform', `必须是 ${VM_PLATFORMS.join('、')}`)
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'default_dataplane') && !dataplaneOk(patch.default_dataplane)) {
+    return invalidField('default_dataplane', `必须是 ${VM_DATAPLANES.join('、')}`)
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'default_kernel') && !kernelOk(patch.default_kernel)) {
+    return invalidField('default_kernel', `必须是 ${VM_KERNELS.join('、')}`)
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'default_region') && !regionOk(patch.default_region)) {
+    return invalidField('default_region', `必须是 ${VM_REGIONS.join('、')}`)
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'default_locale') && !localeOk(patch.default_locale)) {
+    return invalidField('default_locale', `必须是 ${VM_LOCALES.join('、')}`)
+  }
+  if (patch.default_platform === 'openai' && patch.default_dataplane === 'crag') {
+    return invalidField('default_dataplane', 'GPT 平台不支持 CRAG 推理内核')
+  }
+  if (patch.default_platform === 'openai' && normalizeKernelValue(patch.default_kernel) === 'crag-debian13') {
+    return invalidField('default_kernel', 'CRAG Debian 13 仅支持 Claude / CRAG 槽位')
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'memory') && !memoryOk(patch.memory)) {
     return invalidField('memory', `必须是 ${VM_MEMORY_OPTIONS.join('、')}`)
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'vcpus') && !isIntInRange(patch.vcpus, 1, 16)) {
     return invalidField('vcpus', '必须是 1 到 16 的整数')
   }
-  if (Object.prototype.hasOwnProperty.call(patch, 'disk_gb') && !isIntInRange(patch.disk_gb, 10, 200)) {
-    return invalidField('disk_gb', '必须是 10 到 200 的整数')
+  if (
+    Object.prototype.hasOwnProperty.call(patch, 'disk_gb') &&
+    !isIntInRange(patch.disk_gb, VM_DISK_GB_MIN, VM_DISK_GB_MAX)
+  ) {
+    return invalidField('disk_gb', `必须是 ${VM_DISK_GB_MIN} 到 ${VM_DISK_GB_MAX} 的整数`)
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'cpu_model') && !cpuModelOk(patch.cpu_model)) {
     return invalidField('cpu_model', `必须是 ${VM_CPU_MODELS.join('、')}`)
@@ -238,13 +338,47 @@ function randomDiskSerial() {
   return `KIN${crypto.randomBytes(8).toString('hex')}`.slice(0, 20)
 }
 
-export function resolveMachineSpec({ config, overrides, runtime } = {}) {
-  void runtime
+/** Explicit per-slot Docker quota. Missing/zero preserves the historic unlimited CPU policy. */
+export function slotDockerCpus(vm) {
+  const machine = vm?.machine
+  if (!machine || !Object.hasOwn(machine, 'docker_cpus')) return 0
+  const value = machine.docker_cpus
+  if (typeof value !== 'number' || !Number.isFinite(value) || (value !== 0 && (value < 0.01 || value > 16))) {
+    throw invalidMachine('docker_cpus must be 0 (unlimited) or a number from 0.01 to 16')
+  }
+  return value
+}
+
+export function isMaxTierVm(vm) {
+  if (!vm || typeof vm !== 'object') return false
+  const c = vm.claude && typeof vm.claude === 'object' ? vm.claude : {}
+  const tier = String(c.account_tier || vm.account_tier || '')
+    .trim()
+    .toLowerCase()
+  if (tier === 'max') return true
+  const rlt = String(c.rate_limit_tier || vm.rate_limit_tier || '')
+    .trim()
+    .toLowerCase()
+  return /max_20x|max_5x|20x|5x/.test(rlt)
+}
+
+export function tierMinDiskGb(vmOrTier) {
+  if (typeof vmOrTier === 'string') {
+    return vmOrTier.trim().toLowerCase() === 'max' ? VM_DISK_GB_MAX_TIER : VM_DISK_GB_DEFAULT
+  }
+  return isMaxTierVm(vmOrTier) ? VM_DISK_GB_MAX_TIER : VM_DISK_GB_DEFAULT
+}
+
+export function resolveMachineSpec({ config, overrides, runtime, accountTier } = {}) {
   const base = normalizeVmConfig(config)
   if (overrides != null && !isPlainObject(overrides)) {
     throw invalidMachine('machine 必须是对象')
   }
   if (isPlainObject(overrides)) {
+    if (Object.hasOwn(overrides, 'docker_cpus')) {
+      if (runtime === 'kvm') throw invalidMachine('docker_cpus is only supported for Docker slots; use vcpus for KVM')
+      base.docker_cpus = slotDockerCpus({ machine: overrides })
+    }
     const patch = {}
     for (const key of OVERRIDE_KEYS) {
       if (Object.prototype.hasOwnProperty.call(overrides, key)) patch[key] = overrides[key]
@@ -255,9 +389,11 @@ export function resolveMachineSpec({ config, overrides, runtime } = {}) {
     if (Object.prototype.hasOwnProperty.call(patch, 'vcpus')) base.vcpus = patch.vcpus
     if (Object.prototype.hasOwnProperty.call(patch, 'disk_gb')) base.disk_gb = patch.disk_gb
   }
+  base.disk_gb = Math.max(base.disk_gb, tierMinDiskGb(accountTier))
   const brand = randomSmbios()
   return {
     memory: base.memory,
+    ...(Object.hasOwn(base, 'docker_cpus') ? { docker_cpus: base.docker_cpus } : {}),
     vcpus: base.vcpus,
     disk_gb: base.disk_gb,
     cpu_model: base.cpu_model,
@@ -270,6 +406,23 @@ export function resolveMachineSpec({ config, overrides, runtime } = {}) {
       serial: randomSerial(),
       uuid: crypto.randomUUID(),
     },
+    disk_serial: randomDiskSerial(),
+  }
+}
+
+/**
+ * Factory reset keeps the slot's sizing but draws a new hardware identity
+ * (MAC, SMBIOS, disk serial). The MAC keeps the old OUI when it had a valid one.
+ */
+export function regenerateMachineIdentity(machine) {
+  const base = isPlainObject(machine) ? { ...machine } : {}
+  const oldOui = /^([0-9a-f]{2}:){2}[0-9a-f]{2}/i.exec(String(base.mac || ''))?.[0]?.toLowerCase()
+  const oui = macOuiOk(oldOui) ? oldOui : VM_CONFIG_DEFAULTS.mac_oui
+  const brand = randomSmbios()
+  return {
+    ...base,
+    mac: randomMac(oui),
+    smbios: { ...brand, serial: randomSerial(), uuid: crypto.randomUUID() },
     disk_serial: randomDiskSerial(),
   }
 }
@@ -299,6 +452,13 @@ export function slotMemory(vm, routing) {
   const fromVm = vm?.machine?.memory
   if (memoryOk(fromVm)) return String(fromVm).trim().toLowerCase()
   return normalizeVmConfig(routing?.vm).memory
+}
+
+/** Effective writable disk size in GB: recorded/routing value, raised to 2 GB minimum for max tier. */
+export function slotDiskGb(vm, routing) {
+  const fromVm = vm?.machine?.disk_gb
+  const base = isIntInRange(fromVm, VM_DISK_GB_MIN, VM_DISK_GB_MAX) ? fromVm : normalizeVmConfig(routing?.vm).disk_gb
+  return Math.max(base, tierMinDiskGb(vm))
 }
 
 export function memoryMiB(str) {

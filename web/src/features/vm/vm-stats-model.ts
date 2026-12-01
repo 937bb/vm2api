@@ -1,4 +1,6 @@
-import type { VmUsageStatsDay } from '@/types/panel-vm'
+import type { WindowEstimate } from '@/types/panel-pricing'
+import type { VmUsageStatsDay, VmWindowProjection } from '@/types/panel-vm'
+import { ESTIMATE_STATUS_ZH } from '@/lib/vm-usage'
 
 const DAY_MS = 86_400_000
 
@@ -32,7 +34,7 @@ export type VmStatsSummary = {
 
 /**
  * 把后端的稀疏日桶补成连续 N 天。日均只按「有请求的天」算，
- * 与 sub2api 的 `actual_days_used` 同一口径——空闲天不稀释均值。
+ * 空闲天不计入日均分母。
  */
 export function summarizeUsageStats(
   stats: { days: number; history: VmUsageStatsDay[] } | null | undefined,
@@ -92,5 +94,36 @@ export function summarizeUsageStats(
       highestCost: best((p) => p.total_cost),
       highestRequests: best((p) => p.requests),
     },
+  }
+}
+
+export type ProjectionView = {
+  remaining: number | null
+  total: number | null
+  /** 总额度按哪个窗口推算；算不出时说明原因。 */
+  basis: string
+}
+
+/** 预计剩余 5H：后端给数时说清推算依据，给不出时把两条路各自为何不通讲明白。 */
+export function projectionView(
+  p: VmWindowProjection | null | undefined,
+  live: WindowEstimate | null | undefined,
+  hasPrev: boolean
+): ProjectionView {
+  if (p?.source && p.remaining_usd != null) {
+    return {
+      remaining: p.remaining_usd,
+      total: p.total_usd,
+      basis:
+        p.source === 'current'
+          ? '按本窗口用量推算'
+          : '本窗口用量太少，按上个窗口容量推算',
+    }
+  }
+  const why = live ? ESTIMATE_STATUS_ZH[live.status] : '本窗口暂无估算'
+  return {
+    remaining: null,
+    total: null,
+    basis: `${why}；${hasPrev ? '上个窗口数据不足以推算' : '上个窗口暂无记录'}`,
   }
 }

@@ -3,7 +3,6 @@ import type { Vm } from '@/types/panel-vm'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { catalogForVm, isCodexVm } from '@/lib/vm-kind'
-import { claudeTier } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -29,6 +28,7 @@ type PolicyPayload = {
     >
   }
   models?: { id: string; label?: string; display_name?: string }[]
+  image_tools?: { id: string; display_name: string; enabled: boolean }[]
 }
 
 function isFableId(id: string) {
@@ -62,7 +62,6 @@ function allowedListOf(vm: Vm): string[] | null {
 }
 
 function isChecked(vm: Vm, id: string) {
-  if (isFableId(id) && claudeTier(vm).key === 'pro') return false
   const allowed = allowedListOf(vm)
   if (!allowed) return true
   return allowed.some((a) => matchesAllowedModel(id, a))
@@ -72,12 +71,26 @@ export function AllowedModelsCard({ vm }: { vm: Vm }) {
   const qc = useQueryClient()
   const me = useQuery(meQueryOptions())
   const canEdit = me.data?.role === 'admin'
-  const pro = claudeTier(vm).key === 'pro'
   const inherit = !allowedListOf(vm)
   const gpt = isCodexVm(vm)
 
-  const policy = useQuery(modelPolicyQueryOptions(gpt ? 'openai' : 'anthropic'))
-  const items = catalogForVm(catalogFrom(policy.data), vm)
+  // model-policy 只有管理员能读；其他角色只看本槽已存的白名单。
+  const policy = useQuery({
+    ...modelPolicyQueryOptions(gpt ? 'openai' : 'anthropic'),
+    enabled: canEdit,
+  })
+  const items = [
+    ...catalogForVm(catalogFrom(policy.data), vm),
+    ...(gpt
+      ? (policy.data?.image_tools || [])
+          .filter((model) => model.enabled)
+          .map((model) => ({
+            id: model.id,
+            label: model.display_name,
+            family: 'gpt-image',
+          }))
+      : []),
+  ]
   const save = useMutation({
     mutationFn: (next: string[] | null) =>
       api(`/api/panel/vms/${encodeURIComponent(vm.id)}`, {
@@ -99,18 +112,14 @@ export function AllowedModelsCard({ vm }: { vm: Vm }) {
       next = items
         .map((m) => m.id)
         .filter((mid) => {
-          if (pro && isFableId(mid)) return false
           if (mid === id) return checked
           return true
         })
     } else {
       next = toggleAllowedModel(current, id, checked)
-      if (pro) next = next.filter((a) => !isFableId(a))
     }
     // selecting everything is the same as inheriting — store null, not a full list
-    const expected = items
-      .filter((m) => !(pro && isFableId(m.id)))
-      .map((m) => m.id)
+    const expected = items.map((m) => m.id)
     const covers =
       expected.length &&
       expected.every((mid) => next.some((a) => matchesAllowedModel(mid, a)))
@@ -129,21 +138,25 @@ export function AllowedModelsCard({ vm }: { vm: Vm }) {
               ? '未限制，继承 GPT 模型矩阵'
               : '未限制，继承全局模型矩阵'
             : '仅下列模型可打入此凭证'}
-          {pro && !gpt ? ' · Pro 账号无 Fable' : ''}
         </p>
-        {policy.isLoading ? (
+        {!canEdit ? (
+          inherit ? null : (
+            <p className='font-mono text-xs break-all'>
+              {allowedListOf(vm)?.join(' · ')}
+            </p>
+          )
+        ) : policy.isLoading ? (
           <p className='text-xs text-muted-foreground'>矩阵加载中…</p>
         ) : items.length ? (
           <div className='flex flex-wrap gap-x-4 gap-y-2'>
             {items.map((m) => {
-              const locked = pro && isFableId(m.id)
               const id = `slot-model-${m.id}`
               return (
                 <div key={m.id} className='flex items-center gap-2'>
                   <Checkbox
                     id={id}
                     checked={isChecked(vm, m.id)}
-                    disabled={locked || !canEdit || save.isPending}
+                    disabled={!canEdit || save.isPending}
                     onCheckedChange={(v) => toggle(m.id, v === true)}
                   />
                   <Label

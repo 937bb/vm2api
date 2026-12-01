@@ -11,6 +11,18 @@
  * 仍服务于错误归集与导出，由 `types/panel-logs.ts` 描述。
  */
 
+/** 安全脱敏后的标量错误诊断字段（upstream_type / #1705 续传恢复字段 / 410 reason / 风控 JEV 分数）。 */
+export type LogErrorDetails = Record<string, string | number | boolean>
+
+/** 拦截网关单次裁决结构（usage_logs.intercept）。 */
+export type InterceptVerdict = {
+  kind: 'pass' | 'block'
+  by: string
+  keyword?: string
+  rule?: string
+  route?: { kind: string; target: string; score?: number }
+}
+
 /** 单次上游尝试，`request_attempts` 直出，按 `attemptNumber` 升序构成供应商链。 */
 export type ProviderChainItem = {
   attemptNumber: number
@@ -26,13 +38,24 @@ export type ProviderChainItem = {
   upstreamStatus: number | null
   /** 错误归属域：client / provider / platform。 */
   errorScope: string | null
+  errorCode?: string | null
+  upstreamType?: string | null
+  errorDetails?: LogErrorDetails | null
   /** 本次尝试的终态（success / exhausted / cooldown / …）。 */
   terminalState: string | null
   action: string | null
   /** 该次尝试是否已把响应提交给下游（= 最终服务方）。 */
   downstreamCommitted: boolean
-  /** 排队等槽耗时。 */
+  /** 网关发给槽位内核的单跳 request_id，用于对照 `docker logs kin-NN`。 */
+  hopRequestId?: string | null
+  providerRunId?: string | null
+  providerTurnId?: string | null
+  providerAttemptId?: number | null
+  providerRequestId?: string | null
+  /** 调度总耗时，包含实际排队；历史记录没有拆分。 */
   waitMs: number | null
+  queueWaitMs: number | null
+  schedulingMs: number | null
   ttftMs: number | null
   latencyMs: number | null
   startedAt: string | null
@@ -75,15 +98,45 @@ export type SpecialSetting = {
 /** 缓存写入 TTL 口径，由 5m / 1h 写入量派生。`mixed` = 两者都写了。 */
 export type CacheTtlApplied = '5m' | '1h' | 'mixed' | null
 
-/** 归一后的思考强度。原始字段见后端 `reasoningEffortOf()`。 */
+/** 发往槽位的思考强度。调用方值优先，否则模型缺省。见 `loggedReasoningEffort()`。 */
 export type ReasoningEffort =
-  'none' | 'minimal' | 'auto' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  | 'none'
+  | 'minimal'
+  | 'auto'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra'
+
+/** 进行中请求（Redis 实时态）元数据。全部可选，向后兼容。 */
+export type UsageLogLiveMeta = {
+  phase?: string
+  attempt_count?: number
+  attemptCount?: number
+  started_at?: number
+  startedAt?: number
+  ttft_ms?: number | null
+  ttftMs?: number | null
+  vm_id?: string | null
+  vmId?: string | null
+  account_id?: string | null
+  accountId?: string | null
+  active_provider?: string | null
+  activeProvider?: string | null
+}
 
 /** 滚动日志的一行。`null` = 本行该字段为空（vm2api 不产出的 hub 字段已整体删去）。 */
 export type UsageLogRow = {
   /** `usage_logs.id`（`log_<12hex>`），游标 tiebreaker。 */
   id: string
   requestId: string | null
+  /** 是否仍在处理中（Redis 在飞请求合并到第 1 页顶部时为 true）。 */
+  in_flight?: boolean
+  inFlight?: boolean
+  /** 进行中请求的实时阶段与当前尝试节点。 */
+  _live?: UsageLogLiveMeta | null
   /** ISO-8601，请求完成时刻。 */
   createdAt: string
   userId: string | null
@@ -97,6 +150,10 @@ export type UsageLogRow = {
   sessionId: string | null
   /** 客户端请求带来的会话：Claude Code `metadata.user_id` / `x-claude-code-session-id` 等。 */
   clientSessionId: string | null
+  /** 入站剥离前的客户端 device id。 */
+  inboundDeviceId: string | null
+  upstreamStatus?: number | null
+  upstream400Message?: string | null
   /** 最终服务的账号展示名（`final_account_id` 优先）。 */
   providerName: string | null
   accountId: string | null
@@ -118,11 +175,13 @@ export type UsageLogRow = {
   logMode: 'normal' | 'debug' | null
   inputTokens: number
   outputTokens: number
-  cacheCreationInputTokens: number
+  /** null = 上游未报告写入量，不等于明确写入 0。 */
+  cacheCreationInputTokens: number | null
   cacheReadInputTokens: number
   cacheCreation5mInputTokens: number
   cacheCreation1hInputTokens: number
   cacheTtlApplied: CacheTtlApplied
+  /** 实际总量：cache-exclusive input + output + 读 + 写，不是 input+output。 */
   totalTokens: number
   /** 官方标准价合计（`total_cost`）；null = 未计价。 */
   costUsd: number | null
@@ -131,8 +190,20 @@ export type UsageLogRow = {
   groupCostMultiplier: number | null
   costBreakdown: CostBreakdown | null
   durationMs: number | null
-  /** 首 token 耗时（`first_token_ms`）。 */
+  /**
+   * 首字节 / 首个协议事件（`first_byte_ms`），相对入口。
+   * 历史行或未观测到上游协议事件为 `null`，不用别的时间估。
+   */
+  firstByteMs: number | null
+  /** 首个生成内容/进度（`first_token_ms`），包括 thinking、工具名称和参数。 */
   ttftMs: number | null
+  /**
+   * 上游输出窗口（`generation_ms`）：首个协议事件到终止生成事件
+   *（Claude `message_delta.stop_reason` / Responses `response.completed`）。
+   * 含不可见推理，不含 HTTP/trailer/cleanup。历史行 / 单包窗口为 `null`，
+   * 禁止用总耗时减 TTFT 估。
+   */
+  generationMs: number | null
   stopReason: string | null
   attemptCount: number | null
   finalState: string | null
@@ -140,8 +211,10 @@ export type UsageLogRow = {
   via: string | null
   stream: boolean | null
   hasTools: boolean | null
-  /** OpenAI service tier（原样小写）。 */
+  /** OpenAI service tier 发出值（原样小写），计费按此档。 */
   serviceTier: string | null
+  /** 上游 `response.service_tier` 回显；与 serviceTier 不同即档位被上游改写。 */
+  upstreamServiceTier: string | null
   /** Anthropic speed：`fast` | `standard`。 */
   speed: string | null
   /** 长上下文（1M）计价档是否生效；null = 未计价。 */
@@ -153,6 +226,13 @@ export type UsageLogRow = {
   errorOwner: 'client' | 'provider' | 'platform' | null
   errorCode: string | null
   errorMessage: string | null
+  upstreamType?: string | null
+  errorDetails?: LogErrorDetails | null
+  /** 网关裁决 JSON（via / keyword / rule / route）。 */
+  intercept?: InterceptVerdict | null
+  /** classifyJev 实际 POST 的 state。送审上下文，不是模型指出的命中句。 */
+  jevState: string | null
+
   /** 平台侧拦截（distill / refusal / guard …），由 errorClass/finalState 映射。 */
   blockedBy: string | null
   blockedReason: string | null
@@ -202,10 +282,18 @@ export type UsageLogFilters = {
   endpoint?: string
   /** (`protocol`) */
   protocol?: string
+  /** (`via`) 精确匹配路由/拦截器标签（如 jev / hard-regex / refusal-guard / distill-detect）。 */
+  via?: string
+  /** (`final_state`) 精确匹配终态（如 policy_blocked / refusal_device / refusal_session）。 */
+  finalState?: string
+  /** (`upstream_risk_errors=1`) 上游 400/401/403/422 风险与错误诊断行。 */
+  upstreamRiskErrors?: boolean
   /** (`status_code`) 精确状态码。 */
   statusCode?: number
   /** (`exclude_status_200=1`) 只看非 2xx；与 statusCode 互斥，后者优先。 */
   excludeStatus200?: boolean
+  /** (`failed_only=1`) 所有失败请求，包含非 2xx 与外层 2xx 但流内终态失败（如 rejected/incomplete/failed）。 */
+  failedOnly?: boolean
   /** (`model_mismatch=1`) */
   modelMismatch?: boolean
   /** (`min_attempt_count`) 只看 `attempt_count >= n`，「有重试」= 2。 */
@@ -263,9 +351,11 @@ export type UsageLogFilterOptions = {
 /** `GET /api/panel/usage-logs/session-suggestions?q=&limit=` 的 `data`：出站会话 id 前缀匹配，最新优先。 */
 export type UsageLogSessionSuggestions = string[]
 
-/** 近 N 分钟内有请求的出站会话（vm2api 只在请求完成时落库，没有「进行中」态）。 */
+/** 近 N 分钟内有请求（含进行中请求）的出站会话。 */
 export type ActiveSession = {
   sessionId: string
+  /** 窗口内仅 1 次请求且无工具（旁路请求），不与其它会话合并。 */
+  oneOff: boolean
   /** 该出站会话最近一行对应的客户端会话 id。 */
   clientSessionId: string | null
   userName: string | null
@@ -282,6 +372,12 @@ export type ActiveSession = {
   lastDurationMs: number | null
   totalTokens: number
   totalCost: number
+  /** 该会话当前是否有进行中的请求。 */
+  in_progress?: boolean
+  inProgress?: boolean
+  /** 该会话当前在飞请求并发数。 */
+  inflight_count?: number
+  inflightCount?: number
 }
 
 /** `GET /api/panel/usage-logs/active-sessions?minutes=5&limit=50` 的 `data`。 */
@@ -289,6 +385,8 @@ export type ActiveSessionsData = {
   minutes: number
   /** 窗口内去重会话数（不受 limit 截断）。 */
   total: number
+  /** total 中「单次、无工具」的会话数。 */
+  oneOffTotal: number
   sessions: ActiveSession[]
 }
 
@@ -305,7 +403,17 @@ export type UsageLogsOverview = {
   todayCost: number
   todayActualCost: number
   todayErrors: number
+  todayTokens: number
+  todayInputTokens: number
+  todayOutputTokens: number
+  todayCacheReadTokens: number
+  todayCacheCreationTokens: number
+  todayCacheCreation5mTokens: number
+  todayCacheCreation1hTokens: number
+  /** cache_read / (input + cache_read + cache_write)，0-1。 */
+  todayCacheHitRate: number
   todayAvgDurationMs: number | null
+  todayAvgTtftMs: number | null
   /** 昨日同一时刻之前的累计，用于「较昨日同期」。 */
   yesterdayRequests: number
   yesterdayCost: number

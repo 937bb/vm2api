@@ -1,28 +1,30 @@
 import { describe, expect, it } from 'vitest'
-import {
-  alignTelemetryDraft,
-  matchSeedPreset,
-  SEED_PRESETS,
-} from './seed-policy-card'
-import { telemetryEnabled } from './telemetry-policy'
+import { seedDraftOf, seedSaveBody, seedSaveState } from './seed-settings'
 
-describe('seed card follows the telemetry bit', () => {
-  it('shows the standard preset as telemetry on', () => {
-    expect(telemetryEnabled(SEED_PRESETS.standard)).toBe(true)
-    expect(matchSeedPreset(SEED_PRESETS.standard)).toBe('standard')
+describe('seed edit intent and publication acknowledgment', () => {
+  it('does not undo an external opt-out from a stale unlocked theme draft', () => {
+    const baseline = seedDraftOf({
+      seed_policy: { telemetry_disabled: false },
+      settings_json: { theme: 'dark' },
+    })
+    const body = seedSaveBody({ ...baseline, theme: 'light' }, baseline)
+    expect(body).not.toHaveProperty('telemetry_disabled')
+    expect(body).not.toHaveProperty('do_not_track')
   })
 
-  it('drops contradictory mirrors so the switch stays on', () => {
-    const draft = alignTelemetryDraft({
-      telemetry_disabled: false,
-      disable_nonessential_traffic: false,
-      do_not_track: true,
-      reject_client_settings: true,
-      reject_client_metadata_identity: true,
-    })
-    expect(telemetryEnabled(draft)).toBe(true)
-    expect(draft.disable_nonessential_traffic).toBe(true)
-    expect(draft.do_not_track).toBe(false)
-    expect(matchSeedPreset(draft)).toBe('standard')
+  it('does not treat saved or published policy as native acknowledgment', () => {
+    expect(
+      seedSaveState({ saved: true, published: false, applied: false })
+    ).toBe('saved')
+    expect(
+      seedSaveState({ saved: true, published: true, applied: false })
+    ).toBe('published')
+    expect(seedSaveState({ saved: true, published: true, applied: true })).toBe(
+      'applied'
+    )
+    expect(seedSaveState({ saved: true, service: { supported: false } })).toBe(
+      'unsupported'
+    )
+    expect(seedSaveState({})).toBe('unknown')
   })
 })

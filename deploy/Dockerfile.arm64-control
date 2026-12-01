@@ -1,20 +1,37 @@
 # ARM64 control plane with the linux amd64 slot payloads pinned in deploy/payload.json.
 # Runtime dependencies are pinned independently of the checkout VERSION.
-ARG NODE_IMAGE=node:22-bookworm-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c
+ARG NODE_IMAGE=node:22-bookworm-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d
 # The prebuilt Rust payloads require GLIBC_2.39 (Ubuntu 24.04).
 ARG AMD64_RUNTIME_IMAGE=ubuntu:24.04@sha256:f610ab94648195aa356059f5b41d6085c9d4d903c072430cdd1af7bdb646106b
+# Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
+ARG RUST_IMAGE=rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
 FROM --platform=linux/amd64 ${AMD64_RUNTIME_IMAGE} AS amd64-runtime
 
 FROM --platform=linux/arm64 golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS helpers
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=arm64
-WORKDIR /src/worker
-COPY worker/go.mod worker/go.sum ./
-RUN go mod download
-COPY worker/ ./
-RUN go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-egress ./cmd/kin-egress \
+WORKDIR /src
+COPY worker/go.mod worker/go.sum ./worker/
+RUN cd worker && go mod download
+COPY worker/ ./worker/
+COPY api-kernel/go.mod api-kernel/go.sum ./api-kernel/
+COPY redact/go.mod redact/go.sum ./redact/
+RUN cd api-kernel && go mod download && cd ../redact && go mod download
+COPY api-kernel/ ./api-kernel/
+COPY redact/ ./redact/
+RUN cd worker && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-egress ./cmd/kin-egress \
     && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-worker ./cmd/kin-worker \
     && GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-egress ./cmd/kin-egress \
-    && GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-worker ./cmd/kin-worker
+    && GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-worker ./cmd/kin-worker \
+    && CGO_ENABLED=0 GOARCH=amd64 go build -buildvcs=false -trimpath -o /out/amd64/kin-slot-gate ./cmd/kin-slot-gate \
+    && cd ../api-kernel && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-api-kernel ./cmd/kin-api-kernel \
+    && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
+
+FROM --platform=linux/arm64 ${RUST_IMAGE} AS scheduler
+WORKDIR /src/scheduler
+COPY scheduler/ ./
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler \
+    && mkdir -p /out \
+    && cp target/release/kin-scheduler /out/kin-scheduler
 
 FROM --platform=linux/arm64 ${NODE_IMAGE} AS web
 RUN npm install -g pnpm@10
@@ -30,10 +47,29 @@ COPY deploy/payload.json deploy/payload.json
 COPY scripts/fetch-payload.mjs scripts/fetch-payload.mjs
 RUN node scripts/fetch-payload.mjs --dest /payload
 
+# Native CLI only for local ARM slots; the portable x86 payload stays untouched.
+FROM --platform=linux/arm64 ${NODE_IMAGE} AS native-cli
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY deploy/build-native-cli.py deploy/arm64-cli.json ./
+COPY --from=payload /payload/share/wrap-cli/cli-node /input/cli-node
+RUN python3 build-native-cli.py --payload /input/cli-node --output /native-cli \
+    --manifest arm64-cli.json --cache /tmp/native-cli-tools
+
+# Only the x86 libraries the amd64 payloads load (verified by check-x86-deps.py below),
+# dereferenced so the image does not carry the whole 48M multiarch directory.
+# libz.so.1 is not in any DT_NEEDED: kin-computer is a onefile bundle whose unpacked
+# child loads it from the system at run time (traced with LD_DEBUG=libs).
+FROM --platform=linux/arm64 ${NODE_IMAGE} AS x86-libs
+COPY --from=amd64-runtime /usr/lib/x86_64-linux-gnu/ /src/
+RUN mkdir /out && cd /src && cp -L ld-linux-x86-64.so.2 libc.so.6 libm.so.6 libgcc_s.so.1 \
+    libstdc++.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libz.so.1 /out/
+
 FROM --platform=linux/arm64 docker:27-cli@sha256:851f91d241214e7c6db86513b270d58776379aacc5eb9c4a87e5b47115e3065c AS dockercli
 FROM --platform=linux/arm64 ${NODE_IMAGE}
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 \
+    && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
@@ -42,25 +78,36 @@ RUN npm ci --omit=dev --no-audit --no-fund
 COPY src ./src
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
+COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
+COPY docker/kin-kvm/guest/kin-kernel-cpu ./docker/kin-kvm/guest/kin-kernel-cpu
+COPY docker/kin-kvm/guest/kin-crag-apparmor ./docker/kin-kvm/guest/kin-crag-apparmor
+COPY docker/kin-kvm/guest/kin-crag-license ./docker/kin-kvm/guest/kin-crag-license
+COPY docker/kin-kvm/guest/kin-crag-subscription ./docker/kin-kvm/guest/kin-crag-subscription
 COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/amd64/ /opt/vm2api/cluster-bin-amd64/
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
+COPY --from=native-cli /native-cli/ /opt/vm2api/image-native-cli/
 # Only the remaining x86 executables need these libraries and loader under QEMU.
-COPY --from=amd64-runtime /usr/lib/x86_64-linux-gnu/ /usr/lib/x86_64-linux-gnu/
-COPY --from=amd64-runtime /usr/lib64/ /usr/lib64/
-RUN test -e /lib64 || ln -s usr/lib64 /lib64
+COPY --from=x86-libs /out/ /usr/lib/x86_64-linux-gnu/
+RUN mkdir -p /usr/lib64 \
+    && ln -sf ../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /usr/lib64/ld-linux-x86-64.so.2 \
+    && { test -e /lib64 || ln -s usr/lib64 /lib64; }
+COPY deploy/check-x86-deps.py ./deploy/check-x86-deps.py
 # The standard entrypoint refreshes bind-mounted helpers from image-bin on boot.
-COPY --from=helpers /out/kin-egress /out/kin-worker /opt/vm2api/image-bin/
+COPY --from=helpers /out/kin-egress /out/kin-worker /out/kin-api-kernel /out/kin-redact /opt/vm2api/image-bin/
+COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
 COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
-    /opt/vm2api/image-wrap-cli/cli-node /opt/vm2api/image-wrap-cli/cc-node \
+    /opt/vm2api/image-wrap-cli/cli-node \
     && rm -f /opt/vm2api/src/lib/oauth/auth.js \
     && cp -a /opt/vm2api/src/config /opt/vm2api/image-config \
-    && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share
+    && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share \
+    && python3 /opt/vm2api/deploy/check-x86-deps.py /opt/vm2api/image-bin \
+       /opt/vm2api/image-wrap-cli /opt/vm2api/image-crag /opt/vm2api/cluster-bin-amd64
 ENV NODE_ENV=production \
     HOST=127.0.0.1 \
     PORT=8787 \
@@ -71,8 +118,14 @@ ENV NODE_ENV=production \
     KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
     KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
+    KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
+    KIN_API_KERNEL_BIN=/opt/vm2api/bin/kin-api-kernel \
+    KIN_REDACT_BIN=/opt/vm2api/bin/kin-redact \
+    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler \
     KIN_CLUSTER_WORKER_BIN=/opt/vm2api/cluster-bin-amd64/kin-worker \
     KIN_CLUSTER_EGRESS_BIN=/opt/vm2api/cluster-bin-amd64/kin-egress \
+    KIN_CLUSTER_GATE_BIN=/opt/vm2api/cluster-bin-amd64/kin-slot-gate \
+    KIN_NATIVE_CLI_ROOT=/opt/vm2api/image-native-cli \
     DOCKER_DEFAULT_PLATFORM=linux/amd64
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]

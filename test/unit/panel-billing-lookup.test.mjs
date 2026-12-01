@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { buildUsage, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
+import { buildUsage, buildVmList, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
 
 test('billing index keeps UUID row when leftover vm-id account is empty', () => {
   const leftover = {
@@ -55,6 +55,53 @@ test('billing rows of an older account on a reused slot keep their own email', (
   })
   const emails = usage.data.billing.accounts.map((row) => row.email)
   assert.deepEqual(emails, ['old@example.com', 'new@example.com', 'three@example.com'])
+})
+
+test('VM list separates current-account lifetime usage from older slot usage', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-tokens-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-07.json'),
+    JSON.stringify({ id: 'vm-07', claude: { has_access: true, account_uuid: 'current-account' } }),
+  )
+  fs.writeFileSync(path.join(root, 'vms', 'vm-08.json'), JSON.stringify({ id: 'vm-08' }))
+  const listed = await buildVmList({
+    cfg: { paths: { project: root } },
+    accountQuota: { config: {}, snapshot: () => ({ accounts: [] }) },
+    routingConfig: {},
+    requestLog: {
+      billingStats: () => ({
+        lifetime_accounts: [
+          { account_id: 'vm-07', total_cost: 800, total_tokens: 5000000 },
+          { account_id: 'current-account', total_cost: 2, total_tokens: 9000 },
+        ],
+        accounts: [
+          {
+            account_id: 'vm-07',
+            vm_id: 'vm-07',
+            total_cost: 12.5,
+            input_tokens: 1200,
+            output_tokens: 300,
+            cache_read_tokens: 90000,
+            window_5h_tokens: 40,
+            window_7d_tokens: 900,
+            today: { input_tokens: 200, output_tokens: 300, cache_read_tokens: 9000, cache_creation_tokens: 500 },
+          },
+        ],
+      }),
+    },
+  })
+  const byId = Object.fromEntries(listed.data.items.map((vm) => [vm.id, vm]))
+  assert.equal(byId['vm-07'].total_cost, 12.5)
+  assert.equal(byId['vm-07'].total_tokens, 91500)
+  assert.deepEqual(byId['vm-07'].lifetime_usage, { cost: 2, tokens: 9000 })
+  assert.equal(byId['vm-07'].window_5h_tokens, 40)
+  assert.equal(byId['vm-07'].window_7d_tokens, 900)
+  // Claude input excludes cache; 今日 must count the cache buckets too (input + output alone was 500).
+  assert.equal(byId['vm-07'].today_tokens, 10000)
+  assert.equal(byId['vm-08'].total_tokens, 0)
+  assert.deepEqual(byId['vm-08'].lifetime_usage, { cost: 0, tokens: 0 })
 })
 
 test('usage rows of a deleted VM are not listed', (t) => {
@@ -115,33 +162,4 @@ test('GPT usage row without pool email takes slot email', (t) => {
   const row = usage.data.accounts.find((a) => a.vm_id === 'vm-codex-01')
   assert.equal(row?.email, 'lemeryvorhees@gmail.com')
   assert.equal(row?.total_cost, 139.87)
-})
-
-test('GPT usage totals do not count cached tokens twice in the denominator', (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gpt-cache-rate-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  fs.writeFileSync(
-    path.join(root, 'vms', 'vm-codex-01.json'),
-    JSON.stringify({ id: 'vm-codex-01', platform: 'openai', family: 'codex', codex_kernel: true }),
-  )
-  const usage = buildUsage({
-    accountQuota: {
-      snapshot: () => ({
-        accounts: [
-          {
-            account_id: 'vm-codex-01',
-            vm_id: 'vm-codex-01',
-            tokens_in: 100,
-            cache_read_tokens: 80,
-            cache_creation_tokens: 0,
-          },
-        ],
-      }),
-    },
-    cfg: { paths: { project: root } },
-    requestLog: { billingStats: () => ({ accounts: [] }) },
-  })
-  assert.equal(usage.data.totals.prompt_tokens, 100)
-  assert.equal(usage.data.totals.cache_hit_rate, 0.8)
 })

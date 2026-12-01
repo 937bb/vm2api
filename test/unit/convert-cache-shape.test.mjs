@@ -6,6 +6,34 @@ import { prepareCliHopBody } from '../../src/lib/protocol/outbound-attempt.mjs'
 
 const MODEL = 'claude-sonnet-5'
 
+test('Chat assistant cache boundaries survive alongside tool calls without mutating input', () => {
+  const control = { type: 'ephemeral', scope: 'global' }
+  const input = {
+    model: MODEL,
+    messages: [
+      { role: 'user', content: 'Hello' },
+      {
+        role: 'assistant',
+        content: [
+          'prefix ',
+          { type: 'output_text', text: '  cached answer\n', annotations: [], cache_control: control },
+        ],
+        tool_calls: [{ id: 'tool_1', type: 'function', function: { name: 'Read', arguments: '{"path":"a"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'tool_1', content: 'done' },
+    ],
+  }
+  const before = structuredClone(input)
+  const out = toClaudeMessages('openai.chat', input).claude
+  assert.deepEqual(out.messages[1].content, [
+    { type: 'text', text: 'prefix ' },
+    { type: 'text', text: '  cached answer\n', cache_control: control },
+    { type: 'tool_use', id: 'tool_1', name: 'Read', input: { path: 'a' } },
+  ])
+  assert.equal(out.messages[2].content[0].tool_use_id, 'tool_1')
+  assert.deepEqual(input, before)
+})
+
 function stampMap(body) {
   const hits = []
   for (const [i, block] of (body.system || []).entries()) {
@@ -32,7 +60,7 @@ function rewriteStamps(body) {
   )
 }
 
-test('openai.chat / messages / responses convert to the same cacheable block shape', () => {
+test('openai.chat / messages / responses convert to blocks and retain caller cache boundaries', () => {
   const chat = toClaudeMessages('openai.chat', {
     model: MODEL,
     max_tokens: 256,
@@ -110,8 +138,10 @@ test('openai.chat / messages / responses convert to the same cacheable block sha
     assert.deepEqual(body.tools[0].cache_control, { type: 'ephemeral', ttl: '1h' })
   }
 
-  assert.deepEqual(rewriteStamps(chat), rewriteStamps(messages))
-  assert.deepEqual(rewriteStamps(responses), rewriteStamps(messages))
+  const callerStamps = ['tools[0]', 'messages[2].content[0]']
+  assert.deepEqual(rewriteStamps(chat), callerStamps)
+  assert.deepEqual(rewriteStamps(messages), callerStamps)
+  assert.deepEqual(rewriteStamps(responses), [...callerStamps, 'messages[4].content[0]'])
 })
 
 test('unofficial cli-hop converts openai.chat and messages to the same marked shape', () => {
@@ -130,7 +160,7 @@ test('unofficial cli-hop converts openai.chat and messages to the same marked sh
     toClaudeMessages('anthropic.messages', { model: MODEL, max_tokens: 256, messages: turns }).claude,
     { unofficial: true, cacheTtl: '1h' },
   )
-  assert.deepEqual(stampMap(fromChat), ['messages[2].content[0]', 'messages[4].content[0]'])
+  assert.deepEqual(stampMap(fromChat), ['system[0]', 'messages[2].content[0]', 'messages[4].content[0]'])
   assert.deepEqual(stampMap(fromMessages), stampMap(fromChat))
   assert.deepEqual(
     fromChat.messages.map((message) => message.role),

@@ -1,12 +1,15 @@
+import { mayRepairAutoModeReminder, repairAutoModeReminders } from './auto-mode-reminder.mjs'
+import { isEmptyEffortValue } from './log-fields.mjs'
 import { defaultMaxTokensForModel } from './model-policy.mjs'
 
 /**
  * Sanitize Anthropic Messages body for official API.
  *
- * Credential-forwarding (sub2api-style): drop client-private / OpenAI leftover
+ * Credential forwarding: drop client-private and leftover OpenAI
  * keys, pass through unknown official fields such as output_config.
  */
 const DROP_TOP = new Set([
+  'caller_cwd',
   'settings',
   'claude_settings',
   'env',
@@ -115,6 +118,21 @@ export function applyStructuredOutput(out, source = {}) {
 
 /** OpenAI / client leftovers Anthropic TextBlock rejects as Extra inputs. */
 const DROP_CONTENT_KEYS = new Set(['annotations'])
+const SMALL_TEXT_TURN_CHARS = 4096
+
+export function isSmallTextTurn(body) {
+  if (body?.messages?.length !== 1 || body.tools?.length) return false
+  const message = body.messages[0]
+  if (message?.role !== 'user') return false
+  const content = message.content
+  const text =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content) && content.length === 1 && content[0]?.type === 'text'
+        ? content[0].text
+        : null
+  return typeof text === 'string' && text.length <= SMALL_TEXT_TURN_CHARS
+}
 
 /** Drop content-block fields the public Messages schema rejects (annotations, …). */
 export function stripIllegalContentFields(content) {
@@ -160,8 +178,22 @@ export function promoteContentToBlocks(content) {
 export function promoteSystemToBlocks(system) {
   if (system == null || system === '') return system
   if (typeof system === 'string') return [{ type: 'text', text: system }]
-  if (!Array.isArray(system)) return system
+  if (!Array.isArray(system)) return [canonicalSystemBlock(system, 'system')]
   return system.map((block) => (typeof block === 'string' ? { type: 'text', text: block } : block))
+}
+
+function canonicalSystemBlock(block, param) {
+  if (typeof block === 'string') return { type: 'text', text: block }
+  if ((block?.type === 'text' || block?.type === undefined) && typeof block?.text === 'string') {
+    return block.type === 'text' ? block : { ...block, type: 'text' }
+  }
+  const code = 'invalid_system_block'
+  const message = `${param}: must be a text block with a string text field`
+  throw Object.assign(new Error(message), {
+    status: 400,
+    code,
+    body: { type: 'error', error: { type: 'invalid_request_error', code, param, message } },
+  })
 }
 
 /**
@@ -169,9 +201,18 @@ export function promoteSystemToBlocks(system) {
  * blocks. Kernel restamp and applyCacheBreakpoints only hang markers on blocks,
  * so every inbound protocol must leave this shape before persona / hop.
  */
-export function canonicalizeClaudeMessagesShape(body) {
+export function canonicalizeClaudeMessagesShape(body, { preserveContentShape = false } = {}) {
   if (!body || typeof body !== 'object') return body
   const out = { ...body }
+  if (preserveContentShape) {
+    if (Array.isArray(out.messages)) {
+      out.messages = out.messages.map((message) => {
+        if (!message || message.role === 'system' || typeof message.content !== 'string') return message
+        return { ...message, content: [{ type: 'text', text: message.content }] }
+      })
+    }
+    return out
+  }
   if (out.system != null) out.system = promoteSystemToBlocks(out.system)
   if (Array.isArray(out.messages)) {
     out.messages = out.messages.map((message) => {
@@ -182,45 +223,152 @@ export function canonicalizeClaudeMessagesShape(body) {
   return out
 }
 
-export function sanitizeAnthropicBody(body, { strictPassthrough = false } = {}) {
+export function reusableContentBlock(block) {
+  if (!block || typeof block !== 'object' || typeof block.type !== 'string' || !block.type) return false
+  for (const key of DROP_CONTENT_KEYS) {
+    if (Object.hasOwn(block, key)) return false
+  }
+  return (
+    block.type !== 'text' ||
+    (typeof block.text === 'string' && !!block.text.trim() && !mayRepairAutoModeReminder(block.text))
+  )
+}
+
+function reusableContent(content) {
+  for (const block of content) {
+    if (!reusableContentBlock(block)) return false
+    if (block.type === 'tool_result' && Array.isArray(block.content) && !reusableContent(block.content)) return false
+  }
+  return true
+}
+
+function hasEmptyEffortKey(config) {
+  return (
+    config != null &&
+    typeof config === 'object' &&
+    !Array.isArray(config) &&
+    Object.prototype.hasOwnProperty.call(config, 'effort') &&
+    isEmptyEffortValue(config.effort)
+  )
+}
+
+function withoutEmptyEffort(config) {
+  if (!hasEmptyEffortKey(config)) return { value: config, changed: false }
+  const next = { ...config }
+  delete next.effort
+  return { value: Object.keys(next).length ? next : undefined, changed: true }
+}
+
+/**
+ * Treat empty / null / whitespace-only effort as omitted across top-level
+ * output_config, CRAG effort aliases, and per-message output_config so every
+ * downstream hop fills the model default instead of forwarding an empty value.
+ */
+export function stripEmptyEffort(body) {
   if (!body || typeof body !== 'object') return body
-  if (strictPassthrough) {
-    const out = { ...body }
-    normalizeStop(out)
+  let out = body
+  const ensureCopy = () => {
+    if (out === body) out = { ...body }
     return out
   }
+  const topConfig = withoutEmptyEffort(body.output_config)
+  if (topConfig.changed) {
+    const target = ensureCopy()
+    if (topConfig.value === undefined) delete target.output_config
+    else target.output_config = topConfig.value
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'effort') && isEmptyEffortValue(body.effort)) {
+    delete ensureCopy().effort
+  }
+  const cragOptions = withoutEmptyEffort(body.crag_options)
+  if (cragOptions.changed) {
+    const target = ensureCopy()
+    if (cragOptions.value === undefined) delete target.crag_options
+    else target.crag_options = cragOptions.value
+  }
+  if (Array.isArray(body.messages)) {
+    let messagesChanged = false
+    const messages = body.messages.map((message) => {
+      if (!message || typeof message !== 'object') return message
+      const msgConfig = withoutEmptyEffort(message.output_config)
+      if (!msgConfig.changed) return message
+      messagesChanged = true
+      const next = { ...message }
+      if (msgConfig.value === undefined) delete next.output_config
+      else next.output_config = msgConfig.value
+      return next
+    })
+    if (messagesChanged) ensureCopy().messages = messages
+  }
+  return out
+}
 
-  const out = copyOfficialAnthropicFields(body)
+export function canReuseCanonicalHistory(messages) {
+  if (!Array.isArray(messages) || !messages.length) return false
+  let previousRole = 'assistant'
+  for (const message of messages) {
+    const role = message?.role
+    if ((role !== 'user' && role !== 'assistant') || role === previousRole) return false
+    if (hasEmptyEffortKey(message.output_config)) return false
+    if (!Array.isArray(message.content) || !message.content.length || !reusableContent(message.content)) return false
+    previousRole = role
+  }
+  return true
+}
+
+export function sanitizeAnthropicBody(
+  body,
+  { preserveContentShape = false, onSystemBlock, reuseCanonicalHistory = false, preserveConsecutiveUser = false } = {},
+) {
+  if (!body || typeof body !== 'object') return body
+
+  let out = copyOfficialAnthropicFields(body)
   applyStructuredOutput(out, body)
+  out = stripEmptyEffort(out)
 
-  if (Array.isArray(out.system)) {
-    const blocks = out.system
-      .map((b) => {
-        if (typeof b === 'string') return { type: 'text', text: b }
-        if (b && typeof b.text === 'string') {
-          const block = { type: 'text', text: b.text }
-          if (b.cache_control) block.cache_control = b.cache_control
-          return block
-        }
-        return b && typeof b === 'object' ? b : null
-      })
-      .filter(Boolean)
-    out.system = blocks
+  if (!preserveContentShape && out.system != null && typeof out.system !== 'string') {
+    const list = Array.isArray(out.system)
+    out.system = (list ? out.system : [out.system]).map((value, index) => {
+      const source = canonicalSystemBlock(value, list ? `system[${index}]` : 'system')
+      const block = { type: 'text', text: source.text }
+      if (source.citations !== undefined) block.citations = source.citations
+      if (source.cache_control) block.cache_control = source.cache_control
+      onSystemBlock?.(block, index)
+      return block
+    })
   }
 
-  normalizeAnthropicMessages(out)
-  stripIllegalBodyContentFields(out)
+  const reuseHistory =
+    !preserveContentShape &&
+    (typeof reuseCanonicalHistory === 'function'
+      ? reuseCanonicalHistory(out.messages)
+      : reuseCanonicalHistory && canReuseCanonicalHistory(out.messages))
+  if (reuseHistory) {
+    if (Array.isArray(out.system)) out.system = stripIllegalContentFields(out.system)
+  } else {
+    if (reuseCanonicalHistory && Array.isArray(out.messages)) {
+      out.messages = out.messages.map((message) => (message && typeof message === 'object' ? { ...message } : message))
+    }
+    normalizeAnthropicMessages(out, { preserveConsecutiveUser })
+    stripIllegalBodyContentFields(out)
+  }
+  out = ensureCompactionContextManagement(out)
 
   if (Array.isArray(out.tools) && out.tools.length === 0) delete out.tools
   // Do not overwrite caller max_tokens (thinking budget). Only fill if missing.
   if (!out.max_tokens) out.max_tokens = defaultMaxTokensForModel(out.model)
-  if (out.tool_choice && !out.tools) delete out.tool_choice
   normalizeStop(out)
-  return canonicalizeClaudeMessagesShape(out)
+  const normalized = reuseHistory ? out : canonicalizeClaudeMessagesShape(out, { preserveContentShape })
+  if (reuseHistory && out.system != null) out.system = promoteSystemToBlocks(out.system)
+  // A nonempty source string becomes the first block; lifted history only appends.
+  if (!preserveContentShape && onSystemBlock && typeof body.system === 'string') {
+    onSystemBlock(normalized.system?.[0], 0)
+  }
+  return normalized
 }
 
 /**
- * Sub2API-style Messages repair before the Anthropic hop:
+ * Messages repair before the Anthropic hop:
  *   - leading system / developer turns (before the first user) lift into top-level system
  *   - mid-conversation role:system after a user turn is kept when the model/beta allow it
  *   - unknown roles (admin, tool, function, …) become user
@@ -238,8 +386,12 @@ export function sanitizeAnthropicBody(body, { strictPassthrough = false } = {}) 
  *     control which the per-message effort beta allows as the first entry
  *   - a system turn that cannot be kept still contributes its effort the same way
  */
-export function normalizeAnthropicMessages(body, { keepMidConversationSystem = true } = {}) {
+export function normalizeAnthropicMessages(
+  body,
+  { keepMidConversationSystem = true, preserveConsecutiveUser = false } = {},
+) {
   if (!body || !Array.isArray(body.messages)) return body
+  repairAutoModeReminders(body)
 
   const keepMessageEffort = modelSupportsPerMessageEffort(body.model)
   const systemParts = []
@@ -263,9 +415,30 @@ export function normalizeAnthropicMessages(body, { keepMidConversationSystem = t
         if (effort) trailingEmptyEffort = effort
         continue
       }
+      if (!seenUser && keepMidConversationSystem) {
+        const split = splitLeadingSystemProtocolMessage(message)
+        if (split.hasProtocolBlocks) {
+          if (split.textBlocks.length) {
+            appendLiftedSystemMessage(systemParts, mapped, { ...message, content: split.textBlocks })
+          }
+          if (effort) {
+            liftedContentEffort = null
+            trailingEmptyEffort = null
+          }
+          mapped.push(keptAnthropicMessage({ ...message, content: split.remainingBlocks }, 'system'))
+          continue
+        }
+        if (message.clear_at != null) {
+          if (effort) {
+            liftedContentEffort = null
+            trailingEmptyEffort = null
+          }
+          mapped.push(keptAnthropicMessage(message, 'system'))
+          continue
+        }
+      }
       if (!seenUser || !keepMidConversationSystem) {
-        const text = contentToPlainText(message.content)
-        if (text) systemParts.push(text)
+        appendLiftedSystemMessage(systemParts, mapped, message)
         if (effort) liftedContentEffort = effort
         continue
       }
@@ -283,12 +456,16 @@ export function normalizeAnthropicMessages(body, { keepMidConversationSystem = t
     mapped.push(keptAnthropicMessage(message, nextRole))
   }
 
-  const merged = mergeConsecutiveAnthropicMessages(mapped)
-  if (merged.length && merged[0].role !== 'user' && !isEmptyEffortControl(merged[0])) {
+  const merged = mergeConsecutiveAnthropicMessages(mapped, { preserveConsecutiveUser })
+  if (merged.length && merged[0].role !== 'user' && !isLeadingSystemControl(merged[0])) {
     merged.unshift({ role: 'user', content: '.' })
   }
 
   body.messages = merged
+  if (messagesContainCompactionBlock(body.messages) && !hasCompactionStrategyEdit(body.context_management)) {
+    body.context_management = ensureCompactionContextManagement(body).context_management
+  }
+  repairAutoModeReminders(body)
   if (systemParts.length) body.system = appendSystemParts(body.system, systemParts)
   if (!keepMessageEffort && (trailingEmptyEffort || liftedContentEffort)) {
     applyLiftedEffort(body, trailingEmptyEffort || liftedContentEffort)
@@ -307,22 +484,40 @@ export function liftMidConversationSystemMessages(body) {
   return normalizeAnthropicMessages({ ...body, messages: body.messages.slice() }, { keepMidConversationSystem: false })
 }
 
-function contentToPlainText(content) {
-  if (typeof content === 'string') return content.trim()
-  if (Array.isArray(content)) {
-    return content
-      .map((part) => {
-        if (typeof part === 'string') return part
-        if (part?.type === 'text' || part?.type === 'input_text' || part?.type === 'output_text') {
-          return part.text || ''
-        }
-        return ''
-      })
-      .filter((text) => String(text).trim())
-      .join('\n')
-      .trim()
+/**
+ * Append lifted instructions to local output arrays without flattening blocks.
+ * A leading system keeps its cache controls. For instructions lifted from the
+ * middle of a conversation, keep their controls at the preceding history
+ * boundary: moving a 5m control into system can put it before a message's 1h
+ * control and make an otherwise valid request fail. Dedicated text anchors
+ * preserve every control without overwriting existing markers or attaching one
+ * to thinking. Instruction text still belongs to system, and tool results stay
+ * first in the following user message. Empty per-turn controls remain untouched.
+ */
+export function appendLiftedSystemMessage(systemParts, messages, message) {
+  const content = message.content
+  const parts = Array.isArray(content) ? content : [content]
+  const blocks = parts.flatMap((part) => {
+    if (typeof part === 'string') return part ? [{ type: 'text', text: part }] : []
+    if (!part || typeof part !== 'object' || typeof part.text !== 'string' || !part.text) return []
+    if (part.type != null && !['text', 'input_text', 'output_text'].includes(part.type)) return []
+    return [stripIllegalContentBlock({ ...part, type: 'text' })]
+  })
+  const previousIndex = messages.findLastIndex((item) => item.role === 'user' || item.role === 'assistant')
+  const anchors = []
+  for (const block of blocks) {
+    if (previousIndex < 0 || !block.cache_control) {
+      systemParts.push(block)
+      continue
+    }
+    const { cache_control, ...instruction } = block
+    systemParts.push(instruction)
+    anchors.push({ type: 'text', text: '\u200b', cache_control })
   }
-  return String(content?.text || '').trim()
+  if (anchors.length) {
+    const previous = messages[previousIndex]
+    messages[previousIndex] = { ...previous, content: [...asContentBlocks(previous.content), ...anchors] }
+  }
 }
 
 function keptAnthropicMessage(message, role) {
@@ -336,6 +531,40 @@ function messageOutputConfigEffort(message) {
   return typeof effort === 'string' && effort.trim() ? effort : null
 }
 
+const SYSTEM_PROTOCOL_CONTROL_BLOCK_TYPES = new Set(['tool_addition', 'tool_removal', 'tool_reference'])
+
+function isSystemProtocolControlBlock(block) {
+  return Boolean(block && typeof block === 'object' && SYSTEM_PROTOCOL_CONTROL_BLOCK_TYPES.has(block.type))
+}
+
+function isLiftableSystemTextBlock(part) {
+  if (typeof part === 'string') return true
+  if (!part || typeof part !== 'object') return false
+  return (
+    typeof part.text === 'string' && (part.type == null || ['text', 'input_text', 'output_text'].includes(part.type))
+  )
+}
+
+function splitLeadingSystemProtocolMessage(message) {
+  const content = message?.content
+  if (!Array.isArray(content)) {
+    return { hasProtocolBlocks: false, textBlocks: [], remainingBlocks: [] }
+  }
+  const textBlocks = []
+  const remainingBlocks = []
+  let hasProtocolBlocks = false
+  for (const part of content) {
+    if (part == null) continue
+    if (isLiftableSystemTextBlock(part)) {
+      textBlocks.push(part)
+    } else {
+      if (isSystemProtocolControlBlock(part)) hasProtocolBlocks = true
+      remainingBlocks.push(part)
+    }
+  }
+  return { hasProtocolBlocks, textBlocks, remainingBlocks }
+}
+
 function isEmptyEffortControl(message) {
   const role = String(message?.role || '')
     .trim()
@@ -345,6 +574,16 @@ function isEmptyEffortControl(message) {
     anthropicContentIsEmpty(message?.content) &&
     !!messageOutputConfigEffort(message)
   )
+}
+
+function isLeadingSystemControl(message) {
+  if (isEmptyEffortControl(message)) return true
+  const role = String(message?.role || '')
+    .trim()
+    .toLowerCase()
+  if (role !== 'system' && role !== 'developer') return false
+  if (message?.clear_at != null && !anthropicContentIsEmpty(message?.content)) return true
+  return Array.isArray(message?.content) && message.content.some(isSystemProtocolControlBlock)
 }
 
 /**
@@ -357,7 +596,7 @@ function modelSupportsPerMessageEffort(modelId = '') {
     .trim()
     .toLowerCase()
     .replace(/\[1m\]$/i, '')
-  return /^claude-(?:(?:fable|mythos)-5[-.]1|opus-5(?:[-.]5)?|(?:sonnet|haiku)-5[-.]5)(?:-|$)/.test(id)
+  return /^claude-(?:(?:fable|mythos)-5[-.](?:1|2)|opus-5(?:[-.]5)?|(?:sonnet|haiku)-5[-.]5)(?:-|$)/.test(id)
 }
 
 function applyLiftedEffort(body, effort) {
@@ -409,6 +648,51 @@ export function dropEmptySystemControlTurns(body) {
   return out
 }
 
+export const DEFAULT_COMPACTION_EDIT = Object.freeze({ type: 'compact_20260112' })
+
+export function messagesContainCompactionBlock(messages) {
+  if (!Array.isArray(messages)) return false
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) {
+      if (block && typeof block === 'object' && block.type === 'compaction') return true
+    }
+  }
+  return false
+}
+
+export function hasCompactionStrategyEdit(contextManagement) {
+  if (!contextManagement || typeof contextManagement !== 'object' || Array.isArray(contextManagement)) return false
+  if (!Array.isArray(contextManagement.edits)) return false
+  return contextManagement.edits.some(
+    (edit) => edit && typeof edit === 'object' && typeof edit.type === 'string' && edit.type.startsWith('compact_'),
+  )
+}
+
+/**
+ * Anthropic rejects any request whose `messages[]` carry a `compaction` block
+ * unless `context_management.edits` includes a matching `compact_*` strategy
+ * (e.g. after prepending a synthetic `user` turn before a leading compacted
+ * `assistant` turn). Preserves any existing `compact_*` strategy verbatim.
+ */
+export function ensureCompactionContextManagement(body) {
+  if (!body || typeof body !== 'object') return body
+  if (!messagesContainCompactionBlock(body.messages)) return body
+  if (hasCompactionStrategyEdit(body.context_management)) return body
+  const base =
+    body.context_management && typeof body.context_management === 'object' && !Array.isArray(body.context_management)
+      ? body.context_management
+      : {}
+  const existingEdits = Array.isArray(base.edits) ? base.edits : []
+  return {
+    ...body,
+    context_management: {
+      ...base,
+      edits: [...existingEdits, { ...DEFAULT_COMPACTION_EDIT }],
+    },
+  }
+}
+
 /** `output_config` / `clear_at` are per-turn controls, not content. */
 export function messageHasTurnControls(message) {
   if (!message || typeof message !== 'object') return false
@@ -429,11 +713,21 @@ export function anthropicContentIsEmpty(content) {
   })
 }
 
-export function mergeConsecutiveAnthropicMessages(messages) {
+export function mergeConsecutiveAnthropicMessages(
+  messages,
+  { preserveConsecutiveUser = false, preserveConsecutiveSystem = false } = {},
+) {
   const out = []
   for (const message of messages) {
     const last = out[out.length - 1]
-    if (!last || last.role !== message.role || messageHasTurnControls(last) || messageHasTurnControls(message)) {
+    if (
+      !last ||
+      last.role !== message.role ||
+      (preserveConsecutiveUser && message.role === 'user') ||
+      (preserveConsecutiveSystem && (message.role === 'system' || message.role === 'developer')) ||
+      messageHasTurnControls(last) ||
+      messageHasTurnControls(message)
+    ) {
       out.push({ ...message })
       continue
     }
@@ -454,11 +748,9 @@ function asContentBlocks(content) {
 }
 
 function appendSystemParts(existing, parts) {
-  const extra = parts.filter(Boolean)
-  if (!extra.length) return existing
-  const blocks = extra.map((text) => ({ type: 'text', text }))
-  if (existing == null || existing === '') return blocks
-  return [...promoteSystemToBlocks(existing), ...blocks]
+  if (!parts.length) return existing
+  if (existing == null || existing === '') return parts
+  return [...promoteSystemToBlocks(existing), ...parts]
 }
 
 function normalizeStop(out) {

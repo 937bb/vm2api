@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
 import { applySseSocketTuning, createRespond, parseRequestUrl, readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -47,6 +48,26 @@ test('writeSSEHeaders uses optional tcpNodelay getter', () => {
   assert.equal(nodelay, null)
 })
 
+test('json marks non-retryable policy errors for clients', () => {
+  const { json } = createRespond({ rewrite: { enabled: false } })
+  let status = null
+  let headers = null
+  let body = null
+  const res = {
+    writeHead(nextStatus, nextHeaders) {
+      status = nextStatus
+      headers = nextHeaders
+    },
+    end(nextBody) {
+      body = JSON.parse(nextBody)
+    },
+  }
+  json(res, 400, { error: { code: 'refusal_guard', details: { retryable: false } } })
+  assert.equal(status, 400)
+  assert.equal(headers['x-should-retry'], 'false')
+  assert.deepEqual(body.error.details, { retryable: false })
+})
+
 test('default max body fallback is 128MB', () => {
   const src = fs.readFileSync(new URL('../../src/lib/core/config.mjs', import.meta.url), 'utf8')
   assert.match(src, /KIN_MAX_BODY \|\| 128 \* 1024 \* 1024/)
@@ -77,7 +98,9 @@ test('oversized protocol body returns 413 before scheduling', async () => {
     Buffer.from('{"model":"claude-sonnet-5","messages":[{"role":"user","content":"hello hello"}]}'),
   ])
   req.headers = {}
-  const res = { statusCode: 0, body: null, on() {} }
+  const res = new EventEmitter()
+  res.statusCode = 0
+  res.body = null
   await handleProtocol(req, res, 'anthropic.messages', '/v1/messages')
   assert.equal(scheduled, false)
   assert.equal(res.statusCode, 413)

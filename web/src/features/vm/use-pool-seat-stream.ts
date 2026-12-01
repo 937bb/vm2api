@@ -48,20 +48,54 @@ const SEAT_FIELDS = [
   'inflight',
 ] as const
 
+function sameSessions(a: Vm['seat_sessions'], b: Vm['seat_sessions']) {
+  const left = a ?? []
+  const right = b ?? []
+  if (left.length !== right.length) return false
+  return left.every((seat, i) => {
+    const other = right[i]
+    return (
+      seat.index === other?.index &&
+      seat.session_id === other?.session_id &&
+      seat.state === other?.state &&
+      seat.inflight === other?.inflight &&
+      seat.subagents_running === other?.subagents_running &&
+      seat.subagents_queued === other?.subagents_queued &&
+      seat.subagents_max === other?.subagents_max &&
+      (seat.held_until ?? null) === (other?.held_until ?? null)
+    )
+  })
+}
+
+/** 席位流会改写的查询。列表轮询和这些键共用缓存，旧响应不能盖掉更新的席位帧。 */
+export function isLiveSeatQueryKey(key: readonly unknown[]): boolean {
+  if (key[0] !== 'panel') return false
+  if (key[1] === 'vms' && key.length === 2) return true
+  if (key[1] === 'dashboard') return true
+  if (key[1] === 'vm' && key.length === 3) return true
+  return false
+}
+
 /** 席位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
-  if (vm.seats_max == null) return vm
+  if (vm.gemini || vm.seats_max == null) return vm
   const live = snap.seats[vm.id]
   // 缺席的 VM 只清零计数；上限不在帧里，保留列表接口给的值。
   const next = {
     seats_used: live?.seats_used ?? 0,
     seats_max: live?.seats_max ?? vm.seats_max,
     seats_grace: live?.seats_grace ?? 0,
+    seat_sessions: live?.sessions ?? [],
     queue_depth: live?.queue_depth ?? 0,
     conc_waiting: live?.conc_waiting ?? 0,
     inflight: live?.inflight ?? 0,
   }
-  if (SEAT_FIELDS.every((key) => vm[key] === next[key])) return vm
+  if (
+    SEAT_FIELDS.every((key) => vm[key] === next[key]) &&
+    sameSessions(vm.seat_sessions, next.seat_sessions)
+  ) {
+    return vm
+  }
   return { ...vm, ...next }
 }
 
@@ -126,6 +160,9 @@ export function usePoolSeatStream() {
     const listKey = vmsListQueryOptions().queryKey
     const ctrl = new AbortController()
     let retry: number | undefined
+    let liveSnap: PoolSeatSnapshot | null = null
+    let streamOpen = false
+    let applying = false
 
     const patchVms = (patch: (vm: Vm) => Vm, queue?: PoolSeatSnapshot) => {
       qc.setQueryData<VmList>(listKey, (prev) =>
@@ -165,6 +202,27 @@ export function usePoolSeatStream() {
       )
     }
 
+    const applyLiveSnap = () => {
+      if (!liveSnap || applying) return
+      applying = true
+      try {
+        const snap = liveSnap
+        patchVms((vm) => mergeSeatVm(vm, snap), snap)
+      } finally {
+        applying = false
+      }
+    }
+
+    // 列表 / 总览 / 详情的 refetch 整份替换缓存。连接还在时，用最近一帧席位盖回去，
+    // 否则请求进行中会被发出更早的轮询清成 0。setQueryData 自身的通知在 applying 里跳过。
+    const unsubscribe = qc.getQueryCache().subscribe((event) => {
+      if (applying || !streamOpen || !liveSnap) return
+      if (event.type !== 'updated') return
+      if (event.action.type !== 'success') return
+      if (!isLiveSeatQueryKey(event.query.queryKey)) return
+      applyLiveSnap()
+    })
+
     const connect = async () => {
       if (!hasSession()) return
       let fatal = false
@@ -176,6 +234,7 @@ export function usePoolSeatStream() {
         // 鉴权失败不重连：等下次挂载（重新登录后）再订阅。
         if (res.status === 401 || res.status === 403) fatal = true
         if (!res.ok || !res.body) return
+        streamOpen = true
         const reader = res.body.pipeThrough(new TextDecoderStream()).getReader()
         let buffer = ''
         for (;;) {
@@ -187,7 +246,8 @@ export function usePoolSeatStream() {
             try {
               if (frame.event === 'seats') {
                 const snap = JSON.parse(frame.data) as PoolSeatSnapshot
-                patchVms((vm) => mergeSeatVm(vm, snap), snap)
+                liveSnap = snap
+                applyLiveSnap()
               } else if (frame.event === 'proxy') {
                 const snap = JSON.parse(frame.data) as PoolProxySnapshot
                 patchVms((vm) => mergeProxyVm(vm, snap))
@@ -200,6 +260,7 @@ export function usePoolSeatStream() {
       } catch {
         // 网络中断或 abort：abort 由 finally 判定，不重连。
       } finally {
+        streamOpen = false
         if (!ctrl.signal.aborted && !fatal) {
           retry = window.setTimeout(() => void connect(), RETRY_MS)
         }
@@ -208,6 +269,9 @@ export function usePoolSeatStream() {
 
     void connect()
     return () => {
+      unsubscribe()
+      streamOpen = false
+      liveSnap = null
       ctrl.abort()
       clearTimeout(retry)
     }

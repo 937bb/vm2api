@@ -37,6 +37,8 @@ export class VmPoolsRepo {
     this._addMember = db.prepare('INSERT INTO vm_pool_members (pool_id, vm_id, created_at) VALUES (?, ?, ?)')
     this._other = db.prepare('SELECT pool_id FROM vm_pool_members WHERE vm_id = ? AND pool_id != ?')
     this._keyCount = db.prepare('SELECT COUNT(*) AS n FROM api_keys WHERE vm_pool_id = ? AND deleted_at IS NULL')
+    this._deleteVm = db.prepare('DELETE FROM vm_pool_members WHERE vm_id = ?')
+    this._memberVmIds = db.prepare('SELECT DISTINCT vm_id FROM vm_pool_members')
   }
 
   _ids(poolId) {
@@ -119,11 +121,36 @@ export class VmPoolsRepo {
     const info = this._delete.run(id)
     return info.changes > 0
   }
+
+  /**
+   * Drop a slot from every pool. A deleted slot used to keep its membership
+   * row, which the panel could neither show nor remove: every save of that
+   * pool then failed with "槽位 X 不存在" even though X no longer existed.
+   */
+  removeVm(vmId) {
+    const info = this._deleteVm.run(String(vmId))
+    return Number(info.changes) || 0
+  }
+
+  /** Drop memberships for slots outside `knownIds`; returns the ids removed. */
+  pruneUnknown(knownIds) {
+    const known = new Set([...knownIds].map(String))
+    const stale = this._memberVmIds
+      .all()
+      .map((row) => row.vm_id)
+      .filter((vmId) => !known.has(vmId))
+    for (const vmId of stale) this._deleteVm.run(vmId)
+    return stale
+  }
 }
 
 function mapConstraint(error) {
   const message = String(error?.message || error)
-  if (/UNIQUE/i.test(message) && /vm_pools|name/i.test(message)) {
+  const code = String(error?.code || error?.pgCode || '')
+  if (
+    (code === '23505' || /UNIQUE|duplicate key/i.test(message)) &&
+    /vm_pools|name/i.test(message + ' ' + String(error?.constraint || ''))
+  ) {
     return Object.assign(new Error('账号池名称已存在'), { code: 'vm_pool_name_taken' })
   }
   return error

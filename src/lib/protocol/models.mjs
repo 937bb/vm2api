@@ -15,7 +15,7 @@ import {
 } from './model-policy.mjs'
 import { hasClaudeCode1mSuffix, stripClaudeCode1mSuffix } from './context-1m.mjs'
 import { isGptSeriesId } from './gpt-ids.mjs'
-import { listGptPolicyModels } from './gpt-model-policy.mjs'
+import { listGptFastAliases, listGptPolicyModels, listImageToolModels } from './gpt-model-policy.mjs'
 
 const FAMILY_ALIASES = new Map([
   ['sonnet', 'sonnet'],
@@ -23,6 +23,20 @@ const FAMILY_ALIASES = new Map([
   ['haiku', 'haiku'],
   ['fable', 'fable'],
 ])
+
+/**
+ * Claude catalog ids are hyphenated; the marketing form callers type is dotted
+ * (claude-opus-5.5 → claude-opus-5-5). Normalize every dotted claude-* id here
+ * instead of listing them one by one, so a new x.y model never has to be added
+ * to a hardcoded map to stay routable. Only digit.digit inside a claude- id is
+ * rewritten: gpt-/codex- ids keep their dots, and dated or already-hyphenated
+ * ids (claude-haiku-4-5-20251001, claude-3-5-haiku) are returned unchanged.
+ */
+export function canonicalizeDottedClaudeId(raw) {
+  const s = String(raw || '')
+  if (!/^claude-/i.test(s)) return s
+  return s.replace(/(\d)\.(\d)/g, '$1-$2')
+}
 
 /** @type {{ at: number, ids: string[], aliases: string[], source: string|null }} */
 let cache = { at: 0, ids: [], aliases: [], source: null }
@@ -42,9 +56,9 @@ export function seedModelCatalog() {
   return setModelCatalog(ids, { source: 'model-policy' })
 }
 
-function listGptPublicModels() {
+export function listGptPublicModels(mappingKeys = []) {
   try {
-    return listGptPolicyModels().map((m) => ({
+    const models = listGptPolicyModels().map((m) => ({
       id: m.id,
       object: 'model',
       type: 'model',
@@ -54,6 +68,35 @@ function listGptPublicModels() {
       enabled: m.enabled !== false,
       source: 'gpt-model-policy',
     }))
+    return [
+      ...models,
+      ...listGptFastAliases({ mappingKeys }).map((m) => ({
+        ...m,
+        object: 'model',
+        type: 'model',
+        owned_by: 'openai',
+      })),
+    ]
+  } catch {
+    return []
+  }
+}
+
+/** Enabled GPT image models, listed like OpenAI's own /v1/models so clients can find them. */
+function listImagePublicModels() {
+  try {
+    return listImageToolModels()
+      .filter((m) => m.enabled)
+      .map((m) => ({
+        id: m.id,
+        object: 'model',
+        type: 'model',
+        display_name: m.display_name,
+        owned_by: 'openai',
+        family: 'gpt-image',
+        enabled: true,
+        source: 'gpt-model-policy',
+      }))
   } catch {
     return []
   }
@@ -63,12 +106,12 @@ function listGptPublicModels() {
  * Local catalog for GET /v1/models and boot. Does not touch workers.
  * groupType is the key's group_type: openai lists GPT only, anthropic lists Claude only, all lists both.
  */
-export function gatewayModelCatalog({ groupType = 'all' } = {}) {
+export function gatewayModelCatalog({ groupType = 'all', mappingKeys = [] } = {}) {
   seedModelCatalog()
   try {
     loadModelPolicy()
   } catch {}
-  const gpt = groupType === 'anthropic' ? [] : listGptPublicModels()
+  const gpt = groupType === 'anthropic' ? [] : [...listGptPublicModels(mappingKeys), ...listImagePublicModels()]
   const claude = groupType === 'openai' ? [] : listOfficialModels()
   return {
     object: 'list',
@@ -82,7 +125,8 @@ export function isCatalogModelId(id) {
   if (s.endsWith('-') || s.endsWith('.')) return false
   if (/\.md$/i.test(s)) return false
   if (/^(gpt-[a-z0-9.-]+|codex-[a-z0-9.-]+)$/i.test(s)) return s.split(/[-.]/).length >= 2
-  if (!/^claude-(opus|sonnet|haiku|fable|3)[a-z0-9.-]*$/i.test(s)) return false
+  if (!/^claude-(opus|sonnet|haiku|fable|mythos|3)[a-z0-9.-]*$/i.test(s) && s !== 'auto') return false
+  if (s === 'auto') return true
   return s.split('-').length >= 3
 }
 
@@ -96,7 +140,7 @@ export const SEED_MODEL_IDS = Object.freeze(
 )
 
 function modelRank(id) {
-  const body = String(id).replace(/^claude-(opus|sonnet|haiku|fable|3)-/i, '')
+  const body = String(id).replace(/^claude-(opus|sonnet|haiku|fable|mythos|3)-/i, '')
   return body.split(/[-.]/).map((p) => {
     if (/^\d{8}$/.test(p)) return Number(p)
     if (/^\d+$/.test(p)) return Number(p)
@@ -167,8 +211,9 @@ export function resolveCatalogModel(raw, ids = cache.ids) {
   if (!m) return { ok: false, reason: 'empty' }
   const popped = m.split('/').filter(Boolean).pop() || m
   const want1m = hasClaudeCode1mSuffix(popped)
-  const bare = stripClaudeCode1mSuffix(popped)
+  const bare = canonicalizeDottedClaudeId(stripClaudeCode1mSuffix(popped))
   const lower = bare.toLowerCase()
+  if (lower === 'auto') return { ok: true, model: 'auto' }
   if (FAMILY_ALIASES.has(lower)) {
     const fam = FAMILY_ALIASES.get(lower)
     // Bare `opus` stays on the policy target. Rank would promote claude-opus-5-5;
@@ -199,17 +244,7 @@ export function resolveCatalogModel(raw, ids = cache.ids) {
 export function setModelCatalog(ids, { source = 'go-slot-worker' } = {}) {
   cache = {
     at: Date.now(),
-    ids: [
-      ...new Set(
-        (ids || [])
-          .map((id) => {
-            if (id === 'claude-fable-5.1') return 'claude-fable-5-1'
-            if (id === 'claude-opus-5.5') return 'claude-opus-5-5'
-            return id
-          })
-          .filter((id) => isCatalogModelId(id)),
-      ),
-    ],
+    ids: [...new Set((ids || []).map(canonicalizeDottedClaudeId).filter((id) => isCatalogModelId(id)))],
     aliases: [...FAMILY_ALIASES.keys()],
     source,
   }
@@ -281,7 +316,7 @@ export function validateOfficialModel(model) {
   }
 
   const bare = stripClaudeCode1mSuffix(m.split('/').filter(Boolean).pop() || m)
-  const id = bare
+  const id = canonicalizeDottedClaudeId(bare)
 
   if (
     /^(gemini|deepseek|mistral|grok|text-|davinci)/i.test(id) ||

@@ -6,8 +6,14 @@
  * vs the exit IP). After every bind the slot adopts the proxy's detected zone,
  * unless the operator pinned one by hand (`vm.timezone_source === 'manual'`).
  */
+import fs from 'node:fs'
 import { validTimezone } from '../core/timezone.mjs'
-import { isLocalEgressProxy } from './egress.mjs'
+import {
+  fingerprintDir,
+  pushLiveSlotTimezoneSync,
+  syncSlotIdentityTimezoneAndPreset,
+} from '../identity/slot-computer.mjs'
+import { isLocalEgressProxy, localEgressIdForNode } from './egress.mjs'
 import { slotHost } from './slot-host.mjs'
 import { getVm, persistVmTimezone } from './vm-registry.mjs'
 
@@ -34,8 +40,17 @@ export async function syncVmTimezoneFromProxy(
   const boundRow = vm.proxy?.id === bound ? vm.proxy : { id: bound }
   const host = slotHost(vm)
   let timezone = ''
-  if (bound && host.nodeId && isLocalEgressProxy(boundRow)) {
-    // px-local's row geo is the control plane's; this slot leaves from its node.
+  const nodeRow = host.nodeId ? localEgressIdForNode(host.nodeId) : null
+  if (bound && nodeRow && isLocalEgressProxy(boundRow) && proxyPool.getProxyByIdWithAuth?.(nodeRow)) {
+    // The slot leaves from its own node: that VPS's local row carries its geo.
+    timezone = proxyPool.proxyTimezone(nodeRow)
+    if (!timezone && detect) {
+      const detected = await proxyPool.detectGeo(nodeRow)
+      if (!detected?.ok) return skip(detected?.error || 'geo_lookup_failed')
+      timezone = validTimezone(detected.geo?.timezone)
+    }
+  } else if (bound && host.nodeId && isLocalEgressProxy(boundRow)) {
+    // No node row (local egress never seeded): ask the node's route directly.
     let url
     try {
       url = host.localExitProxyUrl(vm)
@@ -59,13 +74,27 @@ export async function syncVmTimezoneFromProxy(
     // zone as hand-pinned once the operator opted back into following.
     if (persist && force && vm.timezone_source !== 'proxy_geo') {
       persistVmTimezone(projectRoot, id, timezone, { source: 'proxy_geo' })
+    } else if (persist && fs.existsSync(fingerprintDir(projectRoot, id))) {
+      try {
+        syncSlotIdentityTimezoneAndPreset(projectRoot, vm, { timezone, locale: vm.locale })
+      } catch {}
     }
     return { ok: true, applied: false, timezone, reason: 'already_current' }
   }
   if (!persist) return { ok: true, applied: true, timezone, reason: null }
   const summary = persistVmTimezone(projectRoot, id, timezone, { source: 'proxy_geo' })
   if (!summary) return skip('persist_failed')
+  if (vm.status === 'running' && fs.existsSync(fingerprintDir(projectRoot, id))) {
+    await pushLiveSlotTimezoneSync(projectRoot, { ...vm, timezone }).catch(() => null)
+  }
   return { ok: true, applied: true, timezone, reason: null }
+}
+
+/** A slot without a zone takes its exit's; a set zone (manual or already synced) stays. */
+export async function fillVmTimezoneFromExit(projectRoot, proxyPool, vmId) {
+  const vm = getVm(projectRoot, vmId)
+  if (!vm?.proxy?.id || validTimezone(vm.timezone)) return null
+  return syncVmTimezoneFromProxy(projectRoot, proxyPool, vmId, { force: true })
 }
 
 function skip(reason) {

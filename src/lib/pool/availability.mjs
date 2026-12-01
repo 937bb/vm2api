@@ -7,18 +7,21 @@ import {
   effectiveRateWindow,
   headerHardBlocked,
   headerWindowOrEmpty,
+  noResetRejectUntilMs,
   parseResetMs,
   WINDOW_5H_MS,
   WINDOW_7D_MS,
 } from './quota-window.mjs'
 import { GATE_DRAINING, GATE_GATED, gateZone, quotaGateOf } from './quota-gate.mjs'
 import { DEFAULT_TIER_POLICIES } from './quota-tiers.mjs'
+import { resolveSlotState } from './schedule-state.mjs'
 import { isOfficialUsageRateLimited } from '../oauth/crs-usage-probe.mjs'
 import { expiresAtToMs } from '../oauth/oauth-credentials.mjs'
 import {
   isAuthCooldownReason,
   isGrantRevoked,
   isLiveDiskGrant,
+  currentAccessOutlivesGrantError,
   probeOlderThanRefresh,
 } from './schedule-eligibility.mjs'
 
@@ -27,8 +30,19 @@ export const INVALID_CREDENTIAL_TEXT = '无效凭证'
 export const AUTH_COOLDOWN_TEXT = '鉴权冷却'
 export const REVOKE_TEXT = 'revoke'
 /** Dead grant only. Do not match stale-access 401 (`authentication_failed_after_refresh`) or `/usage` 429. */
+export const TRANSIENT_CREDENTIAL_REFRESH_FAIL = /worker_output_invalid|refresh_rejected|refresh_denied/i
 export const CREDENTIAL_REFRESH_FAIL =
-  /oauth_invalid_grant|invalid_grant|refresh_token_missing|refresh token not found|oauth_revoked|oauth_no_refresh|oauth_cleared|credential_refresh_failed/i
+  /oauth_invalid_grant|invalid_grant|refresh_token_missing|refresh_token_invalid|refresh token not found|oauth_revoked|oauth_no_refresh|oauth_cleared|credential_refresh_failed|worker_output_invalid|refresh_rejected|refresh_denied|token_revoked|invalidated oauth token/i
+/**
+ * Non-grant refresh failures that carry no revocation wording (e.g. worker's
+ * bare `refresh_failed` or `refresh_outcome_unknown`) and therefore miss
+ * `CREDENTIAL_REFRESH_FAIL`. Pre-exchange setup / transport codes
+ * (`proxy_required`, `config_failed`, `worker_upgrade_required`,
+ * `upstream_transport_error`) are intentionally excluded so proxy or config
+ * repairs can recover the slot instead of locking it as `no_credential`.
+ */
+export const EXPIRED_CREDENTIAL_REFRESH_FAIL =
+  /^(?:refresh_failed|oauth_refresh_failed|refresh_outcome_unknown|invalid_refresh_token|credential_required)$/i
 
 function liveAccessTtlMs(vm = {}, workerCredential = {}, expiresAt = null) {
   return (
@@ -41,6 +55,24 @@ function liveAccessTtlMs(vm = {}, workerCredential = {}, expiresAt = null) {
 
 function currentRefreshError(vm = {}, refreshError = null) {
   return refreshError || vm?.claude?.refresh_error || vm?.refresh_error || null
+}
+
+/**
+ * True when every expiry we can see for this slot is already in the past.
+ * Takes the latest of them so a stale control-plane copy cannot outvote a
+ * fresher ticket the worker reports. Unknown expiry is never "expired".
+ */
+export function isAccessExpiredEverywhere({
+  vm = {},
+  expiresAt = null,
+  workerCredential = null,
+  now = Date.now(),
+} = {}) {
+  const known = [expiresAt, workerCredential?.expires_at, vm?.claude?.expires_at, vm?.expires_at]
+    .map((v) => expiresAtToMs(v))
+    .filter((ms) => Number.isFinite(ms) && ms > 0)
+  if (!known.length) return false
+  return Math.max(...known) <= now
 }
 
 /** True when the slot already has a live access ticket after a later refresh. */
@@ -64,7 +96,36 @@ export function isCredentialRefreshFailed({
 } = {}) {
   if (isOfficialUsageRateLimited(probe)) return false
   const recordedError = currentRefreshError(vm, refreshError)
-  const accessLive = isLiveRefreshedAccess({ vm, expiresAt, workerCredential, now }) && !recordedError
+  // Expired ticket + a recorded OAuth refresh failure cannot serve a single
+  // request: the CLI starts without a valid token and the slot only times out
+  // (the circuit then reports a "kernel fault"). Worker codes such as a bare
+  // `refresh_failed` carry no grant wording, so `CREDENTIAL_REFRESH_FAIL` below
+  // misses them. Limit this short-circuit to actual refresh failures so
+  // pre-exchange setup codes (`proxy_required`, `config_failed`,
+  // `worker_upgrade_required`) keep their recovery path after repair.
+  if (
+    recordedError &&
+    EXPIRED_CREDENTIAL_REFRESH_FAIL.test(String(recordedError).trim()) &&
+    isAccessExpiredEverywhere({ vm, expiresAt, workerCredential, now })
+  ) {
+    return true
+  }
+  const transientRecorded = TRANSIENT_CREDENTIAL_REFRESH_FAIL.test(String(recordedError || ''))
+  const accessOutlives = currentAccessOutlivesGrantError(
+    vm,
+    {
+      schedule_disabled_reason: scheduleDisabledReason ?? vm.schedule_disabled_reason,
+      has_token: !!(vm?.has_token || vm?.has_access || vm?.claude?.has_access || workerCredential?.has_access),
+      expiresAt: expiresAt || vm?.expires_at || vm?.claude?.expires_at || workerCredential?.expires_at,
+    },
+    now,
+  )
+  // A transient refresh write failure must not eject a ticket that is still
+  // live. A leftover oauth_revoked string must not either, once this access
+  // token is still inside its TTL and the slot was not parked.
+  const accessLive =
+    isLiveRefreshedAccess({ vm, expiresAt, workerCredential, now }) &&
+    (!(recordedError && !transientRecorded) || accessOutlives)
   const staleProbe = probeOlderThanRefresh(
     {
       last_probe: probe,
@@ -72,7 +133,8 @@ export function isCredentialRefreshFailed({
     },
     { last_probe: probe },
   )
-  const bits = [scheduleDisabledReason, vm.schedule_disabled_reason, recordedError]
+  const bits = [scheduleDisabledReason, vm.schedule_disabled_reason]
+  if (!(accessLive && (transientRecorded || accessOutlives))) bits.push(recordedError)
   // Leftover worker last_error must not keep a freshly rotated ticket out of the pool.
   if (!accessLive) bits.push(workerLastError)
   if (!staleProbe && !(accessLive && isUsageRefreshSuccess(probe))) {
@@ -315,7 +377,7 @@ export function evaluateAccount({
     )
   }
 
-  // sub2api IsSchedulable: live rate_limit_reset_at / overload_until win over passive Extra.
+  // Live rate_limit_reset_at / overload_until take precedence over passive usage data.
   if (hardBlock?.until > now) {
     const overloaded = hardBlock.reason === 'overloaded'
     return finish(base, {
@@ -336,7 +398,10 @@ export function evaluateAccount({
       usable: true,
       reason: 'quota_5h_header',
       window: '5h',
-      until: quotaUntilMs({ ...quota, reset_5h: quota.reset_5h || account.unified?.headers?.['5h']?.reset }, '5h', now),
+      until:
+        quotaUntilMs({ ...quota, reset_5h: quota.reset_5h || account.unified?.headers?.['5h']?.reset }, '5h', now) ||
+        noResetRejectUntilMs(account.unified || {}, '5h') ||
+        null,
     })
   }
   if (headerHardBlocked(account.unified || {}, '7d', now) || headerHardBlocked(quota, '7d', now)) {
@@ -347,7 +412,10 @@ export function evaluateAccount({
       usable: true,
       reason: 'quota_7d_header',
       window: '7d',
-      until: quotaUntilMs({ ...quota, reset_7d: quota.reset_7d || account.unified?.headers?.['7d']?.reset }, '7d', now),
+      until:
+        quotaUntilMs({ ...quota, reset_7d: quota.reset_7d || account.unified?.headers?.['7d']?.reset }, '7d', now) ||
+        noResetRejectUntilMs(account.unified || {}, '7d') ||
+        null,
     })
   }
 
@@ -476,9 +544,9 @@ export function evaluateAccount({
   })
 }
 
-/** Extra 5h/7d reject reasons that write restriction, not 调度关. */
+/** Extra quota-window reject reasons (5h / 7d / 24h / …) that write restriction, not 调度关. */
 export function isQuotaWindowReason(reason) {
-  return /^(quota_5h|quota_7d)/.test(String(reason || ''))
+  return /^quota_\d+[mhd]/.test(String(reason || ''))
 }
 
 /** Account-scope quota / 429 parks stored on temp_unschedulable_* + runtime cooldown. */
@@ -494,41 +562,40 @@ export function isLeftoverQuotaScheduleOff(vm = {}, scheduleDisabledReason = nul
 }
 
 /**
- * Operator switch stays a boolean. Quota / cooldown / leftover Extra-off
- * collapse to restricted so the panel never paints them as 调度关.
+ * Panel verdict for one slot: on / off / unschedulable / restricted
+ * (see schedule-state.mjs). Legacy callers pass the three schedule fields;
+ * newer ones pass the whole record plus circuit / seat / session views.
  */
 export function resolveScheduleState({
+  vm = null,
   schedulable,
   scheduleManual,
   scheduleDisabledReason,
   availability = {},
   restrictionUntil = null,
   restrictionReason = null,
+  kernelFaulted = false,
+  circuit = null,
+  seats = null,
+  sessions = null,
   now = Date.now(),
 } = {}) {
-  const leftover = isLeftoverQuotaScheduleOff(
-    {
-      schedulable,
-      schedule_manual: scheduleManual,
-      schedule_disabled_reason: scheduleDisabledReason,
-    },
-    scheduleDisabledReason,
-  )
-  if (schedulable === false && !leftover) {
-    return { schedule_state: 'off', restriction_reason: null, restriction_until: null }
+  const record = vm || {
+    schedulable,
+    schedule_manual: scheduleManual,
+    schedule_disabled_reason: scheduleDisabledReason,
   }
-  const until = Number(restrictionUntil) || Number(availability.until) || 0
-  const liveRestriction = until > now
-  const restricted = liveRestriction || availability.key === 'quota' || availability.key === 'cool'
-  if (restricted) {
-    return {
-      schedule_state: 'restricted',
-      restriction_reason:
-        restrictionReason || availability.reason || (leftover ? scheduleDisabledReason : null) || null,
-      restriction_until: liveRestriction ? until : availability.until || null,
-    }
-  }
-  return { schedule_state: 'on', restriction_reason: null, restriction_until: null }
+  return resolveSlotState({
+    vm: record,
+    availability,
+    restrictionReason,
+    kernelFaulted,
+    restrictionUntil,
+    circuit,
+    seats,
+    sessions,
+    now,
+  })
 }
 
 /** True when 5h/7d is in 限制 and the account must not be scheduled or probed. */
@@ -566,7 +633,7 @@ export function credStatusFromAvailability(av = {}) {
       ? 'ok'
       : key === 'quota' || key === 'warn'
         ? 'warn'
-        : key === 'cool' || key === 'caution' || key === 'drain'
+        : key === 'cool' || key === 'caution' || key === 'drain' || key === 'rest'
           ? 'caution'
           : key === 'off'
             ? 'off'
@@ -589,9 +656,11 @@ export function credStatusFromAvailability(av = {}) {
                 ? av.reason === 'auth_cooldown'
                   ? AUTH_COOLDOWN_TEXT
                   : '冷却中'
-                : av.reason === 'oauth_revoked'
-                  ? REVOKE_TEXT
-                  : INVALID_CREDENTIAL_TEXT)
+                : key === 'rest'
+                  ? '休息时段'
+                  : av.reason === 'oauth_revoked'
+                    ? REVOKE_TEXT
+                    : INVALID_CREDENTIAL_TEXT)
   return {
     key,
     text,

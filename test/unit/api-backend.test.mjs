@@ -2,14 +2,60 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
+import { EventEmitter } from 'node:events'
+import { Readable } from 'node:stream'
 import os from 'node:os'
 import path from 'node:path'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
+import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+
+function makeMockApiScheduler(pickFn) {
+  const runtime = createMockSchedulerRuntime()
+  return {
+    pick: pickFn,
+    async acquire(requestedModel, opts = {}) {
+      const picked = pickFn(requestedModel, Date.now(), opts)
+      if (!picked?.ok) return picked
+      const epId = picked.endpoint?.id || 'ep-test'
+      const acquired = await (opts.schedulerRuntime || runtime).acquireNode({
+        ...opts,
+        nodeTypes: ['api_endpoint'],
+        allowedNodeKeys: [`api_endpoint:${epId}`],
+        model: requestedModel,
+      })
+      return {
+        ...picked,
+        leaseId: acquired.lease_id,
+        leaseTtlMs: acquired.lease_ttl_ms,
+        nodeKey: acquired.selected_node.node_key,
+        resolvedPoolId: acquired.resolved_pool_id,
+      }
+    },
+    async commitLease(leaseId, opts = {}) {
+      return (opts.schedulerRuntime || runtime).commitLease(leaseId)
+    },
+    async releaseLease(leaseId, payload = {}, opts = {}) {
+      return (opts.schedulerRuntime || runtime).releaseLease(leaseId, payload)
+    },
+  }
+}
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
-import { CRS_OFFICIAL_AGENT_PROMPT } from '../../src/lib/identity/crs-persona.mjs'
+import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
+import { CRS_OFFICIAL_AGENT_PROMPT, CRS_OFFICIAL_CLI_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import { OFFICIAL_303_HARNESS } from '../../src/lib/identity/official-profiles.mjs'
 import { sessionIdFromOutboundBody } from '../../src/lib/identity/identity-rewrite.mjs'
 import { DEFAULT_AGENT_STANDING } from '../../src/lib/identity/persona-template.mjs'
-import { resolveInferenceBackend, messagesUrl, runApiInference } from '../../src/lib/pool/api-protocol.mjs'
+import {
+  forwardAnthropicProtocolHeaders,
+  isOpenAIResponsesCommitEvent,
+  resolveInferenceBackend,
+  messagesUrl,
+  runApiInference,
+} from '../../src/lib/pool/api-protocol.mjs'
+import { OFFICIAL_CLAUDE_CLI_UA } from '../../src/lib/identity/vm-identity.mjs'
+import { createClaudeMessageAssembler, applyClaudeSSELineToMessage } from '../../src/lib/protocol/convert.mjs'
+
+const unixTest = process.platform === 'win32' ? test.skip : test
 
 function fakeResponse() {
   return { headersSent: false, on() {}, once() {}, off() {}, write() {}, end() {} }
@@ -22,15 +68,148 @@ function messageStart() {
   })}\n\n`
 }
 
-test('managed key category selects backend', () => {
+function messageStop() {
+  return `data: ${JSON.stringify({ type: 'message_stop' })}\n\n`
+}
+
+function completeAnthropicSse(extraEvents = '') {
+  return messageStart() + extraEvents + messageStop()
+}
+
+test('only a managed key explicitly marked api uses the Anthropic address path', () => {
   assert.equal(resolveInferenceBackend({ apiKeyKind: 'managed', apiKeyRecord: { category: 'api' } }), 'api')
+  assert.equal(resolveInferenceBackend({ apiKeyKind: 'managed', apiKeyRecord: { category: ' API ' } }), 'api')
   assert.equal(resolveInferenceBackend({ apiKeyKind: 'managed', apiKeyRecord: { category: 'oauth' } }), 'oauth')
   assert.equal(resolveInferenceBackend({ apiKeyKind: 'managed', apiKeyRecord: {} }), 'oauth')
+  assert.equal(resolveInferenceBackend({ apiKeyKind: 'master', headers: { 'x-kin-backend': 'api' } }), 'oauth')
+  assert.equal(resolveInferenceBackend({ apiKeyKind: 'master', apiKeyRecord: { category: 'api' } }), 'oauth')
+  assert.equal(resolveInferenceBackend({ headers: { 'x-kin-backend': 'api' } }), 'oauth')
 })
 
-test('master key defaults oauth unless x-kin-backend=api', () => {
-  assert.equal(resolveInferenceBackend({ apiKeyKind: 'master', headers: {} }), 'oauth')
-  assert.equal(resolveInferenceBackend({ apiKeyKind: 'master', headers: { 'x-kin-backend': 'api' } }), 'api')
+test('Gemini API declared tool responses expose no rawName in JSON or SSE', async (t) => {
+  let calls = 0
+  t.mock.method(http, 'request', (options, onResponse) => {
+    assert.equal(options.path, '/internal/forward')
+    calls++
+    const req = new EventEmitter()
+    req.write = (payload) => {
+      const body = JSON.parse(JSON.parse(payload).body)
+      assert.equal(body.tools[0].functionDeclarations[0].name, 'known')
+    }
+    req.end = () => {
+      const response = Readable.from([
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ functionCall: { id: 'call_known', name: 'mcp_crag_known', args: {} } }],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        })}\n\n`,
+      ])
+      response.statusCode = 200
+      response.headers = { 'content-type': 'text/event-stream' }
+      onResponse(response)
+      req.emit('close')
+    }
+    return req
+  })
+  for (const clientStream of [false, true]) {
+    let wire = ''
+    const result = await runApiInference({
+      cfg: { paths: { data: os.tmpdir() } },
+      res: { headersSent: false, write: (chunk) => (wire += chunk) },
+      protocol: 'openai.responses',
+      clientStream,
+      deliveryMode: 'verified',
+      inbound: {
+        model: 'gemini-2.5-pro',
+        input: 'check',
+        tools: [{ type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }],
+      },
+      converters: { writeSSEHeaders: () => {} },
+      scheduler: {
+        pick: () => ({
+          ok: true,
+          endpoint: { id: 'ep', kind: 'gemini', protocol: 'gemini', base_url: 'https://fixture.invalid' },
+          key: { id: 'key', api_key: 'fixture' },
+          upstream_model: 'gemini-2.5-pro',
+        }),
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.outboundBodySource, 'gemini_api', 'exercise the decoder path without restore')
+    const outputs = clientStream
+      ? wire
+          .split('\n')
+          .filter((line) => line.startsWith('data: ') && line !== 'data: [DONE]')
+          .map((line) => JSON.parse(line.slice(6)))
+      : [result.body]
+    const items = clientStream
+      ? outputs.filter((event) => event.type === 'response.output_item.done').map((event) => event.item)
+      : result.body.output
+    assert.equal(items.filter((item) => item.type === 'function_call' && item.name === 'known').length, 1)
+    const checkKeys = (value) => {
+      if (!value || typeof value !== 'object') return
+      assert.equal(Object.hasOwn(value, 'rawName'), false)
+      for (const child of Object.values(value)) checkKeys(child)
+    }
+    checkKeys(result)
+    checkKeys(outputs)
+  }
+  assert.equal(calls, 2)
+})
+
+test('tenant api-category keys cannot reach platform API endpoints', async () => {
+  const response = fakeResponse()
+  let picked = 0
+  const handler = createHandleProtocol({
+    json: (_res, status, body) => {
+      response.status = status
+      response.body = body
+      return body
+    },
+    writeSSEHeaders() {},
+    readBody: async () => ({ model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }] }),
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: os.tmpdir() },
+    },
+    requestLog: { start: () => ({ request_id: 'api-tenant-test' }), finish() {} },
+    stickyRouter: {},
+    accountQuota: {},
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {}, users: { getById: () => ({ role: 'user' }) } },
+    apiScheduler: {
+      pick: () => {
+        picked += 1
+        return { ok: false }
+      },
+    },
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfig: { failover: {} },
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+  const req = {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: { authorization: 'Bearer sk-vm-tenant', 'user-agent': 'test-client' },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { category: 'api', user_id: 'u1' },
+    once() {},
+    off() {},
+  }
+  await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
+  assert.equal(response.status, 403)
+  assert.equal(response.body.error.code, 'api_backend_forbidden')
+  assert.equal(picked, 0)
 })
 
 test('messagesUrl appends /v1/messages?beta=true', () => {
@@ -60,7 +239,7 @@ test('API backend applies the global official_full persona setting', async () =>
     req.on('end', () => {
       received = JSON.parse(Buffer.concat(chunks).toString('utf8'))
       res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.end(messageStart())
+      res.end(completeAnthropicSse())
     })
   })
   await new Promise((resolve, reject) => {
@@ -88,15 +267,14 @@ test('API backend applies the global official_full persona setting', async () =>
     requestLog: { start: () => ({ request_id: 'api-persona-test' }), finish() {} },
     stickyRouter: {},
     accountQuota: {},
-    apiKeyStore: {},
-    apiScheduler: {
-      pick: () => ({
-        ok: true,
-        endpoint: { id: 'ep-test', kind: 'claude', protocol: 'anthropic', base_url: 'https://upstream.invalid' },
-        upstream_model: 'claude-haiku-4-5',
-        key: { id: 'key-test', api_key: 'secret' },
-      }),
-    },
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    schedulerRuntime: createMockSchedulerRuntime(),
+    apiScheduler: makeMockApiScheduler(() => ({
+      ok: true,
+      endpoint: { id: 'ep-test', kind: 'claude', protocol: 'anthropic', base_url: 'https://upstream.invalid' },
+      upstream_model: 'claude-haiku-4-5',
+      key: { id: 'key-test', api_key: 'secret' },
+    })),
     apiEndpointStore: {},
     stats,
     routingConfigPath: routingFile,
@@ -113,8 +291,9 @@ test('API backend applies the global official_full persona setting', async () =>
   const req = {
     method: 'POST',
     url: '/v1/messages',
-    headers: { authorization: 'Bearer master', 'x-kin-backend': 'api', 'user-agent': 'test-client' },
-    apiKeyKind: 'master',
+    headers: { authorization: 'Bearer sk-vm-api', 'user-agent': 'test-client' },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { category: 'api' },
     once() {},
     off() {},
   }
@@ -123,12 +302,168 @@ test('API backend applies the global official_full persona setting', async () =>
     assert.equal(response.status, 200)
     assert.ok(received)
     const outbound = JSON.parse(received.body)
-    assert.equal(outbound.system.length, 4)
-    assert.equal(outbound.system[2].text, `${DEFAULT_AGENT_STANDING}\n${CRS_OFFICIAL_AGENT_PROMPT}`)
+    const texts = outbound.system.map((block) => String(block.text || ''))
+    const shape = JSON.stringify({
+      system: texts.map((t) => t.slice(0, 60)),
+      roles: outbound.messages.map((m) => m.role),
+    })
+    assert.match(texts[0], /^x-anthropic-billing-header: /, shape)
+    assert.equal(texts[1], CRS_OFFICIAL_CLI_SYSTEM, shape)
+    assert.ok(texts[2].startsWith(`${DEFAULT_AGENT_STANDING}\n${OFFICIAL_303_HARNESS}`), shape)
+    assert.equal(
+      texts.some((text) => text.includes(CRS_OFFICIAL_AGENT_PROMPT.slice(0, 80))),
+      false,
+      shape,
+    )
+    // claude-haiku-4-5 rejects mid-conversation role=system: the Environment must not reach the wire as a message.
+    assert.equal(
+      outbound.messages.some((message) => message.role === 'system'),
+      false,
+      shape,
+    )
+    assert.ok(
+      texts.some((text) => text.includes('# Environment')),
+      shape,
+    )
   } finally {
     await new Promise((resolve) => kernel.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+/**
+ * One API-backend hop against a local fake kernel, returning what reached it.
+ * `endpoint` is merged into what the scheduler picks, so a test can set
+ * `body_policy` the way an operator would (#1321).
+ */
+async function apiBackendHop({ endpoint = {}, body, reqHeaders = {}, pick, routing } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-body-policy-'))
+  const routingFile = path.join(root, 'routing.json')
+  const socketPath = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true })
+  const compatibility = routing || {
+    persona_preset: 'official_full',
+    overlay_preset: 'off',
+    agent_standing_presets: { official_full: true },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify({ compatibility }))
+  let received = null
+  const kernel = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (chunk) => chunks.push(chunk))
+    req.on('end', () => {
+      received = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(completeAnthropicSse())
+    })
+  })
+  await new Promise((resolve, reject) => {
+    kernel.once('error', reject)
+    kernel.listen(socketPath, resolve)
+  })
+  const response = fakeResponse()
+  const picks = []
+  const handler = createHandleProtocol({
+    json: (_res, status, payload) => {
+      response.status = status
+      response.body = payload
+      return payload
+    },
+    writeSSEHeaders() {},
+    readBody: async () => body || { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }] },
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: root },
+    },
+    requestLog: { start: () => ({ request_id: 'api-body-policy-test' }), finish() {} },
+    stickyRouter: {},
+    accountQuota: {},
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    schedulerRuntime: createMockSchedulerRuntime(),
+    apiScheduler: makeMockApiScheduler((...args) => {
+      picks.push(args)
+      const chosen = pick ? pick(picks.length) : endpoint
+      return {
+        ok: true,
+        endpoint: {
+          id: 'ep-test',
+          kind: 'claude',
+          protocol: 'anthropic',
+          base_url: 'https://upstream.invalid',
+          ...chosen,
+        },
+        upstream_model: 'claude-haiku-4-5',
+        key: { id: 'key-test', api_key: 'secret' },
+      }
+    }),
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    routingConfig: { compatibility, failover: {} },
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+  const req = {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: { authorization: 'Bearer sk-vm-api', 'user-agent': 'test-client', ...reqHeaders },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { category: 'api' },
+    once() {},
+    off() {},
+  }
+  try {
+    await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
+    return { received, response, outbound: received ? JSON.parse(received.body) : null, picks }
+  } finally {
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}
+
+const CALLER_SYSTEM = 'CALLER_OWN_SYSTEM_MARKER'
+const callerBody = () => ({
+  model: 'claude-haiku-4-5',
+  messages: [{ role: 'user', content: 'hello' }],
+  system: CALLER_SYSTEM,
+})
+
+test('an endpoint on body_policy=caller forwards the caller body instead of the persona (#1321)', async () => {
+  const { response, outbound } = await apiBackendHop({
+    endpoint: { body_policy: 'caller' },
+    body: callerBody(),
+  })
+  assert.equal(response.status, 200)
+  assert.ok(outbound)
+  const wire = JSON.stringify(outbound)
+  assert.ok(wire.includes(CALLER_SYSTEM), 'the caller system must survive untouched')
+  assert.equal(wire.includes(CRS_OFFICIAL_CLI_SYSTEM), false, 'no injected CLI identity')
+  assert.equal(wire.includes(DEFAULT_AGENT_STANDING), false, 'no injected agent standing')
+  assert.equal(wire.includes(OFFICIAL_303_HARNESS), false, 'no injected harness')
+  assert.equal(wire.includes('x-anthropic-billing-header'), false, 'no injected billing block')
+})
+
+test('an endpoint without body_policy still applies the configured persona (#1321)', async () => {
+  // Explicit: an absent policy is the historical path, not an accidental opt-in.
+  const { response, outbound } = await apiBackendHop({ endpoint: {}, body: callerBody() })
+  assert.equal(response.status, 200)
+  const wire = JSON.stringify(outbound)
+  assert.ok(wire.includes(CRS_OFFICIAL_CLI_SYSTEM), 'the persona identity is still injected')
+  assert.ok(wire.includes('x-anthropic-billing-header'), 'the billing block is still injected')
+})
+
+test('a caller cannot turn on body_policy through headers or body (#1321)', async () => {
+  const { outbound } = await apiBackendHop({
+    endpoint: {},
+    body: { ...callerBody(), body_policy: 'caller' },
+    reqHeaders: { 'x-kin-body-policy': 'caller', 'anthropic-beta': 'body-policy=caller' },
+  })
+  const wire = JSON.stringify(outbound)
+  assert.ok(wire.includes(CRS_OFFICIAL_CLI_SYSTEM), 'caller input must not opt the endpoint in')
+  assert.ok(wire.includes('x-anthropic-billing-header'))
 })
 
 test('OAuth cli-hop applies the resolved Protocol custom persona template', async () => {
@@ -137,6 +472,8 @@ test('OAuth cli-hop applies the resolved Protocol custom persona template', asyn
   const compatibility = {
     persona_preset: 'custom',
     persona_inject: 'rewrite',
+    // e358143c: {{timezone}} renders only when the per-preset timezone switch is on.
+    persona_timezone_presets: { custom: true },
     persona_templates: {
       custom: [{ id: 'custom', type: 'text', text: 'CUSTOM_PERSONA {{timezone}}' }],
     },
@@ -208,10 +545,13 @@ test('OAuth cli-hop applies the resolved Protocol custom persona template', asyn
 
   try {
     await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
-    assert.equal(response.status, 503)
+    assert.equal(response.status, 429)
+    assert.equal(response.body.error.message, '负载过高稍后重试')
     assert.ok(prepared?.body)
-    assert.equal(prepared.body.system.length, 1)
-    assert.equal(prepared.body.system[0].text, 'CUSTOM_PERSONA UTC')
+    // The rendered custom prompt plus billing survives without a second
+    // official-system rebuild inserting an extra identity block.
+    assert.equal(prepared.body.system.length, 2)
+    assert.ok(prepared.body.system.some((block) => String(block.text || '').includes('CUSTOM_PERSONA UTC')))
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -293,6 +633,260 @@ test('logs the session id actually sent upstream, not the caller one', async () 
   }
 })
 
+for (const previousVm of [null, 'vm-01']) {
+  test(`queued OAuth turns reuse the outbound session ${previousVm ? 'after a VM move' : 'on first bind'}`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-queued-session-'))
+    const routingFile = path.join(root, 'routing.json')
+    fs.writeFileSync(routingFile, JSON.stringify({ compatibility: {} }))
+    const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+    const key = sticky.canonicalSessionKey('queued-caller')
+    if (previousVm) {
+      sticky.bind(key, { accountId: 'account-1', vmId: previousVm, sessionId: 'previous-outbound' })
+    }
+    const vm = { id: 'vm-02', claude: { mode: 'oauth' } }
+    const selected = {
+      ok: true,
+      vmId: vm.id,
+      accountId: 'account-1',
+      vm,
+      exec: { vmId: vm.id, vm, homeDir: path.join(root, 'home'), oauth: { account_uuid: 'account-1' } },
+    }
+    const scheduler = { selectAndReserve: async () => selected, markSuccess() {} }
+    const runner = new FailoverRunner({
+      scheduler,
+      schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
+      stickyRouter: sticky,
+    })
+    let releaseFirst
+    let enteredFirst
+    let enteredSecond
+    const firstGate = new Promise((resolve) => {
+      releaseFirst = resolve
+    })
+    const firstReady = new Promise((resolve) => {
+      enteredFirst = resolve
+    })
+    const secondReady = new Promise((resolve) => {
+      enteredSecond = resolve
+    })
+    t.after(() => {
+      releaseFirst()
+      sticky.db.close()
+      fs.rmSync(root, { recursive: true, force: true })
+    })
+    const sent = []
+    const logged = []
+    let runs = 0
+    let requests = 0
+    const handler = createHandleProtocol({
+      json: (res, status, body) => {
+        res.status = status
+        return body
+      },
+      writeSSEHeaders() {},
+      readBody: async () => ({
+        model: 'claude-haiku-4-5',
+        stream: false,
+        max_tokens: 32,
+        messages: [
+          { role: 'user', content: 'Continue this diagnostic conversation with the same device and session.' },
+        ],
+        metadata: { user_id: JSON.stringify({ device_id: 'queued-device', session_id: 'queued-caller' }) },
+      }),
+      requireAuth: () => true,
+      cfg: {
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000, stream_idle_timeout_ms: 2000 },
+        paths: { data: path.join(root, 'data'), project: root },
+      },
+      requestLog: {
+        start: () => ({ request_id: `queued-${++requests}`, mode: 'normal', t0: Date.now() }),
+        finish: (_ctx, extra) => logged.push(extra.outbound_session_id),
+      },
+      stickyRouter: sticky,
+      accountQuota: {},
+      apiKeyStore: {},
+      apiScheduler: {},
+      apiEndpointStore: {},
+      stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+      routingConfigPath: routingFile,
+      routingConfig: { compatibility: {}, failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      failoverRunner: {
+        async run(opts) {
+          const index = ++runs
+          if (index === 2) enteredSecond()
+          return runner.run({
+            ...opts,
+            applyAttempt: async (body, candidate, extra) => {
+              if (index === 1) {
+                enteredFirst()
+                await firstGate
+              }
+              return opts.applyAttempt(body, candidate, { ...extra, attemptStartedAt: index * 1000 })
+            },
+            callAttempt: async ({ body }) => {
+              sent.push(sessionIdFromOutboundBody(body))
+              return {
+                ok: true,
+                status: 200,
+                terminalState: 'verified',
+                body: {
+                  type: 'message',
+                  role: 'assistant',
+                  content: [{ type: 'text', text: 'continued' }],
+                  stop_reason: 'end_turn',
+                },
+              }
+            },
+          })
+        },
+      },
+    })
+    async function invoke() {
+      const res = {
+        ...fakeResponse(),
+        on: (event, fn) => {
+          if (event === 'finish') res.finish = fn
+        },
+      }
+      const req = {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: { authorization: 'Bearer master', 'user-agent': 'claude-cli/2.1.293 (external, cli)' },
+        apiKeyKind: 'master',
+        once() {},
+        off() {},
+      }
+      await handler.handleProtocol(req, res, 'anthropic.messages', '/v1/messages')
+      res.finish?.()
+      assert.equal(res.status, 200)
+    }
+    const first = invoke()
+    await firstReady
+    const second = invoke()
+    await secondReady
+    releaseFirst()
+    await Promise.all([first, second])
+    await invoke()
+    assert.notEqual(sent[0], 'queued-caller')
+    assert.notEqual(sent[0], 'previous-outbound')
+    assert.deepEqual(sent, [sent[0], sent[0], sent[0]])
+    assert.deepEqual(logged, [sent[0], sent[0], sent[0]])
+    assert.equal(sticky.resolve(key).sessionId, sent[0])
+    assert.equal(sticky.resolve(key).vmId, vm.id)
+  })
+}
+
+async function runManagedKeyHop(root, result) {
+  const routingFile = path.join(root, 'routing.json')
+  fs.writeFileSync(routingFile, JSON.stringify({ compatibility: {} }))
+  const vm = { id: 'vm-01', claude: { mode: 'oauth' } }
+  const selected = {
+    vmId: vm.id,
+    accountId: 'account-1',
+    vm,
+    exec: { vmId: vm.id, vm, homeDir: path.join(root, 'home'), oauth: { account_uuid: 'account-1' } },
+  }
+  const charges = []
+  const logged = []
+  const response = { ...fakeResponse(), on: (event, fn) => event === 'finish' && (response.finish = fn) }
+  const handler = createHandleProtocol({
+    json: (_res, status, body) => {
+      response.status = status
+      return body
+    },
+    writeSSEHeaders() {},
+    readBody: async () => ({ model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }] }),
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000, stream_idle_timeout_ms: 2000 },
+      paths: { data: root, project: root },
+    },
+    requestLog: { start: () => ({ request_id: 'key-billing', mode: 'normal' }), finish: (_c, row) => logged.push(row) },
+    stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+    accountQuota: { ingestHeaders() {} },
+    apiKeyStore: {
+      acquire: () => ({ ok: true }),
+      release() {},
+      recordUsage: (key, usage, opts) => charges.push({ key, usage, opts }),
+    },
+    apiScheduler: {},
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    routingConfig: { compatibility: {}, failover: {} },
+    failoverRunner: {
+      async run(opts) {
+        await opts.applyAttempt(opts.canonicalBody, selected)
+        return result
+      },
+    },
+    groupsRepo: { rateMultiplier: () => 2 },
+  })
+  const req = {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: { authorization: 'Bearer sk-vm-x', 'user-agent': 'claude-cli/2.1.241 (external, cli)' },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { id: 'key-1', group_id: 1 },
+    once() {},
+    off() {},
+  }
+  await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
+  response.finish?.()
+  return { charges, logged }
+}
+
+test('a managed key is charged exactly once for a hop billed inline', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-inline-'))
+  try {
+    const usage = { input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 5000 }
+    const { charges, logged } = await runManagedKeyHop(root, {
+      ok: false,
+      status: 503,
+      accountId: 'account-1',
+      usage,
+      body: { error: { type: 'server_error', code: 'x', message: 'stop' } },
+    })
+    assert.equal(charges.length, 1)
+    assert.equal(charges[0].opts.rateMultiplier, 2)
+    assert.equal(charges[0].opts.officialCost, logged[0].total_cost)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('native mixed TTL usage is billed from upstream buckets rather than the panel default', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-mixed-cache-'))
+  try {
+    const usage = {
+      input_tokens: 1000,
+      output_tokens: 200,
+      cache_creation_input_tokens: 400,
+      cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 300 },
+    }
+    const { charges, logged } = await runManagedKeyHop(root, {
+      ok: false,
+      status: 503,
+      accountId: 'account-1',
+      usage,
+      body: { error: { type: 'server_error', code: 'x', message: 'stop' } },
+    })
+    assert.deepEqual(logged[0].usage.cache_creation, usage.cache_creation)
+    assert.deepEqual(charges[0].usage.cache_creation, usage.cache_creation)
+    // Haiku 4.5 writes: 100 × $1.25/M + 300 × $2/M, not 400 × $2/M.
+    assert.ok(Math.abs(logged[0].cache_creation_cost - 0.000725) < 1e-12)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('OpenAI chat carrying claude-opus-4-8 uses the Claude pool', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-opus-platform-'))
   const routingFile = path.join(root, 'routing.json')
@@ -357,8 +951,9 @@ test('OpenAI chat carrying claude-opus-4-8 uses the Claude pool', async () => {
     await handler.handleProtocol(req, response, 'openai.chat', '/v1/chat/completions')
     assert.equal(poolCalls, 1)
     assert.equal(requestedModel, 'claude-opus-4-8')
-    assert.equal(response.status, 503)
-    assert.equal(response.body.error.message, 'Claude pool selected')
+    assert.equal(response.status, 429)
+    assert.equal(response.body.error.code, 'pool_probe')
+    assert.equal(response.body.error.message, '负载过高稍后重试')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -489,7 +1084,8 @@ test('companion Haiku probe clears session sticky and skips session seat', async
     assert.equal(runOpts.skipSessionSeat, true)
     assert.equal(runOpts.stickyDeviceId, 'probe-device')
     assert.equal(runOpts.deviceKey, 'dev2:probe-device')
-    assert.equal(harness.response.status, 503)
+    assert.equal(harness.response.status, 429)
+    assert.equal(harness.response.body.error.message, '负载过高稍后重试')
   } finally {
     fs.rmSync(harness.root, { recursive: true, force: true })
   }
@@ -599,7 +1195,7 @@ test('inbound session and device keys match across API keys at the protocol entr
   }
 })
 
-test('the protocol entry hands the device seat key to the pool, independent of the API key', async () => {
+test('the protocol entry seats each client session, even on the same device', async () => {
   const { dir, router } = realStickyRouter()
   try {
     const turn = {
@@ -616,8 +1212,9 @@ test('the protocol entry hands the device seat key to the pool, independent of t
       apiKeyRecord: { id: 'key-b', group_id: 1 },
     })
     assert.equal(a.skipSessionSeat, false)
-    assert.equal(a.seatKey, 'seat:dev:dev-seat')
-    assert.equal(b.seatKey, a.seatKey)
+    assert.equal(a.seatKey, 'seat:sess:sess-seat')
+    assert.equal(b.seatKey, 'seat:sess:sess-other')
+    assert.notEqual(b.seatKey, a.seatKey)
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
@@ -892,6 +1489,218 @@ test('Responses API backend keeps parallel done-only tools in one stream state',
   }
 })
 
+test('API Anthropic non-stream rejects message_start without message_stop', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-incomplete-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(messageStart())
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write: () => {} },
+      protocol: 'anthropic.messages',
+      clientStream: false,
+      deliveryMode: 'verified',
+      convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
+      inbound: {},
+      converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
+      scheduler: {
+        pick: () => ({
+          ok: true,
+          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+          key: { id: 'key', api_key: 'fixture' },
+          upstream_model: 'claude-haiku-4-5',
+        }),
+      },
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.terminalState, 'incomplete')
+    assert.equal(result.sawMessageStop, false)
+    assert.equal(result.body?.type, 'message')
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('API Anthropic non-stream rejects stop_reason and text without message_stop', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-delta-no-stop-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      const events = [
+        {
+          type: 'message_start',
+          message: { type: 'message', role: 'assistant', content: [], model: 'claude-haiku-4-5' },
+        },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hello' } },
+        { type: 'content_block_stop', index: 0 },
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn', stop_sequence: null },
+          usage: { output_tokens: 1 },
+        },
+      ]
+      res.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(''))
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write: () => {} },
+      protocol: 'anthropic.messages',
+      clientStream: false,
+      deliveryMode: 'verified',
+      convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
+      inbound: {},
+      converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
+      scheduler: {
+        pick: () => ({
+          ok: true,
+          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+          key: { id: 'key', api_key: 'fixture' },
+          upstream_model: 'claude-haiku-4-5',
+        }),
+      },
+    })
+    assert.equal(result.ok, false)
+    assert.equal(result.terminalState, 'incomplete')
+    assert.equal(result.sawMessageStop, false)
+    assert.equal(result.body?.content?.[0]?.text, 'hello')
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('API Anthropic non-stream accepts message_stop as terminal', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-complete-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(completeAnthropicSse())
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res: { headersSent: false, write: () => {} },
+      protocol: 'anthropic.messages',
+      clientStream: false,
+      deliveryMode: 'verified',
+      convertedBody: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hi' }] },
+      inbound: {},
+      converters: { createClaudeMessageAssembler, applyClaudeSSELineToMessage },
+      scheduler: {
+        pick: () => ({
+          ok: true,
+          endpoint: { id: 'ep', kind: 'claude', protocol: 'anthropic', base_url: 'https://fixture.invalid' },
+          key: { id: 'key', api_key: 'fixture' },
+          upstream_model: 'claude-haiku-4-5',
+        }),
+      },
+    })
+    assert.equal(result.ok, true)
+    assert.equal(result.terminalState, 'verified')
+    assert.equal(result.sawMessageStop, true)
+    assert.equal(result.body?.type, 'message')
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('API backend non-stream maps incomplete assistant hops to incomplete_response', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-incomplete-http-'))
+  const routingFile = path.join(root, 'routing.json')
+  const socketPath = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socketPath), { recursive: true })
+  fs.writeFileSync(routingFile, JSON.stringify({ compatibility: { persona_preset: 'zero' } }))
+  const kernel = http.createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(messageStart())
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socketPath, resolve))
+  const response = fakeResponse()
+  const handler = createHandleProtocol({
+    json: (_res, status, body) => {
+      response.status = status
+      response.body = body
+      return body
+    },
+    writeSSEHeaders() {},
+    readBody: async () => ({
+      model: 'claude-haiku-4-5',
+      stream: false,
+      max_tokens: 32,
+      messages: [{ role: 'user', content: 'hello' }],
+    }),
+    requireAuth: () => true,
+    cfg: {
+      rewrite: { enabled: false },
+      intercept: { rules: [] },
+      distill: { enabled: false },
+      limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+      paths: { data: root },
+    },
+    requestLog: { start: () => ({ request_id: 'api-incomplete-test' }), finish() {} },
+    stickyRouter: {},
+    accountQuota: {},
+    apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+    schedulerRuntime: createMockSchedulerRuntime(),
+    apiScheduler: makeMockApiScheduler(() => ({
+      ok: true,
+      endpoint: { id: 'ep-test', kind: 'claude', protocol: 'anthropic', base_url: 'https://upstream.invalid' },
+      upstream_model: 'claude-haiku-4-5',
+      key: { id: 'key-test', api_key: 'secret' },
+    })),
+    apiEndpointStore: {},
+    stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+    routingConfigPath: routingFile,
+    routingConfig: { compatibility: { persona_preset: 'zero' }, failover: {} },
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+  const req = {
+    method: 'POST',
+    url: '/v1/messages',
+    headers: { authorization: 'Bearer sk-vm-api', 'user-agent': 'test-client' },
+    apiKeyKind: 'managed',
+    apiKeyRecord: { category: 'api' },
+    once() {},
+    off() {},
+  }
+  try {
+    await handler.handleProtocol(req, response, 'anthropic.messages', '/v1/messages')
+    assert.equal(response.status, 502)
+    assert.equal(response.body.error.code, 'incomplete_response')
+  } finally {
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('Responses API backend returns 502 for conflicting tool arguments when the client is not streaming', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-tools-ns-'))
   const socket = path.join(root, 'run', 'api-kernel.sock')
@@ -939,6 +1748,335 @@ test('Responses API backend returns 502 for conflicting tool arguments when the 
   } finally {
     kernel.closeAllConnections()
     await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+test('OpenAI Responses lifecycle metadata does not commit downstream output', () => {
+  for (const type of [
+    'response.created',
+    'response.queued',
+    'response.in_progress',
+    'response.metadata',
+    'keepalive',
+  ]) {
+    assert.equal(isOpenAIResponsesCommitEvent({ type }), false, type)
+  }
+  assert.equal(isOpenAIResponsesCommitEvent({ type: 'error', error: { code: 'server_is_overloaded' } }), false)
+  assert.equal(isOpenAIResponsesCommitEvent({ type: 'response.failed' }), false)
+  assert.equal(
+    isOpenAIResponsesCommitEvent({ type: 'response.output_item.added', item: { type: 'reasoning', summary: [] } }),
+    false,
+  )
+  assert.equal(isOpenAIResponsesCommitEvent({ type: 'response.output_text.delta', delta: 'hello' }), true)
+})
+
+async function runOpenAIResponsesFixture(events) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-metadata-'))
+  const socket = path.join(root, 'run', 'api-kernel.sock')
+  fs.mkdirSync(path.dirname(socket), { recursive: true })
+  const kernel = http.createServer((req, response) => {
+    req.resume()
+    req.on('end', () => {
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.end(events.map((event) => 'data: ' + JSON.stringify(event) + '\n\n').join('') + 'data: [DONE]\n\n')
+    })
+  })
+  await new Promise((resolve) => kernel.listen(socket, resolve))
+  let wire = ''
+  const res = {
+    headersSent: false,
+    write(chunk) {
+      wire += chunk
+    },
+  }
+  try {
+    const result = await runApiInference({
+      cfg: { paths: { data: root } },
+      res,
+      protocol: 'openai.responses',
+      clientStream: true,
+      deliveryMode: 'verified',
+      convertedBody: { model: 'gpt-5.4', messages: [{ role: 'user', content: 'hello' }] },
+      inbound: {},
+      converters: {
+        writeSSEHeaders: () => {
+          res.headersSent = true
+        },
+      },
+      scheduler: {
+        pick: () => ({
+          ok: true,
+          endpoint: { id: 'ep', kind: 'openai', protocol: 'openai', base_url: 'https://fixture.invalid' },
+          key: { id: 'key', api_key: 'fixture' },
+          upstream_model: 'gpt-5.4',
+        }),
+      },
+    })
+    return { result, wire, headersSent: res.headersSent }
+  } finally {
+    kernel.closeAllConnections()
+    await new Promise((resolve) => kernel.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+}
+
+unixTest('API OpenAI metadata followed by overload remains uncommitted for failover', async () => {
+  const run = await runOpenAIResponsesFixture([
+    { type: 'response.created', response: { id: 'resp_meta' } },
+    { type: 'response.queued', response: { id: 'resp_meta' } },
+    { type: 'response.metadata', response: { id: 'resp_meta' } },
+    { type: 'error', error: { type: 'server_error', code: 'server_is_overloaded', status: 503, message: 'busy' } },
+    {
+      type: 'response.failed',
+      response: { error: { type: 'server_error', code: 'server_is_overloaded', status: 503, message: 'busy' } },
+    },
+  ])
+  assert.equal(run.result.ok, false)
+  assert.equal(run.result.status, 503)
+  assert.equal(run.result.committed, false)
+  assert.equal(run.headersSent, false)
+  assert.equal(run.wire, '')
+})
+
+unixTest('API OpenAI flushes buffered metadata with the first real output', async () => {
+  const run = await runOpenAIResponsesFixture([
+    { type: 'response.created', response: { id: 'resp_ok' } },
+    { type: 'response.queued', response: { id: 'resp_ok' } },
+    { type: 'response.output_text.delta', delta: 'hello' },
+    { type: 'response.completed', response: { id: 'resp_ok', output: [] } },
+  ])
+  assert.equal(run.result.ok, true)
+  assert.equal(run.result.committed, true)
+  assert.equal(run.result.terminalState, 'verified')
+  assert.match(run.wire, /response\.created/)
+  assert.match(run.wire, /response\.queued/)
+  assert.match(run.wire, /response\.output_text\.delta/)
+  assert.match(run.wire, /response\.completed/)
+})
+
+test('V11: api-direct gates forwardAnthropicProtocolHeaders on verified officialTraffic || passthrough', async () => {
+  const thirdPartyHeaders = {
+    'user-agent': 'python-httpx/0.27.0',
+    'anthropic-beta': 'evil-third-party-beta-2026',
+    'x-stainless-lang': 'python',
+    'x-stainless-runtime': 'CPython',
+    'x-app': 'opencode',
+    'x-claude-code-session-id': 'spoof-session',
+    'x-client-request-id': 'spoof-req',
+  }
+
+  // Unit check: non-official + passthrough=false drops ALL third-party protocol headers
+  assert.deepEqual(
+    forwardAnthropicProtocolHeaders(thirdPartyHeaders, 'anthropic.messages', 'anthropic', {
+      passthrough: false,
+      officialTraffic: false,
+    }),
+    {},
+  )
+
+  // Verified officialTraffic=true forwards protocol headers (but keeps UA gated on passthrough)
+  const officialFwd = forwardAnthropicProtocolHeaders(thirdPartyHeaders, 'anthropic.messages', 'anthropic', {
+    passthrough: false,
+    officialTraffic: true,
+  })
+  assert.equal(officialFwd['user-agent'], undefined)
+  assert.equal(officialFwd['anthropic-beta'], 'evil-third-party-beta-2026')
+  assert.equal(officialFwd['x-app'], 'opencode')
+
+  // End-to-end API Direct hop: spoofed third-party headers never reach upstream
+  const { received, response } = await apiBackendHop({
+    endpoint: {},
+    body: { model: 'claude-haiku-4-5', messages: [{ role: 'user', content: 'hello' }] },
+    reqHeaders: thirdPartyHeaders,
+  })
+  assert.equal(response.status, 200)
+  assert.equal(received.headers['user-agent'], OFFICIAL_CLAUDE_CLI_UA)
+  assert.equal(received.headers['anthropic-version'], '2023-06-01')
+  assert.equal(received.headers['anthropic-beta'], undefined)
+  assert.equal(received.headers['x-stainless-lang'], undefined)
+  assert.equal(received.headers['x-stainless-runtime'], undefined)
+  assert.equal(received.headers['x-app'], undefined)
+  assert.equal(received.headers['x-claude-code-session-id'], undefined)
+  assert.equal(received.headers['x-client-request-id'], undefined)
+})
+
+unixTest(
+  'V6: openai.responses on API Direct rewrites non-CC tools to mcp__ and restores original names in JSON and SSE',
+  async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-api-v6-resp-'))
+    const routingFile = path.join(root, 'routing.json')
+    const socketPath = path.join(root, 'run', 'api-kernel.sock')
+    fs.mkdirSync(path.dirname(socketPath), { recursive: true })
+    fs.writeFileSync(routingFile, JSON.stringify({ compatibility: { persona_preset: 'official_full' } }))
+    const receivedBodies = []
+    const kernel = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const env = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+        receivedBodies.push(JSON.parse(env.body))
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.end(
+          [
+            `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_v6', type: 'message', role: 'assistant', model: 'claude-sonnet-4-6', content: [], usage: { input_tokens: 10, output_tokens: 0 } } })}`,
+            `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_1', name: 'mcp__fs_read', input: {} } })}`,
+            `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"path":"/tmp/a"}' } })}`,
+            `data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}`,
+            `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 5 } })}`,
+            `data: ${JSON.stringify({ type: 'message_stop' })}`,
+            '',
+          ].join('\n\n'),
+        )
+      })
+    })
+    await new Promise((resolve) => kernel.listen(socketPath, resolve))
+    try {
+      const makeHandler = (body, response) =>
+        createHandleProtocol({
+          json: (_res, status, payload) => {
+            response.status = status
+            response.body = payload
+            return payload
+          },
+          writeSSEHeaders: () => {
+            response.headersSent = true
+          },
+          readBody: async () => structuredClone(body),
+          requireAuth: () => true,
+          cfg: {
+            rewrite: { enabled: false },
+            intercept: { rules: [] },
+            distill: { enabled: false },
+            limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 2000 },
+            paths: { data: root },
+          },
+          requestLog: { start: () => ({ request_id: 'v6-api-test' }), finish() {} },
+          stickyRouter: {},
+          accountQuota: {},
+          apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+          schedulerRuntime: createMockSchedulerRuntime(),
+          apiScheduler: makeMockApiScheduler(() => ({
+            ok: true,
+            endpoint: { id: 'ep-v6', kind: 'claude', protocol: 'anthropic', base_url: 'https://upstream.invalid' },
+            upstream_model: 'claude-sonnet-4-6',
+            key: { id: 'key-v6', api_key: 'secret' },
+          })),
+          apiEndpointStore: {},
+          stats: { errors: 0, requests: 0, by_route: {}, passthrough: 0, rewrite: 0, convert: 0 },
+          routingConfigPath: routingFile,
+          routingConfig: { compatibility: { persona_preset: 'official_full' }, failover: {} },
+          groupsRepo: { rateMultiplier: () => 1 },
+        })
+
+      const baseResponsesReq = {
+        model: 'claude-sonnet-4-6',
+        input: [{ role: 'user', content: 'read file' }],
+        tools: [
+          {
+            type: 'function',
+            name: 'fs_read',
+            description: 'Read a file',
+            parameters: { type: 'object', properties: { path: { type: 'string' } } },
+          },
+        ],
+      }
+
+      // 1. Non-stream JSON response
+      const jsonRes = fakeResponse()
+      await makeHandler({ ...baseResponsesReq, stream: false }, jsonRes).handleProtocol(
+        {
+          method: 'POST',
+          url: '/v1/responses',
+          headers: { authorization: 'Bearer sk-vm-api', 'user-agent': 'OpenAI-SDK/1.0' },
+          apiKeyKind: 'managed',
+          apiKeyRecord: { category: 'api' },
+          once() {},
+          off() {},
+        },
+        jsonRes,
+        'openai.responses',
+        '/v1/responses',
+      )
+      assert.equal(jsonRes.status, 200)
+      assert.equal(receivedBodies[0].tools[0].name, 'mcp__fs_read')
+      const fnCall = jsonRes.body.output.find((item) => item.type === 'function_call')
+      assert.equal(fnCall?.name, 'fs_read')
+
+      // 2. Streaming SSE response
+      let sseWire = ''
+      const sseRes = {
+        ...fakeResponse(),
+        write(chunk) {
+          sseWire += String(chunk)
+        },
+      }
+      await makeHandler({ ...baseResponsesReq, stream: true }, sseRes).handleProtocol(
+        {
+          method: 'POST',
+          url: '/v1/responses',
+          headers: { authorization: 'Bearer sk-vm-api', 'user-agent': 'OpenAI-SDK/1.0' },
+          apiKeyKind: 'managed',
+          apiKeyRecord: { category: 'api' },
+          once() {},
+          off() {},
+        },
+        sseRes,
+        'openai.responses',
+        '/v1/responses',
+      )
+      assert.equal(receivedBodies[1].tools[0].name, 'mcp__fs_read')
+      assert.match(sseWire, /"name":"fs_read"/)
+      assert.doesNotMatch(sseWire, /"name":"mcp__fs_read"/)
+    } finally {
+      await new Promise((resolve) => kernel.close(resolve))
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  },
+)
+
+test('Requirement 4: mapProtocolClientError logs 503 sub-category/root_cause and returns 429 负载过高稍后重试 for clients while preserving 503 for pinned panelDiagnostics', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-req4-proto-'))
+  try {
+    const h = createHandleProtocol({
+      cfg: { paths: { project: root }, pool: {} },
+      requestLog: {
+        start() {
+          return {}
+        },
+        finish() {},
+      },
+      stats: { errors: 0, requests: 0, by_route: {} },
+      routingConfig: { failover: {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+    const result = {
+      ok: false,
+      status: 503,
+      body: {
+        type: 'error',
+        error: {
+          type: 'overloaded_error',
+          message: 'failed to append tool grant WAL: No space left on device',
+        },
+      },
+    }
+    const clientLogBag = {}
+    const clientMapped = h.mapProtocolClientError(result, clientLogBag, 'upstream_error', { panelDiagnostics: false })
+    assert.equal(clientMapped.status, 429)
+    assert.equal(clientMapped.body.error.type, 'overloaded_error')
+    assert.equal(clientMapped.body.error.message, '负载过高稍后重试')
+    assert.equal(clientMapped.retryAfterSec, 1)
+    assert.equal(clientLogBag.error_code, 'tool_grant_storage_error')
+    assert.equal(clientLogBag.error_details.sub_category, 'tool_grant_storage_error')
+    assert.match(clientLogBag.error_message, /Tool grant WAL/i)
+
+    const diagLogBag = {}
+    const diagMapped = h.mapProtocolClientError(result, diagLogBag, 'upstream_error', { panelDiagnostics: true })
+    assert.equal(diagMapped.status, 503)
+    assert.equal(diagMapped.body.error.code, 'tool_grant_storage_error')
+    assert.equal(diagMapped.body.error.details.sub_category, 'tool_grant_storage_error')
+    assert.match(diagMapped.body.error.message, /Tool grant WAL/i)
+  } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

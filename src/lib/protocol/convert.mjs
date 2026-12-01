@@ -4,18 +4,37 @@
  * Streaming: Claude SSE events → OpenAI Chat chunks / Responses events
  */
 
+import { createHash, randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import {
+  appendLiftedSystemMessage,
   applyStructuredOutput,
   canonicalizeClaudeMessagesShape,
+  mergeConsecutiveAnthropicMessages,
   openaiResponseFormatToOutputConfig,
   sanitizeAnthropicBody,
 } from './sanitize.mjs'
-import { defaultMaxTokensForModel } from './model-policy.mjs'
+import {
+  defaultMaxTokensForModel,
+  getCapabilities,
+  hasForcedToolChoice,
+  normalizeThinkingByPolicy,
+} from './model-policy.mjs'
 import { inboundHasOpenAIToolShape } from '../identity/crs-persona.mjs'
 import { openaiReasoningToClaudeThinking, claudeThinkingToOpenAIReasoning } from './thinking.mjs'
-import { openaiContentToClaudeContent } from './images.mjs'
+import { firstNonEmptyEffort, isEmptyEffortValue } from './log-fields.mjs'
+import { openaiContentToClaudeContent, openaiImagePartToClaude } from './images.mjs'
 import { remapCodexTools } from './codex-tools.mjs'
-import { CLAUDE_WEB_SEARCH_TOOL, isWebSearchTool } from './web-search.mjs'
+import { ensureOutputConfigSchema } from './request-rectifier.mjs'
+import { CLAUDE_WEB_SEARCH_TOOL, isVersionedAnthropicServerTool, isWebSearchTool } from './web-search.mjs'
+import { normalizeToolInputSchema } from './tool-input-schema.mjs'
+import {
+  extractOpenaiUsage,
+  isOpenaiWireUsage,
+  mergeUsage,
+  openaiChatUsageFromExtract,
+  reasoningTokensOf,
+} from './openai-usage.mjs'
 
 const DEFAULT_MODEL = 'claude-haiku-4-5-20251001'
 
@@ -60,30 +79,25 @@ function contentToText(content) {
   return content?.text || ''
 }
 
-export function isClaudeMessagesShape(body) {
-  return !!(
-    body &&
-    typeof body === 'object' &&
-    Array.isArray(body.messages) &&
-    typeof body.max_tokens === 'number' &&
-    !('input' in body) &&
-    !('choices' in body)
-  )
+function appendCompatibleServerTool(out, tool) {
+  if (isVersionedAnthropicServerTool(tool)) {
+    const defaultIndex = /^web_search_\d{8}$/.test(tool.type) ? out.indexOf(CLAUDE_WEB_SEARCH_TOOL) : -1
+    if (defaultIndex < 0) out.push(tool)
+    else out[defaultIndex] = tool
+    return true
+  }
+  if (['function', 'custom'].includes(tool?.type) || !isWebSearchTool(tool)) return false
+  if (!out.some(isWebSearchTool)) out.push(CLAUDE_WEB_SEARCH_TOOL)
+  return true
 }
 
-/** OpenAI tools → Claude tools. Server search maps to web_search_20250305; function tools stay client tools. */
-export function openaiToolsToClaude(tools) {
+/** OpenAI tools → Claude tools. Native definitions take precedence over OpenAI search aliases. */
+export function openaiToolsToClaude(tools, { remapNames = true } = {}) {
   if (!Array.isArray(tools) || !tools.length) return undefined
-  const seenSearch = new Set()
   const out = []
-  for (const t of remapCodexTools(tools)) {
+  for (const t of remapNames ? remapCodexTools(tools) : tools) {
     if (!t) continue
-    if (isWebSearchTool(t)) {
-      if (seenSearch.has('web_search')) continue
-      seenSearch.add('web_search')
-      out.push({ ...CLAUDE_WEB_SEARCH_TOOL })
-      continue
-    }
+    if (appendCompatibleServerTool(out, t)) continue
     if (!(t.type === 'function' || t.function || t.name)) continue
     if (t.type === 'function' && t.function) {
       if (!t.function.name) continue
@@ -187,8 +201,7 @@ function openaiMessagesToClaude(messages) {
 
   for (const m of messages || []) {
     if (m.role === 'system' || m.role === 'developer') {
-      const text = contentToText(m.content)
-      if (text) systemParts.push(text)
+      appendLiftedSystemMessage(systemParts, out, m)
       continue
     }
 
@@ -212,9 +225,13 @@ function openaiMessagesToClaude(messages) {
     }
 
     if (m.role === 'assistant') {
-      const content = []
-      const text = contentToText(m.content)
-      if (text) content.push({ type: 'text', text })
+      // Keep each text/cache boundary before appending tool calls. Flattening
+      // an assistant turn discards controls just as it does for system turns.
+      const parts = Array.isArray(m.content) ? m.content : [m.content]
+      const content = parts.flatMap((part) => {
+        const text = contentToText(Array.isArray(m.content) ? [part] : part)
+        return text ? [withCacheControl({ type: 'text', text }, part)] : []
+      })
       if (Array.isArray(m.tool_calls)) {
         for (const tc of m.tool_calls) {
           let input = {}
@@ -264,46 +281,153 @@ function withUpstreamStream(claude) {
 
 /**
  * Downstream SSE only when the caller asked for it.
- * Anthropic / OpenAI default: omitted `stream` is JSON. NewAPI health probes
+ * Anthropic / OpenAI default: omitted `stream` is JSON. Some health probes
  * omit the field (Go omitempty) and then json.Unmarshal the body — SSE
  * (`event:…`) becomes `invalid character 'e' looking for beginning of value`.
- * Official Claude Code that omits `stream` still streams via Accept.
+ * An omitted `stream` streams only when Accept prefers SSE over JSON. Claude
+ * Code 2.1.311+ sends `Accept: application/json, text/event-stream` on its
+ * non-streaming auto-mode classifier and still parses the reply as JSON.
  */
 export function isClientStream(body, headers = {}) {
   if (body?.stream === false || body?.stream === 0 || body?.stream === 'false') return false
   if (body?.stream === true || body?.stream === 1 || body?.stream === 'true') return true
-  const accept = String(headers?.accept || headers?.Accept || '').toLowerCase()
-  return accept.includes('text/event-stream')
+  const accept = String(headers?.accept || headers?.Accept || '')
+  const sse = acceptQuality(accept, 'text/event-stream')
+  return sse > 0 && sse > acceptQuality(accept, 'application/json')
+}
+
+/** Highest q-value an Accept header gives `type` (exact media range only); -1 when absent. */
+function acceptQuality(accept, type) {
+  let best = -1
+  for (const part of accept.toLowerCase().split(',')) {
+    const [range, ...params] = part.split(';').map((s) => s.trim())
+    if (range !== type) continue
+    const q = params.find((p) => p.startsWith('q='))
+    const value = q ? Number(q.slice(2)) : 1
+    if (Number.isFinite(value) && value > best) best = value
+  }
+  return best
 }
 
 /** Lift OpenAI function tools onto Anthropic Messages without treating the hop as official CC. */
 export function normalizeOpenAIToolsOnMessages(body) {
   if (!body || typeof body !== 'object' || !inboundHasOpenAIToolShape(body)) return body
   const out = { ...body }
-  const tools = openaiToolsToClaude(body.tools)
+  const tools = openaiToolsToClaude(body.tools, { remapNames: false })
   if (tools) out.tools = tools
   const choice = openaiToolChoiceToClaude(body.tool_choice)
   if (choice) out.tool_choice = choice
   return out
 }
 
-export function toClaudeMessages(protocol, body, opts = { rewrite: false, model_map: true }) {
-  if (protocol === 'anthropic.messages' && !opts.rewrite) {
-    const normalized = normalizeOpenAIToolsOnMessages(body)
-    const out = sanitizeAnthropicBody(normalized, { strictPassthrough: opts.strict_passthrough })
-    if (!out.max_tokens) out.max_tokens = defaultMaxTokensForModel(out.model)
-    return { claude: withUpstreamStream(out), mode: inboundHasOpenAIToolShape(body) ? 'convert' : 'passthrough' }
+function normalizeMixedToolHistory(body) {
+  if (!Array.isArray(body.messages) || !body.messages.some((msg) => msg?.role === 'tool' || msg?.tool_calls != null)) {
+    return body
   }
-
-  if (protocol === 'anthropic.messages' && opts.rewrite) {
-    return {
-      claude: withUpstreamStream({
-        ...body,
-        model: mapModel(body.model || DEFAULT_MODEL, { allowMap: opts.model_map }),
-        max_tokens: body.max_tokens || 1024,
-      }),
-      mode: 'rewrite',
+  const invalid = (param, reason) => invalidConversion('invalid_messages_conversion', param, reason)
+  const origins = new WeakMap()
+  const messages = []
+  for (const [index, message] of body.messages.entries()) {
+    const path = `messages[${index}]`
+    let converted = message
+    if (message?.role === 'tool') {
+      if (!validToolCallId(message.tool_call_id)) invalid(`${path}.tool_call_id`, 'must be a valid tool call ID')
+      if (typeof message.content !== 'string' && !Array.isArray(message.content)) {
+        invalid(`${path}.content`, 'must be text or content blocks')
+      }
+      const { tool_call_id, content, cache_control, ...rest } = message
+      const result = { type: 'tool_result', tool_use_id: tool_call_id, content }
+      if (cache_control) result.cache_control = cache_control
+      origins.set(result, `${path}.tool_call_id`)
+      converted = { ...rest, role: 'user', content: [result] }
+    } else if (message?.tool_calls != null) {
+      if (message.role !== 'assistant' || !Array.isArray(message.tool_calls)) {
+        invalid(`${path}.tool_calls`, 'must be an array on an assistant message')
+      }
+      if (message.content != null && typeof message.content !== 'string' && !Array.isArray(message.content)) {
+        invalid(`${path}.content`, 'must be text or content blocks')
+      }
+      const { tool_calls, ...rest } = message
+      const content = Array.isArray(message.content)
+        ? [...message.content]
+        : message.content == null || message.content === ''
+          ? []
+          : [{ type: 'text', text: message.content }]
+      for (const [callIndex, call] of tool_calls.entries()) {
+        const callPath = `${path}.tool_calls[${callIndex}]`
+        const name = call?.function?.name
+        if (call?.type !== 'function' || typeof name !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+          invalid(callPath, 'must be a named function call')
+        }
+        if (!validToolCallId(call.id)) invalid(`${callPath}.id`, 'must be a valid tool call ID')
+        const input = parseToolArguments(call.function.arguments, `${callPath}.function.arguments`, invalid)
+        const block = withCacheControl({ type: 'tool_use', id: call.id, name, input }, call)
+        origins.set(block, `${callPath}.id`)
+        content.push(block)
+      }
+      if (!content.length) invalid(`${path}.content`, 'must contain text, content blocks or function calls')
+      converted = { ...rest, content }
     }
+    if (Array.isArray(message?.content)) {
+      for (const [blockIndex, block] of message.content.entries()) {
+        if (block?.type === 'tool_use' || block?.type === 'tool_result') {
+          const field = block.type === 'tool_use' ? 'id' : 'tool_use_id'
+          origins.set(block, `${path}.content[${blockIndex}].${field}`)
+        }
+      }
+    }
+    const previous = messages.at(-1)
+    if (
+      toolOnlyMessage(previous, 'user', 'tool_result') &&
+      toolOnlyMessage(converted, 'user', 'tool_result') &&
+      (message.role === 'tool' || previous.content.some((block) => origins.get(block)?.endsWith('.tool_call_id')))
+    ) {
+      messages[messages.length - 1] = { ...previous, content: [...previous.content, ...converted.content] }
+    } else {
+      messages.push(converted)
+    }
+  }
+  return { ...body, messages: normalizeConvertedToolHistory(messages, origins, invalid) }
+}
+
+const STRICT_GATEWAY_PRIVATE_KEYS = new Set([
+  'gateway_policy',
+  'request_context',
+  'kin_outbound_shape',
+  'request_id',
+  'delivery_mode',
+  'caller_cwd',
+])
+
+export function toClaudeMessages(protocol, body, opts = { rewrite: false, model_map: true }) {
+  if (protocol === 'anthropic.messages') {
+    if (opts.strict_passthrough === true && !opts.rewrite) {
+      const out = {}
+      for (const [key, value] of Object.entries(body || {})) {
+        if (value === undefined || STRICT_GATEWAY_PRIVATE_KEYS.has(key)) continue
+        out[key] = value
+      }
+      return { claude: withUpstreamStream(out), mode: 'passthrough' }
+    }
+    const normalized = normalizeMixedToolHistory(normalizeOpenAIToolsOnMessages(body))
+    if (opts.rewrite) {
+      const model = mapModel(normalized.model || DEFAULT_MODEL, { allowMap: opts.model_map })
+      return {
+        claude: withUpstreamStream({
+          ...normalized,
+          model,
+          max_tokens: normalized.max_tokens || defaultMaxTokensForModel(model),
+        }),
+        mode: 'rewrite',
+      }
+    }
+    const out = sanitizeAnthropicBody(normalized, {
+      preserveContentShape: opts.preserve_content_shape === true,
+      preserveConsecutiveUser: opts.preserve_consecutive_user === true,
+      onSystemBlock: opts.onSystemBlock,
+    })
+    if (!out.max_tokens) out.max_tokens = defaultMaxTokensForModel(out.model)
+    return { claude: withUpstreamStream(out), mode: normalized !== body ? 'convert' : 'passthrough' }
   }
 
   if (protocol === 'openai.chat') {
@@ -313,7 +437,8 @@ export function toClaudeMessages(protocol, body, opts = { rewrite: false, model_
     return { claude: withUpstreamStream(completionsToClaude(body, opts)), mode: opts.rewrite ? 'rewrite' : 'convert' }
   }
   if (protocol === 'openai.responses') {
-    return { claude: withUpstreamStream(responsesToClaude(body, opts)), mode: opts.rewrite ? 'rewrite' : 'convert' }
+    const { claude, responseTools } = responsesToClaude(body, opts)
+    return { claude: withUpstreamStream(claude), responseTools, mode: opts.rewrite ? 'rewrite' : 'convert' }
   }
   throw new Error(`unsupported protocol: ${protocol}`)
 }
@@ -325,7 +450,7 @@ function openaiToClaude(body, opts) {
     max_tokens: body.max_tokens || body.max_completion_tokens || defaultMaxTokensForModel(body.model),
     messages,
   }
-  if (systemParts.length) out.system = systemParts.map((text) => ({ type: 'text', text }))
+  if (systemParts.length) out.system = systemParts
   if (body.temperature != null) out.temperature = body.temperature
   if (body.top_p != null) out.top_p = body.top_p
   if (body.stop != null) out.stop_sequences = Array.isArray(body.stop) ? body.stop : [body.stop]
@@ -359,48 +484,437 @@ function completionsToClaude(body, opts) {
   )
 }
 
+const RESPONSES_THINKING_PREFIX = 'anthropic-thinking-v1:'
+
+function responsesThinkingBlock(block) {
+  if (
+    block?.type === 'thinking' &&
+    typeof block.thinking === 'string' &&
+    typeof block.signature === 'string' &&
+    block.signature
+  ) {
+    return { type: 'thinking', thinking: block.thinking, signature: block.signature }
+  }
+  if (block?.type === 'redacted_thinking' && typeof block.data === 'string' && block.data) {
+    return { type: 'redacted_thinking', data: block.data }
+  }
+  return null
+}
+
+function decodeResponsesThinking(value, param) {
+  if (typeof value !== 'string' || !value.startsWith(RESPONSES_THINKING_PREFIX)) return null
+  let block
+  try {
+    block = responsesThinkingBlock(
+      JSON.parse(Buffer.from(value.slice(RESPONSES_THINKING_PREFIX.length), 'base64').toString('utf8')),
+    )
+  } catch {
+    invalidResponses(param, 'invalid Anthropic thinking envelope')
+  }
+  if (!block) invalidResponses(param, 'invalid Anthropic thinking block')
+  return block
+}
+
+function invalidResponses(param, reason) {
+  invalidConversion('invalid_responses_conversion', param, reason)
+}
+
+function invalidConversion(code, param, reason) {
+  const message = `${param}: ${reason}`
+  throw Object.assign(new Error(message), {
+    status: 400,
+    code,
+    body: { type: 'error', error: { type: 'invalid_request_error', code, param, message } },
+  })
+}
+
+function validToolCallId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value)
+}
+
+function parseToolArguments(value, param, invalid) {
+  let args = value
+  try {
+    if (typeof value === 'string') args = JSON.parse(value)
+  } catch {
+    invalid(param, 'must be a JSON object')
+  }
+  if (!args || typeof args !== 'object' || Array.isArray(args)) invalid(param, 'must be a JSON object')
+  return args
+}
+
+function toolOnlyMessage(message, role, type) {
+  return (
+    message?.role === role &&
+    Object.keys(message).every((key) => key === 'role' || key === 'content') &&
+    Array.isArray(message.content) &&
+    message.content.length > 0 &&
+    message.content.every((block) => block?.type === type)
+  )
+}
+
+function toolBlockHasCacheControl(block) {
+  return block?.cache_control || (Array.isArray(block?.content) && block.content.some((part) => part?.cache_control))
+}
+
+function normalizeConvertedToolHistory(messages, origins, invalid, { rejoinParallel = false } = {}) {
+  const history = []
+  const ids = new Set()
+  const pending = new Map()
+  let assistant
+  const bufferedResults = []
+  let regroupedCallPath
+  const missingResult = () => invalid(pending.values().next().value, 'tool call is missing its result')
+  for (const [index, message] of messages.entries()) {
+    const content = Array.isArray(message?.content) ? message.content : []
+    for (const block of content) {
+      if (block?.type === 'tool_use' && message.role !== 'assistant') {
+        invalid(origins.get(block), 'tool call must be in an assistant turn')
+      }
+      if (block?.type === 'tool_result' && message.role !== 'user') {
+        invalid(origins.get(block), 'tool result must be in a user turn')
+      }
+    }
+    if (message?.role === 'assistant') {
+      if (pending.size && !bufferedResults.length) missingResult()
+      for (const block of content) {
+        if (block?.type !== 'tool_use') continue
+        const path = origins.get(block)
+        if (!validToolCallId(block.id)) invalid(path, 'must be a valid tool call ID')
+        if (ids.has(block.id)) invalid(path, 'duplicate tool call_id')
+        ids.add(block.id)
+        pending.set(block.id, path)
+      }
+      if (bufferedResults.length) {
+        for (const block of content) assistant.content.push(block)
+        continue
+      }
+      assistant = rejoinParallel ? { ...message, content: [...content] } : message
+      history.push(assistant)
+      continue
+    }
+    const results = []
+    for (const block of content) {
+      if (block?.type !== 'tool_result') continue
+      if (!pending.delete(block.tool_use_id)) {
+        invalid(origins.get(block), 'tool result has no matching call in the preceding assistant turn')
+      }
+      results.push(block)
+    }
+    if (bufferedResults.length && content.some(toolBlockHasCacheControl)) {
+      invalid(regroupedCallPath, 'cannot regroup tool results across a cache boundary')
+    }
+    if (pending.size) {
+      const next = messages[index + 1]
+      if (
+        rejoinParallel &&
+        toolOnlyMessage(message, 'user', 'tool_result') &&
+        toolOnlyMessage(next, 'assistant', 'tool_use') &&
+        !results.some(toolBlockHasCacheControl) &&
+        !next.content.some(toolBlockHasCacheControl)
+      ) {
+        regroupedCallPath ??= pending.values().next().value
+        for (const block of results) bufferedResults.push(block)
+        continue
+      }
+      missingResult()
+    }
+    if (bufferedResults.length || (rejoinParallel && results.length)) {
+      history.push({
+        ...message,
+        content: [...bufferedResults, ...results, ...content.filter((block) => block?.type !== 'tool_result')],
+      })
+      bufferedResults.length = 0
+      regroupedCallPath = undefined
+      continue
+    }
+    history.push(message)
+  }
+  if (pending.size) missingResult()
+  return history
+}
+
+function responsesContent(content, param) {
+  if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : []
+  if (!Array.isArray(content)) invalidResponses(param, 'must be text or content blocks')
+  return content.flatMap((part, index) => {
+    if (typeof part === 'string') return part ? [{ type: 'text', text: part }] : []
+    if (['input_text', 'output_text', 'text', 'refusal'].includes(part?.type)) {
+      const text = part.text ?? part.refusal
+      if (typeof text === 'string') return text ? [withCacheControl({ type: 'text', text }, part)] : []
+    }
+    if (part?.type === 'input_image') {
+      const image = openaiImagePartToClaude({ type: 'image_url', image_url: part.image_url })
+      if (image) return [withCacheControl(image, part)]
+    }
+    return invalidResponses(`${param}[${index}]`, 'unsupported content for Claude')
+  })
+}
+
+function responsesToolName(tool) {
+  const name = tool.namespace ? `${tool.namespace}__${tool.name}` : tool.name
+  if (typeof name !== 'string' || !name) return name
+  if (/^[A-Za-z0-9_-]{1,59}$/.test(name) && !/_[0-9a-f]{12}$/.test(name)) return name
+  const hash = createHash('sha256').update(name).digest('hex').slice(0, 12)
+  return `${name.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 46)}_${hash}`
+}
+
 function responsesToClaude(body, opts) {
-  const systemParts = []
+  if (body.previous_response_id != null || body.conversation != null) {
+    invalidResponses('input', 'provide full input history instead of a remote response or conversation reference')
+  }
+  const responseTools = new Map()
+  const toolDefinitions = new Map()
+  const tools = []
+  const addTool = (tool, namespace, path, discovered) => {
+    if (discovered && isVersionedAnthropicServerTool(tool)) {
+      const previous = tools.find((entry) => entry.name === tool.name && entry !== CLAUDE_WEB_SEARCH_TOOL)
+      if (previous) {
+        if (!isDeepStrictEqual(previous, tool)) invalidResponses(path, 'conflicting tool definition')
+        return
+      }
+    }
+    if (appendCompatibleServerTool(tools, tool)) return
+    const search = tool?.type === 'tool_search' && tool.execution === 'client'
+    const definition = search
+      ? { ...tool, name: 'tool_search' }
+      : tool?.type === 'function'
+        ? (tool.function ?? tool)
+        : tool
+    const scope = namespace ?? definition?.namespace
+    const name = typeof definition?.name === 'string' && responsesToolName({ name: definition.name, namespace: scope })
+    if (!name || (!search && !['function', 'custom'].includes(tool?.type))) {
+      invalidResponses(path, 'expected unique function or custom tools with Claude-compatible names')
+    }
+    let description = typeof definition.description === 'string' ? definition.description : ''
+    if (tool.type === 'custom') {
+      const format = tool.format
+      if (format?.type && !['text', 'grammar'].includes(format.type))
+        invalidResponses(`${path}.format`, 'unsupported custom tool format')
+      description = [description, 'Provide the complete free-form tool input in the input string.', format?.definition]
+        .filter(Boolean)
+        .join('\n\n')
+    }
+    const schema =
+      tool.type === 'custom'
+        ? {
+            type: 'object',
+            properties: { input: { type: 'string' } },
+            required: ['input'],
+            additionalProperties: false,
+          }
+        : normalizeToolInputSchema(definition.parameters ?? { type: 'object' })
+    if (!schema) {
+      const param = definition === tool.function ? `${path}.function.parameters` : `${path}.parameters`
+      invalidResponses(param, 'must be an object schema without unsupported root combinations')
+    }
+    const mapping = { type: tool.type, name: definition.name, namespace: scope }
+    const cooked = withEagerInputStreaming(
+      withCacheControl(
+        {
+          name,
+          description,
+          input_schema: schema,
+          ...(typeof definition.strict === 'boolean' ? { strict: definition.strict } : {}),
+        },
+        definition.cache_control ? definition : tool,
+      ),
+      tool,
+    )
+    if (responseTools.has(name)) {
+      if (
+        discovered &&
+        isDeepStrictEqual(responseTools.get(name), mapping) &&
+        isDeepStrictEqual(toolDefinitions.get(name), cooked)
+      ) {
+        return name
+      }
+      invalidResponses(path, 'duplicate or conflicting tool definition')
+    }
+    if (discovered && tools.some((entry) => entry.name === name)) invalidResponses(path, 'conflicting tool definition')
+    responseTools.set(name, mapping)
+    toolDefinitions.set(name, cooked)
+    tools.push(cooked)
+    return name
+  }
+  const addTools = (source, path, discovered = false) => {
+    if (!Array.isArray(source)) invalidResponses(path, 'must be an array')
+    return source
+      .flatMap((tool, index) => {
+        const toolPath = `${path}[${index}]`
+        if (tool?.type !== 'namespace') return [addTool(tool, undefined, toolPath, discovered)]
+        if (typeof tool.name !== 'string' || !tool.name || !Array.isArray(tool.tools)) {
+          invalidResponses(toolPath, 'namespace must have a name and tools')
+        }
+        return tool.tools.map((child, childIndex) =>
+          addTool(child, tool.name, `${toolPath}.tools[${childIndex}]`, discovered),
+        )
+      })
+      .filter(Boolean)
+  }
+  if (body.tools != null) addTools(body.tools, 'tools')
+  if (body.instructions != null && typeof body.instructions !== 'string') {
+    invalidResponses('instructions', 'must be text')
+  }
+  const systemParts = body.instructions ? [{ type: 'text', text: body.instructions }] : []
   const messages = []
-  if (body.instructions) systemParts.push(String(body.instructions))
-  const input = body.input
-  if (typeof input === 'string') {
-    messages.push({ role: 'user', content: [{ type: 'text', text: input }] })
-  } else if (Array.isArray(input)) {
-    for (const item of input) {
-      if (typeof item === 'string') {
-        messages.push({ role: 'user', content: [{ type: 'text', text: item }] })
-        continue
+  const origins = new WeakMap()
+  const input = body.input ?? body.messages
+  const items = typeof input === 'string' ? [input] : input
+  if (!Array.isArray(items) || !items.length) invalidResponses('input', 'must contain conversation history')
+  let requestedEffort = firstNonEmptyEffort(body.reasoning?.effort, body.reasoning_effort)
+  let replied = false
+  for (const [index, raw] of items.entries()) {
+    const param = `input[${index}]`
+    const item = typeof raw === 'string' ? { role: 'user', content: raw } : raw
+    if (!item || typeof item !== 'object') invalidResponses(param, 'must be a conversation item')
+    if (item.type === 'reasoning') {
+      replied = true
+      const block = decodeResponsesThinking(item.encrypted_content, param)
+      if (block) messages.push({ role: 'assistant', content: [block] })
+      continue
+    }
+    if (item.type === 'configuration_update') {
+      if (!isEmptyEffortValue(item.reasoning?.effort)) requestedEffort = item.reasoning.effort
+      continue
+    }
+    if (item.type === 'additional_tools') {
+      if (item.role != null && item.role !== 'developer') invalidResponses(`${param}.role`, 'must be developer')
+      addTools(item.tools, `${param}.tools`, true)
+      continue
+    }
+    if (['function_call', 'custom_tool_call', 'tool_search_call'].includes(item.type)) {
+      replied = true
+      if (item.encrypted_function_args?.length) invalidResponses(param, 'encrypted tool arguments cannot be replayed')
+      const name =
+        item.type === 'tool_search_call' ? 'tool_search' : typeof item.name === 'string' && responsesToolName(item)
+      const id = item.call_id
+      if (!validToolCallId(id)) invalidResponses(`${param}.call_id`, 'must be a valid tool call ID')
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(name || '')) invalidResponses(`${param}.name`, 'must be a valid tool name')
+      if (item.type === 'custom_tool_call' && typeof item.input !== 'string') {
+        invalidResponses(`${param}.input`, 'must be text')
       }
-      const role = item.role === 'assistant' ? 'assistant' : item.role === 'system' ? 'system' : 'user'
-      const text = contentToText(item.content ?? item.text ?? item)
-      if (role === 'system') {
-        if (text) systemParts.push(text)
-        continue
-      }
-      const block = withCacheControl({ type: 'text', text }, item)
-      const last = messages[messages.length - 1]
-      if (last?.role === role && Array.isArray(last.content)) last.content.push(block)
-      else messages.push({ role, content: [block] })
+      const args =
+        item.type === 'custom_tool_call'
+          ? { input: item.input }
+          : parseToolArguments(item.arguments, `${param}.arguments`, invalidResponses)
+      const block = withCacheControl({ type: 'tool_use', id, name, input: args }, item)
+      origins.set(block, `${param}.call_id`)
+      messages.push({ role: 'assistant', content: [block] })
+      continue
+    }
+    if (['function_call_output', 'custom_tool_call_output', 'tool_search_output'].includes(item.type)) {
+      const content =
+        item.type === 'tool_search_output'
+          ? [
+              {
+                type: 'text',
+                text: `Tools now available: ${addTools(item.tools ?? [], `${param}.tools`, true).join(', ') || '(none)'}`,
+              },
+            ]
+          : responsesContent(item.output, `${param}.output`)
+      const block = withCacheControl({ type: 'tool_result', tool_use_id: item.call_id, content }, item)
+      origins.set(block, `${param}.call_id`)
+      messages.push({ role: 'user', content: [block] })
+      continue
+    }
+    const role = item.type === 'agent_message' ? 'user' : item.role
+    if (
+      (item.type && !['message', 'agent_message'].includes(item.type)) ||
+      !['system', 'developer', 'user', 'assistant'].includes(role)
+    ) {
+      invalidResponses(param, 'unsupported Responses item for Claude')
+    }
+    const content = responsesContent(item.content, `${param}.content`)
+    if (!content.length) continue
+    if (item.cache_control && !content.at(-1).cache_control) content.push(withCacheControl(content.pop(), item))
+    if (role === 'system' || role === 'developer') {
+      if (content.some((block) => block.type !== 'text')) invalidResponses(param, 'instructions must be text')
+      if (!replied) appendLiftedSystemMessage(systemParts, messages, { content })
+      else
+        messages.push({
+          role: 'user',
+          content: content.map((block) => ({ ...block, text: `<system-reminder>\n${block.text}\n</system-reminder>` })),
+        })
+    } else {
+      if (role === 'assistant') replied = true
+      messages.push({ role, content })
     }
   }
-  if (!messages.length) messages.push({ role: 'user', content: '' })
-  if (messages[0].role !== 'user') messages.unshift({ role: 'user', content: '' })
+  const history = normalizeConvertedToolHistory(
+    mergeConsecutiveAnthropicMessages(messages),
+    origins,
+    invalidResponses,
+    {
+      rejoinParallel: true,
+    },
+  )
+  if (
+    !history.some(
+      (message) =>
+        message.role === 'user' && message.content.some((block) => block.type !== 'text' || block.text.trim()),
+    )
+  ) {
+    invalidResponses('input', 'must include a non-empty user turn')
+  }
   const out = {
     model: mapModel(body.model, { allowMap: opts.model_map !== false }),
-    max_tokens: body.max_output_tokens || body.max_tokens || 1024,
-    messages,
+    max_tokens: body.max_output_tokens ?? body.max_tokens ?? defaultMaxTokensForModel(body.model),
+    messages: history,
   }
-  if (systemParts.length) out.system = systemParts.map((text) => ({ type: 'text', text }))
-  const tools = openaiToolsToClaude(body.tools)
-  if (tools?.length) out.tools = tools
-  const tc = openaiToolChoiceToClaude(body.tool_choice)
+  if (!Number.isSafeInteger(out.max_tokens) || out.max_tokens < 1)
+    invalidResponses('max_output_tokens', 'must be a positive integer')
+  if (systemParts.length) out.system = systemParts
+  if (tools.length) out.tools = tools
+  const choice = body.tool_choice
+  const tc = ['function', 'custom'].includes(choice?.type)
+    ? { type: 'tool', name: responsesToolName(choice.function ?? choice) }
+    : openaiToolChoiceToClaude(choice)
+  if (choice != null && !tc) invalidResponses('tool_choice', 'unsupported choice for Claude')
   if (tc) out.tool_choice = tc
-  const thinking = openaiReasoningToClaudeThinking(body)
+  if (body.parallel_tool_calls === false && tc?.type !== 'none' && tools.length) {
+    out.tool_choice = { ...(tc || { type: 'auto' }), disable_parallel_tool_use: true }
+  }
+  const caps = getCapabilities(out.model)
+  const normalizedEffort = typeof requestedEffort === 'string' ? requestedEffort.trim() : requestedEffort
+  const effort = normalizedEffort === 'minimal' ? 'low' : normalizedEffort
+  if (effort != null && !['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) {
+    invalidResponses('reasoning.effort', 'unsupported reasoning effort')
+  }
+  const thinking = openaiReasoningToClaudeThinking({ reasoning_effort: effort })
   if (thinking) out.thinking = thinking
   applyStructuredOutput(out, body)
+  if (thinking?.type === 'disabled' && caps.supports_between_tools && !hasForcedToolChoice(out)) {
+    out.thinking = { type: 'between_tools' }
+    out.output_config = { ...out.output_config, effort: 'low' }
+  } else if (
+    effort &&
+    caps.supports_adaptive &&
+    caps.supports_effort &&
+    thinking?.type === 'enabled' &&
+    !hasForcedToolChoice(out)
+  ) {
+    out.thinking = { type: 'adaptive' }
+    out.output_config = { ...out.output_config, effort }
+  }
   if (body.stream) out.stream = true
-  return canonicalizeClaudeMessagesShape(out)
+  normalizeThinkingByPolicy(out)
+  for (const key of ['temperature', 'top_p']) {
+    if (body[key] == null) continue
+    if (typeof body[key] !== 'number' || !(body[key] >= 0 && body[key] <= 1))
+      invalidResponses(key, 'must be between 0 and 1 for Claude')
+    // `between_tools` above is ours, not the caller's: effort `off` asked for no
+    // reasoning at all. Upstream still rejects non-default sampling under it, so
+    // the value is dropped silently instead of blaming the caller for our shape.
+    if (out.thinking?.type === 'between_tools') continue
+    if (['adaptive', 'enabled'].includes(out.thinking?.type)) {
+      if (body[key] !== 1 && !(key === 'top_p' && body[key] === 0.99))
+        invalidResponses(key, 'non-default sampling is not supported with Claude thinking')
+      if (key === 'top_p') continue
+    }
+    out[key] = body[key]
+  }
+  return { claude: ensureOutputConfigSchema(sanitizeAnthropicBody(out)), responseTools }
 }
 
 export function fromClaudeToOpenAIChat(claude, requestedModel, vmId, mode = 'convert') {
@@ -440,11 +954,22 @@ export function fromClaudeToOpenAIChat(claude, requestedModel, vmId, mode = 'con
 }
 
 /**
- * Claude usage → OpenAI Chat usage with cache detail
- * (sub2api apicompat ChatTokenDetails counterpart: cached_tokens / cache_creation_tokens).
- * Token totals keep the Anthropic input_tokens meaning — details are additive only.
+ * Convert Claude usage to OpenAI Chat usage with cache details
+ * (`cached_tokens` / `cache_creation_tokens`).
+ * Anthropic input is uncached; details are added to form inclusive prompt_tokens.
+ * OpenAI-inclusive usage is passed through without adding cache again.
+ * reasoning_tokens is a subset of completion_tokens and is never added to it.
  */
 function chatUsage(usage) {
+  if (isOpenaiWireUsage(usage)) {
+    return (
+      openaiChatUsageFromExtract(extractOpenaiUsage(usage)) || {
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        total_tokens: 0,
+      }
+    )
+  }
   const uncached = Number(usage?.input_tokens || 0)
   const cached = cacheReadTokens(usage)
   const created = cacheCreationTokens(usage)
@@ -457,6 +982,8 @@ function chatUsage(usage) {
   }
   const details = promptTokensDetails(usage)
   if (details) out.prompt_tokens_details = details
+  const reasoning = reasoningTokensOf(usage)
+  if (reasoning != null) out.completion_tokens_details = { reasoning_tokens: reasoning }
   return out
 }
 
@@ -478,49 +1005,103 @@ function promptTokensDetails(usage) {
   return details
 }
 
-export function fromClaudeToResponses(claude, requestedModel, vmId, mode = 'convert') {
-  const text = (claude.content || [])
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text || '')
-    .join('')
-  const output = [
-    {
-      type: 'message',
-      id: 'msg_' + Math.random().toString(16).slice(2, 8),
-      role: 'assistant',
-      content: [{ type: 'output_text', text }],
-    },
-  ]
-  for (const b of claude.content || []) {
-    if (b.type === 'tool_use') {
-      output.push({
-        type: 'function_call',
-        id: b.id,
-        name: b.name,
-        arguments: JSON.stringify(b.input || {}),
-      })
+function responsesOutputItem(block, tools, id = randomUUID().replaceAll('-', '')) {
+  if (block.type === 'text' || block.type === 'refusal') {
+    const part =
+      block.type === 'text'
+        ? { type: 'output_text', text: block.text || '', annotations: [] }
+        : { type: 'refusal', refusal: block.refusal || block.text || '' }
+    return { type: 'message', id: `msg_${id}`, role: 'assistant', status: 'completed', content: [part] }
+  }
+  if (block.type === 'tool_use') {
+    const tool = tools?.get(block.name)
+    const fields = { call_id: block.id, name: tool?.name ?? block.name, status: 'completed' }
+    if (tool?.namespace) fields.namespace = tool.namespace
+    if (tool?.type === 'tool_search') {
+      return {
+        type: 'tool_search_call',
+        id: `tsc_${id}`,
+        call_id: block.id,
+        execution: 'client',
+        arguments: block.input ?? {},
+        status: 'completed',
+      }
+    }
+    if (tool?.type === 'custom') {
+      return { type: 'custom_tool_call', id: `ctc_${id}`, ...fields, input: block.input?.input ?? '' }
+    }
+    return {
+      type: 'function_call',
+      id: `fc_${id}`,
+      ...fields,
+      arguments: JSON.stringify(block.input ?? {}),
+      ...(tool?.namespace ? { encrypted_function_args: [] } : {}),
     }
   }
-  const refused = isClaudeRefusalStop(claude)
-  const refusal = claudeRefusalText(claude)
-  if (refused && !text && refusal) {
-    output[0].content = [{ type: 'output_text', text: refusal }]
+  const thinking = responsesThinkingBlock(block)
+  if (thinking) {
+    return {
+      type: 'reasoning',
+      id: `rs_${id}`,
+      summary: [],
+      encrypted_content:
+        RESPONSES_THINKING_PREFIX + Buffer.from(JSON.stringify(thinking)).toString('base64').replace(/=+$/, ''),
+    }
   }
+  return null
+}
+
+function completedResponse(state, output, stopReason, usage) {
+  const reason = stopReason === 'max_tokens' ? 'max_output_tokens' : stopReason === 'refusal' ? 'content_filter' : null
   return {
-    id: 'resp_' + Math.random().toString(16).slice(2, 10),
+    id: state.id,
     object: 'response',
-    created_at: Math.floor(Date.now() / 1000),
-    status: refused ? 'incomplete' : 'completed',
-    incomplete_details: refused ? { reason: 'content_filter' } : undefined,
-    model: requestedModel || claude.model,
+    created_at: state.createdAt,
+    status: reason ? 'incomplete' : 'completed',
+    incomplete_details: reason ? { reason } : null,
+    model: state.model,
     output,
-    output_text: text || (refused ? refusal || '' : text),
-    usage: responsesUsage(claude.usage),
+    output_text: output
+      .flatMap((item) => item.content || [])
+      .filter((part) => part.type === 'output_text')
+      .map((part) => part.text)
+      .join(''),
+    usage: responsesUsage(usage),
   }
+}
+
+export function fromClaudeToResponses(claude, requestedModel, vmId, _mode = 'convert', tools) {
+  const state = createResponsesStreamState(requestedModel || claude.model, vmId, tools)
+  const output = (claude.content || []).map((block) => responsesOutputItem(block, tools)).filter(Boolean)
+  if (isClaudeRefusalStop(claude) && !output.length) {
+    output.push(responsesOutputItem({ type: 'refusal', refusal: claudeRefusalText(claude) }))
+  }
+  return completedResponse(state, output, claude.stop_reason, claude.usage)
 }
 
 /** Claude usage → OpenAI Responses usage with input_tokens_details cache breakdown. */
 function responsesUsage(usage) {
+  if (isOpenaiWireUsage(usage)) {
+    const extracted = extractOpenaiUsage(usage)
+    const input = extracted?.input_tokens || 0
+    const output = extracted?.output_tokens || 0
+    const out = {
+      input_tokens: input,
+      output_tokens: output,
+      total_tokens: extracted?.total_tokens ?? input + output,
+    }
+    if (extracted?.cached_tokens != null || extracted?.cache_write_tokens != null) {
+      out.input_tokens_details = {}
+      if (extracted.cached_tokens != null) out.input_tokens_details.cached_tokens = extracted.cached_tokens
+      if (extracted.cache_write_tokens != null) {
+        out.input_tokens_details.cache_creation_tokens = extracted.cache_write_tokens
+      }
+    }
+    if (extracted?.reasoning_tokens != null) {
+      out.output_tokens_details = { reasoning_tokens: extracted.reasoning_tokens }
+    }
+    return out
+  }
   const uncached = Number(usage?.input_tokens || 0)
   const cached = cacheReadTokens(usage)
   const created = cacheCreationTokens(usage)
@@ -533,6 +1114,8 @@ function responsesUsage(usage) {
   }
   const details = promptTokensDetails(usage)
   if (details) out.input_tokens_details = details
+  const reasoning = reasoningTokensOf(usage)
+  if (reasoning != null) out.output_tokens_details = { reasoning_tokens: reasoning }
   return out
 }
 
@@ -641,7 +1224,7 @@ export function applyClaudeSSELineToMessage(line, state) {
     } else if (evt.delta.type === 'thinking_delta') {
       block.thinking = (block.thinking || '') + (evt.delta.thinking || '')
     } else if (evt.delta.type === 'signature_delta' && evt.delta.signature) {
-      block.signature = evt.delta.signature
+      block.signature = (block.signature || '') + evt.delta.signature
     } else if (evt.delta.type === 'input_json_delta') {
       block._inputJson = (block._inputJson || '') + (evt.delta.partial_json || '')
     } else if (evt.delta.type === 'refusal_delta') {
@@ -653,11 +1236,15 @@ export function applyClaudeSSELineToMessage(line, state) {
   if (evt.type === 'content_block_stop') {
     const idx = Number.isInteger(evt.index) ? evt.index : 0
     const block = message.content[idx]
-    if (block && typeof block._inputJson === 'string' && block._inputJson) {
-      try {
-        block.input = JSON.parse(block._inputJson)
-      } catch {
-        block.input = block.input || {}
+    if (block && typeof block._inputJson === 'string') {
+      if (block._inputJson) {
+        try {
+          block.input = JSON.parse(block._inputJson)
+        } catch {
+          block.input = block.input || {}
+        }
+      } else if (!block.input || typeof block.input !== 'object' || Array.isArray(block.input)) {
+        block.input = {}
       }
       delete block._inputJson
     }
@@ -678,7 +1265,7 @@ export function applyClaudeSSELineToMessage(line, state) {
     if (evt.delta && Object.prototype.hasOwnProperty.call(evt.delta, 'diagnostics')) {
       message.diagnostics = evt.delta.diagnostics
     }
-    if (evt.usage) message.usage = { ...(message.usage || {}), ...evt.usage }
+    if (evt.usage) message.usage = mergeUsage(message.usage, evt.usage)
   }
   return message
 }
@@ -812,12 +1399,16 @@ export function claudeSSELineToOpenAIChatChunks(line, state) {
 }
 
 // ---------- Streaming: Claude SSE → OpenAI Responses-like events ----------
-export function createResponsesStreamState(model, vmId) {
+export function createResponsesStreamState(model, vmId, tools) {
   return {
-    id: 'resp_' + Math.random().toString(36).slice(2, 10),
+    id: 'resp_' + randomUUID().replaceAll('-', ''),
+    createdAt: Math.floor(Date.now() / 1000),
     model,
     vmId,
-    text: '',
+    tools,
+    blocks: new Map(),
+    output: [],
+    sequence: 0,
     dataBuf: '',
   }
 }
@@ -826,109 +1417,105 @@ export function claudeSSELineToResponsesEvents(line, state) {
   const evt = consumeClaudeSSEData(line, state)
   if (!evt) return []
   const out = []
-
+  const emit = (type, fields) => out.push({ type: `response.${type}`, sequence_number: state.sequence++, ...fields })
   if (evt.type === 'message_start') {
-    state.outputIndex = 0
-    state.contentIndex = 0
-    state.itemId = 'msg_' + Math.random().toString(36).slice(2, 10)
-    out.push({
-      type: 'response.created',
-      response: { id: state.id, object: 'response', model: state.model, status: 'in_progress' },
-    })
-    out.push({ type: 'response.in_progress', response: { id: state.id, status: 'in_progress' } })
-  }
-
-  if (evt.type === 'content_block_start' && evt.content_block?.type === 'text') {
-    out.push({
-      type: 'response.output_item.added',
-      output_index: state.outputIndex || 0,
-      item: {
-        type: 'message',
-        id: state.itemId,
-        role: 'assistant',
-        content: [],
-        status: 'in_progress',
-      },
-    })
-    out.push({
-      type: 'response.content_part.added',
-      output_index: state.outputIndex || 0,
-      content_index: state.contentIndex || 0,
-      part: { type: 'output_text', text: '' },
-    })
-  }
-
-  if (evt.type === 'content_block_delta' && evt.delta?.type === 'text_delta') {
-    state.text += evt.delta.text || ''
-    out.push({
-      type: 'response.output_text.delta',
-      output_index: state.outputIndex || 0,
-      content_index: state.contentIndex || 0,
-      delta: evt.delta.text || '',
-    })
-  }
-
-  if (evt.type === 'content_block_stop') {
-    out.push({
-      type: 'response.output_text.done',
-      output_index: state.outputIndex || 0,
-      content_index: state.contentIndex || 0,
-      text: state.text,
-    })
-    out.push({
-      type: 'response.content_part.done',
-      output_index: state.outputIndex || 0,
-      content_index: state.contentIndex || 0,
-      part: { type: 'output_text', text: state.text },
-    })
-    out.push({
-      type: 'response.output_item.done',
-      output_index: state.outputIndex || 0,
-      item: {
-        type: 'message',
-        id: state.itemId,
-        role: 'assistant',
-        content: [{ type: 'output_text', text: state.text }],
-        status: 'completed',
-      },
-    })
-  }
-
-  if (evt.type === 'message_delta' && evt.delta?.stop_reason === 'refusal') {
-    state.refused = true
-    state.refusalText = state.refusalText || ''
-  }
-
-  if (evt.type === 'content_block_start' && evt.content_block?.type === 'refusal') {
-    state.refusalText = (state.refusalText || '') + (evt.content_block.refusal || '')
-  }
-
-  if (evt.type === 'content_block_delta' && evt.delta?.type === 'refusal_delta') {
-    state.refusalText = (state.refusalText || '') + (evt.delta.refusal || evt.delta.text || '')
-  }
-
-  if (evt.type === 'message_stop') {
-    const refused = !!state.refused
-    const text = state.text || (refused ? state.refusalText || '' : '')
-    out.push({
-      type: refused ? 'response.incomplete' : 'response.completed',
-      response: {
-        id: state.id,
-        object: 'response',
-        model: state.model,
-        status: refused ? 'incomplete' : 'completed',
-        incomplete_details: refused ? { reason: 'content_filter' } : undefined,
-        output: [
-          {
-            type: 'message',
-            id: state.itemId,
-            role: 'assistant',
-            content: [{ type: 'output_text', text }],
-          },
-        ],
-        output_text: text,
-      },
-    })
+    state.usage = evt.message?.usage
+    const response = { ...completedResponse(state, [], null), status: 'in_progress', usage: null }
+    emit('created', { response })
+    emit('in_progress', { response })
+  } else if (evt.type === 'content_block_start' && evt.content_block) {
+    const block = { ...evt.content_block }
+    const id = randomUUID().replaceAll('-', '')
+    const item = responsesOutputItem(block, state.tools, id)
+    const entry = { block, id, arguments: '' }
+    state.blocks.set(evt.index, entry)
+    if (item && !['reasoning', 'tool_search_call'].includes(item.type)) {
+      entry.index = state.output.push(null) - 1
+      entry.itemId = item.id
+      const started = { ...item, status: 'in_progress' }
+      if (item.type === 'message') started.content = []
+      if (item.type === 'function_call') started.arguments = ''
+      if (item.type === 'custom_tool_call') started.input = ''
+      emit('output_item.added', { output_index: entry.index, item: started })
+      if (item.type === 'message') {
+        emit('content_part.added', {
+          output_index: entry.index,
+          item_id: item.id,
+          content_index: 0,
+          part: item.content[0],
+        })
+      }
+    }
+  } else if (evt.type === 'content_block_delta') {
+    const entry = state.blocks.get(evt.index)
+    if (!entry) return out
+    const { block } = entry
+    const fields = { output_index: entry.index, item_id: entry.itemId }
+    const delta = evt.delta
+    if (delta?.type === 'input_json_delta') {
+      entry.arguments += delta.partial_json || ''
+      if (entry.itemId && state.tools?.get(block.name)?.type !== 'custom') {
+        emit('function_call_arguments.delta', { ...fields, delta: delta.partial_json || '' })
+      }
+    } else if (delta?.type === 'text_delta' || delta?.type === 'refusal_delta') {
+      const refusal = delta.type === 'refusal_delta'
+      const key = refusal ? 'refusal' : 'text'
+      const text = delta[key] || delta.text || ''
+      block[key] = (block[key] || '') + text
+      emit(`${refusal ? 'refusal' : 'output_text'}.delta`, { ...fields, content_index: 0, delta: text })
+    } else if (delta?.type === 'thinking_delta') {
+      block.thinking = (block.thinking || '') + (delta.thinking || '')
+    } else if (delta?.type === 'signature_delta' && delta.signature) {
+      block.signature = (block.signature || '') + delta.signature
+    }
+  } else if (evt.type === 'content_block_stop') {
+    const entry = state.blocks.get(evt.index)
+    if (!entry) return out
+    state.blocks.delete(evt.index)
+    const item = responsesOutputItem(entry.block, state.tools, entry.id)
+    if (!item) return out
+    const output_index = entry.index ?? state.output.length
+    const fields = { output_index, item_id: item.id }
+    if (item.type === 'message') {
+      const [part] = item.content
+      const key = part.type === 'refusal' ? 'refusal' : 'text'
+      emit(`${part.type}.done`, { ...fields, content_index: 0, [key]: part[key] })
+      emit('content_part.done', { ...fields, content_index: 0, part })
+    } else if (item.type === 'function_call') {
+      if (entry.arguments) item.arguments = entry.arguments
+      else emit('function_call_arguments.delta', { ...fields, delta: item.arguments })
+      emit('function_call_arguments.done', { ...fields, arguments: item.arguments })
+    } else if (item.type === 'custom_tool_call') {
+      if (entry.arguments) {
+        try {
+          const parsed = JSON.parse(entry.arguments)
+          item.input = typeof parsed?.input === 'string' ? parsed.input : entry.arguments
+        } catch {
+          item.input = entry.arguments
+        }
+      }
+      emit('custom_tool_call_input.delta', { ...fields, delta: item.input })
+      emit('custom_tool_call_input.done', { ...fields, input: item.input })
+    } else if (item.type === 'tool_search_call') {
+      if (entry.arguments) {
+        try {
+          item.arguments = JSON.parse(entry.arguments)
+        } catch {
+          item.arguments = entry.arguments
+        }
+      }
+      emit('output_item.added', { output_index, item: { ...item, status: 'in_progress' } })
+    } else {
+      emit('output_item.added', { output_index, item: { type: item.type, id: item.id, summary: [] } })
+    }
+    state.output[output_index] = item
+    emit('output_item.done', { output_index, item })
+  } else if (evt.type === 'message_delta') {
+    state.stopReason = evt.delta?.stop_reason || state.stopReason
+    if (evt.usage) state.usage = mergeUsage(state.usage, evt.usage)
+  } else if (evt.type === 'message_stop') {
+    const response = completedResponse(state, state.output.filter(Boolean), state.stopReason, state.usage)
+    emit(response.status, { response })
   }
   return out
 }

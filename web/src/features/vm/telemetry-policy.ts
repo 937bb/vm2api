@@ -1,7 +1,9 @@
 /**
  * The only telemetry read. Matches `isTelemetryEnabled` in
  * `src/lib/protocol/seed-policy.mjs`: on iff `telemetry_disabled === false`.
- * `disable_nonessential_traffic` and `do_not_track` are derived mirrors.
+ * `seed_policy.disable_nonessential_traffic` and `do_not_track` are legacy
+ * `kin-seed.json` mirrors (actual `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`
+ * in `settings.json` is governed by `routing.telemetry.disable_nonessential_traffic`).
  * Missing the field means off, same as `defaultSeedPolicy`.
  */
 export function telemetryEnabled(
@@ -23,17 +25,4 @@ export function telemetrySeedFlags(enabled: boolean): TelemetrySeedFlags {
     disable_nonessential_traffic: enabled,
     do_not_track: !enabled,
   }
-}
-
-/**
- * Detail-page status. Configured on/off comes from the seed bit above.
- * `running` stays a process observation and is not a second on/off switch.
- * No seed object: keep the process snapshot (unknown stays unknown).
- */
-export function telemetryView<T extends { enabled?: boolean | null }>(
-  seedPolicy: Record<string, unknown> | null | undefined,
-  observed: T | null | undefined
-): T | { enabled: boolean } | null {
-  if (!seedPolicy || typeof seedPolicy !== 'object') return observed ?? null
-  return { ...(observed || {}), enabled: telemetryEnabled(seedPolicy) }
 }

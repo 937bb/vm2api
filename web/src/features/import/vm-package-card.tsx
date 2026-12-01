@@ -6,6 +6,10 @@ import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { Textarea } from '@/components/ui/textarea'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import {
+  CRAG_DEBIAN13_SLOT_NOTICE,
+  isCragDebian13Kernel,
+} from '@/features/vm/create-options'
 import { readPackageFacts } from '@/features/vm/vm-package-view'
 
 type ImportResult = {
@@ -16,7 +20,11 @@ type ImportResult = {
   probe?: { ok?: boolean; error?: string } | null
 }
 
-function progressOf(result: ImportResult | null, busy: boolean, tick: number) {
+export function progressOf(
+  result: ImportResult | null,
+  busy: boolean,
+  tick: number
+) {
   if (busy) {
     return {
       value: Math.min(88, 12 + tick),
@@ -36,12 +44,15 @@ function progressOf(result: ImportResult | null, busy: boolean, tick: number) {
       : !probed
         ? `${result.vm.id} 初装已排队，探测未完成`
         : `${result.vm.id} 已创建`
-  const detail = result.renamed_from
+  const renamed = result.renamed_from
     ? `${result.renamed_from} 已占用，落到 ${result.vm.id}`
-    : result.start_error ||
-      result.probe?.error ||
-      result.official_cc_bootstrap?.reason ||
-      ''
+    : ''
+  const failure =
+    result.start_error ||
+    result.probe?.error ||
+    result.official_cc_bootstrap?.reason ||
+    ''
+  const detail = [renamed, failure].filter(Boolean).join('；')
   return { value, label, detail }
 }
 
@@ -94,10 +105,21 @@ export function VmPackageImportCard() {
   }
 
   const facts = parseError ? null : readPackageFacts(text)
+  const cragOsPackage = !!(
+    facts &&
+    facts.ok &&
+    isCragDebian13Kernel(facts.kernel)
+  )
   const progress = progressOf(result, busy, tick)
   const summary =
     facts && facts.ok
-      ? [facts.id, facts.platform, facts.proxy, facts.credential]
+      ? [
+          facts.id,
+          facts.platform,
+          cragOsPackage ? 'CRAG Debian 13' : null,
+          facts.proxy,
+          facts.credential,
+        ]
           .filter(Boolean)
           .join(' · ')
       : ''
@@ -125,9 +147,19 @@ export function VmPackageImportCard() {
       ) : facts && !facts.ok ? (
         <p className='text-xs text-destructive'>{facts.error}</p>
       ) : summary ? (
-        <p className='truncate font-mono text-xs text-muted-foreground'>
-          {summary}
-        </p>
+        <div className='space-y-1'>
+          <p className='truncate font-mono text-xs text-muted-foreground'>
+            {summary}
+          </p>
+          {cragOsPackage ? (
+            <p
+              role='note'
+              className='text-xs text-[color:var(--status-caution)]'
+            >
+              {CRAG_DEBIAN13_SLOT_NOTICE}
+            </p>
+          ) : null}
+        </div>
       ) : null}
       {progress ? (
         <div className='space-y-2'>

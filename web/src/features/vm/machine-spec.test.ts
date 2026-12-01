@@ -4,6 +4,8 @@ import {
   kvmAvailabilityFromCheck,
   kvmAvailabilityFromLocal,
   kvmAvailabilityFromPreflight,
+  memoryRaiseOptions,
+  memoryRaiseTarget,
   normalizeVmConfig,
   runtimeTypeLabel,
   runtimeTypeOf,
@@ -20,7 +22,7 @@ describe('normalizeVmConfig', () => {
       default_runtime: 'docker',
       memory: '512m',
       vcpus: 2,
-      disk_gb: 20,
+      disk_gb: 1,
       cpu_model: 'host',
       mac_oui: '52:54:00',
       allow_tcg: false,
@@ -63,14 +65,14 @@ describe('normalizeVmConfig', () => {
         default_runtime: 'xen',
         memory: '3g',
         vcpus: 0,
-        disk_gb: 9,
+        disk_gb: 0,
         cpu_model: 'pentium',
       })
     ).toMatchObject({
       default_runtime: 'docker',
       memory: '512m',
       vcpus: 2,
-      disk_gb: 20,
+      disk_gb: 1,
       cpu_model: 'host',
     })
   })
@@ -89,7 +91,8 @@ describe('vmConfigFieldErrors / validateVmConfigPatch', () => {
     expect(vmConfigFieldErrors({ mac_oui: '52:54:00' })).toEqual({})
     expect(vmConfigFieldErrors({ vcpus: 0 }).vcpus).toMatch(/1–16/)
     expect(vmConfigFieldErrors({ vcpus: 16 })).toEqual({})
-    expect(vmConfigFieldErrors({ disk_gb: 9 }).disk_gb).toMatch(/10–200/)
+    expect(vmConfigFieldErrors({ disk_gb: 0 }).disk_gb).toMatch(/1–200/)
+    expect(vmConfigFieldErrors({ disk_gb: 1 })).toEqual({})
     expect(vmConfigFieldErrors({ disk_gb: 200 })).toEqual({})
     expect(vmConfigFieldErrors({ memory: '3g' }).memory).toMatch(/256m/)
     expect(
@@ -134,7 +137,7 @@ describe('createMachinePayload', () => {
         runtimeType: 'docker',
         memory: '3g',
         vcpus: 2,
-        diskGb: 20,
+        diskGb: 1,
       }).machine.memory
     ).toBe('512m')
   })
@@ -206,5 +209,106 @@ describe('kvm availability', () => {
         error: null,
       }).status
     ).toBe('loading')
+  })
+})
+
+describe('memory raise', () => {
+  it('only offers sizes above the configured one', () => {
+    expect(memoryRaiseOptions('1g')).toEqual(['1536m', '2g', '4g', '8g', '16g'])
+    expect(memoryRaiseOptions('16g')).toEqual([])
+    expect(memoryRaiseOptions('weird')).toEqual([
+      '1g',
+      '1536m',
+      '2g',
+      '4g',
+      '8g',
+      '16g',
+    ])
+  })
+
+  it('drops a stale target after a successful raise', () => {
+    // 刚从 1g 提到 2g：上次选的 2g 已不在可选档里，默认回到 4g。
+    const after = memoryRaiseOptions('2g')
+    expect(memoryRaiseTarget('2g', after)).toBe('4g')
+    expect(memoryRaiseTarget(null, after)).toBe('4g')
+    expect(memoryRaiseTarget('8g', after)).toBe('8g')
+    expect(memoryRaiseTarget('2g', [])).toBeNull()
+  })
+})
+
+describe('slot creation defaults in normalizeVmConfig / vmConfigFieldErrors', () => {
+  it('preserves legal slot defaults and enforces platform/CRAG invariants', () => {
+    expect(
+      normalizeVmConfig({
+        default_platform: 'anthropic',
+        default_dataplane: 'crag',
+        default_kernel: 'debian-12',
+        default_region: 'us-east',
+        default_locale: 'zh_CN.UTF-8',
+      })
+    ).toMatchObject({
+      default_platform: 'anthropic',
+      default_dataplane: 'crag',
+      default_kernel: 'debian-12',
+      default_region: 'us-east',
+      default_locale: 'zh_CN.UTF-8',
+    })
+
+    expect(
+      normalizeVmConfig({
+        default_platform: 'anthropic',
+        default_dataplane: 'wrap',
+        default_kernel: 'debian-13',
+      })
+    ).toMatchObject({
+      default_kernel: 'crag-debian13',
+      default_dataplane: 'crag',
+    })
+
+    expect(
+      normalizeVmConfig({
+        default_platform: 'openai',
+        default_dataplane: 'crag',
+        default_kernel: 'crag-debian13',
+        default_region: 'invalid',
+        default_locale: 'invalid',
+      })
+    ).toMatchObject({
+      default_platform: 'openai',
+      default_dataplane: 'wrap',
+      default_kernel: 'ubuntu-24.04',
+      default_region: 'auto',
+      default_locale: 'en_US.UTF-8',
+    })
+  })
+
+  it('rejects illegal slot creation default patches', () => {
+    expect(
+      vmConfigFieldErrors({ default_platform: 'gemini' }).default_platform
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({ default_dataplane: 'bad' }).default_dataplane
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({ default_kernel: 'alpine' }).default_kernel
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({ default_region: 'moon' }).default_region
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({ default_locale: 'de_DE.UTF-8' }).default_locale
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({
+        default_platform: 'openai',
+        default_dataplane: 'crag',
+      }).default_dataplane
+    ).toBeTruthy()
+    expect(
+      vmConfigFieldErrors({
+        default_platform: 'openai',
+        default_kernel: 'crag-debian13',
+      }).default_kernel
+    ).toBeTruthy()
   })
 })

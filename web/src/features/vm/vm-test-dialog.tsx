@@ -11,15 +11,19 @@ import {
 import { SlotIdentity } from '@/components/platform-chip'
 import { VmTestPanel } from '@/features/vm/detail-test-tab'
 import { useVmTestChat } from '@/features/vm/use-vm-test-chat'
+import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 
 function TestBody({ vm }: { vm: Vm }) {
   const chat = useVmTestChat(vm)
   return (
     <VmTestPanel
       {...chat}
+      vm={vm}
       credType={credTypeOf(vm)}
       isCodex={isCodexVm(vm)}
       dataplane={vm.resolved_dataplane}
+      cragKernelVersion={vm.resolved_crag_kernel_version}
+      schedule={<VmTestSchedule key={vm.id} vm={vm} {...chat} />}
     />
   )
 }

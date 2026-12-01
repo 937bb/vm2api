@@ -17,7 +17,8 @@ export const TEST14_FEATURES = Object.freeze({
   },
   official_outbound: {
     system_block_count: 4,
-    system_kinds: OFFICIAL_SYSTEM_KINDS,
+    // rewrite + parkBillingAfterCacheBoundary: identity/agent cache prefix, billing after last breakpoint
+    system_kinds: Object.freeze(['identity', 'agent_prompt', 'billing', 'environment']),
     keep_caller_tools: true,
     keep_tool_choice: true,
     keep_user_text: true,
@@ -101,6 +102,7 @@ export function officialSystemKinds(system) {
     if (/x-anthropic-billing-header:/i.test(text)) return 'billing'
     if (index === 1 && /^[\u200b\u200c\u200d\ufeff\s]*$/.test(text)) return 'identity'
     if (/You are a Claude agent, built on Anthropic's Claude Agent SDK/.test(text)) return 'identity'
+    if (text.trim() === "You are Claude Code, Anthropic's official CLI for Claude.") return 'identity'
     if (
       /# Doing tasks|# Tone and style/.test(text) ||
       /You are an interactive agent that helps users with software engineering tasks/.test(text) ||

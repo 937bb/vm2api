@@ -5,13 +5,36 @@ import {
   VM_ORIGIN,
   assignOriginForOwner,
   canBindProxyToVm,
-  canUserDeleteVm,
   clampVmCreateQuota,
   countUserCreatedVms,
   filterVmsForPanel,
   ownerScopeFromApiKey,
+  ownerScopeFromRequest,
+  pinnedVmIdFromRequest,
   vmMatchesOwnerScope,
 } from '../../src/lib/admin/resource-owner.mjs'
+
+test('panel sessions without a key record follow the session role', () => {
+  const tenant = ownerScopeFromRequest({ panelUser: 'alice', panelRole: 'user', panelUserId: 'u1' })
+  assert.deepEqual(tenant, { type: 'user', userId: 'u1' })
+  assert.equal(vmMatchesOwnerScope({}, tenant), false)
+  const orphan = ownerScopeFromRequest({ panelUser: 'ghost', panelRole: 'user', panelUserId: null })
+  assert.equal(vmMatchesOwnerScope({}, orphan), false)
+  assert.equal(vmMatchesOwnerScope({ owner_user_id: 'u1' }, orphan), false)
+  assert.deepEqual(ownerScopeFromRequest({ panelUser: 'root', panelRole: 'admin', panelUserId: 'a1' }), PLATFORM_SCOPE)
+  assert.deepEqual(ownerScopeFromRequest({ panelUser: 'ops', panelRole: 'super', panelUserId: 's1' }), PLATFORM_SCOPE)
+  assert.deepEqual(
+    ownerScopeFromRequest({ panelUser: 'master', panelRole: 'admin', apiKeyKind: 'master' }),
+    PLATFORM_SCOPE,
+  )
+})
+
+test('managed keys resolve the owner role through the users repo', () => {
+  const users = { getById: (id) => ({ a1: { role: 'admin' }, u1: { role: 'user' } })[id] || null }
+  const req = (userId) => ({ apiKeyKind: 'managed', apiKeyRecord: { user_id: userId } })
+  assert.deepEqual(ownerScopeFromRequest(req('a1'), users), PLATFORM_SCOPE)
+  assert.deepEqual(ownerScopeFromRequest(req('u1'), users), { type: 'user', userId: 'u1' })
+})
 
 test('admin and master keys stay on the platform pool', () => {
   assert.deepEqual(ownerScopeFromApiKey({ user_id: 'admin-1' }, { apiKeyKind: 'master' }), PLATFORM_SCOPE)
@@ -51,8 +74,6 @@ test('quota clamp and self-created count', () => {
     { owner_user_id: 'u1' },
   ]
   assert.equal(countUserCreatedVms(vms, 'u1'), 1)
-  assert.equal(canUserDeleteVm(vms[0], 'u1'), true)
-  assert.equal(canUserDeleteVm(vms[1], 'u1'), false)
 })
 
 test('unassign origin and proxy bind rules', () => {
@@ -62,4 +83,30 @@ test('unassign origin and proxy bind rules', () => {
   assert.equal(canBindProxyToVm({ owner_user_id: 'u1' }, { owner_user_id: 'u1' }, { role: 'user' }), true)
   assert.equal(canBindProxyToVm({ owner_user_id: 'u1' }, {}, { role: 'admin' }), false)
   assert.equal(canBindProxyToVm({}, { owner_user_id: 'u1' }, { role: 'admin' }), true)
+})
+
+test('x-kin-vm pins a slot for the master key and for an admin-owned key only', () => {
+  const users = {
+    getById: (id) => ({ a1: { role: 'Admin' }, s1: { role: 'super' }, u1: { role: 'user' } })[id] || null,
+  }
+  const pin = { 'x-kin-vm': ' cf-0123456789ab ' }
+  const managed = (userId, headers = pin) => ({ apiKeyKind: 'managed', apiKeyRecord: { user_id: userId }, headers })
+  assert.equal(pinnedVmIdFromRequest({ apiKeyKind: 'master', headers: pin }), 'cf-0123456789ab')
+  assert.equal(pinnedVmIdFromRequest(managed('a1'), users), 'cf-0123456789ab')
+  assert.equal(pinnedVmIdFromRequest(managed('s1'), users), 'cf-0123456789ab')
+  // A tenant's header is ignored, and so is an admin key when the role cannot be read.
+  assert.equal(pinnedVmIdFromRequest(managed('u1'), users), null)
+  assert.equal(pinnedVmIdFromRequest(managed('gone'), users), null)
+  assert.equal(pinnedVmIdFromRequest(managed(null), users), null)
+  assert.equal(pinnedVmIdFromRequest(managed('a1')), null)
+  const broken = {
+    getById() {
+      throw new Error('db closed')
+    },
+  }
+  assert.equal(pinnedVmIdFromRequest(managed('a1'), broken), null)
+  // No header, or one that is not a slot id, pins nothing for anyone.
+  assert.equal(pinnedVmIdFromRequest(managed('a1', {}), users), null)
+  assert.equal(pinnedVmIdFromRequest({ apiKeyKind: 'master', headers: { 'x-kin-vm': '../etc' } }), null)
+  assert.equal(pinnedVmIdFromRequest({ panelUser: 'root', panelRole: 'admin', headers: pin }, users), null)
 })

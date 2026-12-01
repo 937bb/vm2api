@@ -2,9 +2,8 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
-import type { BillingItem } from '@/types/panel-billing'
 import { fmtNum, fmtUsd } from '@/lib/format'
-import { type VmKind, vmKindOf } from '@/lib/vm-kind'
+import type { VmKind } from '@/lib/vm-kind'
 import { useVmIndex } from '@/hooks/use-vm-index'
 import { Button } from '@/components/ui/button'
 import {
@@ -22,30 +21,10 @@ import { SlotIdentity } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { StatCard } from '@/components/stat-card'
 import { billingQueryOptions } from '@/features/billing/queries'
+import { CragShopLink } from '@/features/vm/crag-license-editor'
+import { emptyTotals, splitBilling } from './split'
 
 type PlatformFilter = 'all' | VmKind
-
-function emptyTotals(): BillingItem {
-  return {
-    requests: 0,
-    ok: 0,
-    fail: 0,
-    tokens_in: 0,
-    tokens_out: 0,
-    cost_usd: 0,
-  }
-}
-
-function addItem(acc: BillingItem, row: BillingItem): BillingItem {
-  return {
-    requests: acc.requests + row.requests,
-    ok: acc.ok + row.ok,
-    fail: acc.fail + row.fail,
-    tokens_in: acc.tokens_in + row.tokens_in,
-    tokens_out: acc.tokens_out + row.tokens_out,
-    cost_usd: acc.cost_usd + row.cost_usd,
-  }
-}
 
 export function BillingPage() {
   const [groupBy, setGroupBy] = useState<'vm' | 'key'>('vm')
@@ -54,21 +33,10 @@ export function BillingPage() {
   const { vms } = useVmIndex()
   const items = q.data?.items || []
 
-  const split = useMemo(() => {
-    const rows = items.map((row) => {
-      const vm = row.vm_id ? vms.get(row.vm_id) : undefined
-      const kind: VmKind | null =
-        groupBy === 'vm' && row.vm_id ? vmKindOf(vm) : null
-      return { row, vm, kind }
-    })
-    let claude = emptyTotals()
-    let gpt = emptyTotals()
-    for (const item of rows) {
-      if (item.kind === 'codex') gpt = addItem(gpt, item.row)
-      else if (item.kind === 'claude') claude = addItem(claude, item.row)
-    }
-    return { rows, claude, gpt }
-  }, [groupBy, items, vms])
+  const split = useMemo(
+    () => splitBilling(items, groupBy, vms),
+    [groupBy, items, vms]
+  )
 
   const visible = split.rows.filter((item) => {
     if (groupBy !== 'vm' || platform === 'all') return true
@@ -84,8 +52,10 @@ export function BillingPage() {
   return (
     <PageHeader
       title={VIEW_TITLES.billing}
+      description='当前日志保留窗口内的请求、成功、失败和费用。保留时间在设置的日志保留页调整。'
       extra={
         <div className='flex flex-wrap gap-2'>
+          <CragShopLink />
           <Button
             size='sm'
             variant={groupBy === 'vm' ? 'default' : 'outline'}
@@ -136,28 +106,42 @@ export function BillingPage() {
         error={q.error}
         skeleton={<TableSkeleton rows={8} columns={6} />}
       >
-        <div className='mb-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
-          <StatCard label='请求' value={fmtNum(totals.requests || 0)} />
-          <StatCard label='成功' value={fmtNum(totals.ok || 0)} />
-          <StatCard label='失败' value={fmtNum(totals.fail || 0)} />
-          <StatCard label='费用' value={fmtUsd(totals.cost_usd || 0)} />
-        </div>
-        {groupBy === 'vm' ? (
-          <div className='mb-4 grid gap-3 sm:grid-cols-2'>
-            <StatCard
-              label='Claude 费用'
-              value={fmtUsd(split.claude.cost_usd)}
-              hint={`${fmtNum(split.claude.requests)} 请求`}
-            />
-            <StatCard
-              label='GPT 费用'
-              value={fmtUsd(split.gpt.cost_usd)}
-              hint={`${fmtNum(split.gpt.requests)} 请求`}
-            />
+        <section aria-label='当前筛选汇总'>
+          <h2 className='mb-2 text-sm font-medium'>当前筛选汇总</h2>
+          <div className='mb-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
+            <StatCard label='请求' value={fmtNum(totals.requests || 0)} />
+            <StatCard label='成功' value={fmtNum(totals.ok || 0)} />
+            <StatCard label='失败' value={fmtNum(totals.fail || 0)} />
+            <StatCard label='费用' value={fmtUsd(totals.cost_usd || 0)} />
           </div>
+        </section>
+        {groupBy === 'vm' ? (
+          <section className='mb-4' aria-label='平台费用对比'>
+            <h2 className='mb-2 text-sm font-medium'>
+              平台费用对比（不受平台筛选影响）
+            </h2>
+            <div className='grid gap-3 sm:grid-cols-2'>
+              <StatCard
+                label='Claude 费用'
+                value={fmtUsd(split.claude.cost_usd)}
+                hint={`${fmtNum(split.claude.requests)} 请求`}
+              />
+              <StatCard
+                label='GPT 费用'
+                value={fmtUsd(split.gpt.cost_usd)}
+                hint={`${fmtNum(split.gpt.requests)} 请求`}
+              />
+            </div>
+          </section>
         ) : null}
         {visible.length === 0 ? (
-          <EmptyState reason='暂无计费数据' />
+          <EmptyState
+            reason={
+              groupBy === 'vm' && platform !== 'all'
+                ? '当前筛选未显示计费明细'
+                : '暂无计费数据'
+            }
+          />
         ) : (
           <Table>
             <TableHeader>

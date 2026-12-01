@@ -15,12 +15,54 @@
  * keeps this module free of any crs-persona.mjs import.
  */
 
+import { isDeepStrictEqual } from 'node:util'
+
 export const PERSONA_PRESETS = Object.freeze(['official', 'official_full', 'zero', 'custom'])
-export const DEFAULT_PERSONA_PRESET = 'official'
+export const DEFAULT_PERSONA_PRESET = 'official_full'
+/** Read-only compatibility alias; no longer a selectable preset. */
+export const OFFICIAL_303_PRESET = 'official_303'
 export const OVERLAY_PRESETS = Object.freeze(['off', 'official', 'minimal', 'custom'])
 export const DEFAULT_OVERLAY_PRESET = 'off'
 
-export const PERSONA_TEMPLATE_META_KEYS = Object.freeze(['id', 'note', 'drop_if_empty', 'hide'])
+/** Canonical Claude Code CLI identity string used across official / official_full / zero. */
+export const CLI_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude."
+
+/** Exact-trimmed official identity sentences stripped/deduplicated in Mode 3 (zero) and Mode 1/2. */
+export const OFFICIAL_IDENTITY_SET = Object.freeze(
+  new Set([
+    CLI_IDENTITY,
+    "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+    "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+  ]),
+)
+
+export function isOfficialIdentityText(text) {
+  return OFFICIAL_IDENTITY_SET.has(String(text ?? '').trim())
+}
+
+/**
+ * Filter exact-trimmed official identity blocks out of a system array/string while
+ * preserving all other caller business blocks (text, whitespace, cache_control, order) verbatim.
+ */
+export function stripOfficialIdentityBlocks(system) {
+  if (system == null) return []
+  const list = Array.isArray(system) ? system : [system]
+  const out = []
+  for (const item of list) {
+    if (typeof item === 'string') {
+      if (!isOfficialIdentityText(item)) out.push({ type: 'text', text: item })
+      continue
+    }
+    if (item && typeof item === 'object' && typeof item.text === 'string') {
+      if (!isOfficialIdentityText(item.text)) out.push(item)
+      continue
+    }
+    if (item != null) out.push(item)
+  }
+  return out
+}
+
+export const PERSONA_TEMPLATE_META_KEYS = Object.freeze(['id', 'note', 'drop_if_empty', 'hide', 'role'])
 export const PERSONA_TEMPLATE_BLOCK_MAX = 40_000
 export const PERSONA_TEMPLATE_TOTAL_MAX = 200_000
 export const PERSONA_TEMPLATE_BLOCKS_MAX = 24
@@ -29,8 +71,14 @@ export const PERSONA_TEMPLATE_BLOCKS_MAX = 24
 export const PERSONA_TEMPLATE_VARS = Object.freeze([
   Object.freeze(['billing', '官方计费归因头整行：cc_version / cc_entrypoint / cch / cc_prompt_id']),
   Object.freeze(['billing_semi', '同 billing，但保证以分号结尾，供同一行继续拼接']),
-  Object.freeze(['identity', "官方身份句 You are a Claude agent, built on Anthropic's Claude Agent SDK."]),
+  Object.freeze(['identity', "官方身份句 You are Claude Code, Anthropic's official CLI for Claude."]),
+  Object.freeze(['identity_cli', "交互 CLI 身份句 You are Claude Code, Anthropic's official CLI for Claude."]),
   Object.freeze(['identity_compact', '0注入短身份句 You are Anthropic Claude Agent SDK.']),
+  Object.freeze(['reporting', '官方 # Reporting outcomes 整段。cli-node 只在计费和身份都在时把它切成独立段']),
+  Object.freeze([
+    'dynamic_boundary',
+    '官方动态边界标记。cli-node 用它把前面的静态段标成 global，后面的标成 org，标记本身不出站',
+  ]),
   Object.freeze(['agent_expansion', 'KIN 短 agent 扩写段']),
   Object.freeze(['agent_official', '官方 agent 提示词全文']),
   Object.freeze(['agent_standing', 'agent prompt 常驻约束（按档开关，非空时以换行结尾）']),
@@ -45,12 +93,19 @@ export const PERSONA_TEMPLATE_VARS = Object.freeze([
   Object.freeze(['cwd', '调用方 cwd（已清洗）']),
   Object.freeze(['cli_version', '官方 CLI 版本号']),
   Object.freeze(['session_id', '出站会话 id']),
+  Object.freeze(['main_prompt_303', '官方 2.1.303 harness + guidance（记忆目录跟随调用方 cwd，无 cwd 时删除记忆段）']),
+  Object.freeze(['harness_303', '官方 2.1.303 harness。1h 时带 scope global']),
+  Object.freeze(['guidance_303', '官方 2.1.303 guidance（记忆目录跟随调用方 cwd，无 cwd 时删除记忆段）']),
+  Object.freeze(['env_303', '官方 2.1.303 Environment 段（槽位身份 + 调用方 cwd / git / shell）']),
+  Object.freeze(['env_instructions_303', '抓包中的工具 / agent / MCP / skills 长环境说明，默认不加载']),
+  Object.freeze(['env_timezone', '可选槽位时区行，默认不加载']),
+  Object.freeze(['env_locale', '可选槽位语言行，默认不加载']),
+  Object.freeze(['model_sentence', '当前模型的官方模型句，追加在 Environment 之后，可在本页改写']),
 ])
 
 export const OVERLAY_TEMPLATE_VARS = Object.freeze([
   Object.freeze(['overlay_body', 'body 块拼接结果，只能出现在 wrapper 块']),
   Object.freeze(['standing', 'persona_standing 常驻约束']),
-  Object.freeze(['rules', '命中末轮 user 的 persona_rules append 拼接']),
 ])
 
 const PERSONA_VAR_NAMES = Object.freeze(PERSONA_TEMPLATE_VARS.map(([name]) => name))
@@ -80,100 +135,166 @@ export const DEFAULT_PERSONA_TEMPLATES = Object.freeze({
     }),
     Object.freeze({
       id: 'identity',
-      note: '官方身份句（Claude Agent SDK）',
+      note: '官方 CLI 身份句，不打缓存点',
       type: 'text',
-      text: '{{identity}}',
+      text: '{{identity_cli}}',
     }),
     Object.freeze({
-      id: 'caller_agent',
-      note: '常驻约束 + 调用方 agent prompt，都空则整块丢弃。2.1.263 起 1h global',
+      id: 'harness',
+      note: '2.1.303 harness。常驻约束放在段首，空则丢弃',
       drop_if_empty: true,
       type: 'text',
-      text: '{{agent_standing}}{{caller_agent}}',
-      cache_control: Object.freeze({ type: 'ephemeral', ttl: '1h', scope: 'global' }),
+      text: '{{agent_standing}}{{harness_303}}',
+      cache_control: Object.freeze({ type: 'ephemeral', scope: 'global' }),
+    }),
+    Object.freeze({
+      id: 'dynamic_boundary',
+      note: 'cli-node 拆分点。标记本身不出站',
+      type: 'text',
+      text: '{{dynamic_boundary}}',
+    }),
+    Object.freeze({
+      id: 'guidance',
+      note: '2.1.303 guidance。断点 TTL 取面板缓存 TTL，不带 scope',
+      type: 'text',
+      text: '{{guidance_303}}',
+      cache_control: Object.freeze({ type: 'ephemeral' }),
     }),
     Object.freeze({
       id: 'env',
-      note: '槽位 Environment（时区），按档开关，排在 agent 之后不破 global 缓存',
+      note: '写入 messages 的 role=system，不混入顶层 system',
+      role: 'system',
       drop_if_empty: true,
       type: 'text',
-      text: '{{env}}',
+      text: '{{env_303}}',
+    }),
+    Object.freeze({
+      id: 'env_extra',
+      note: 'Environment 之后的附加段。默认不加载，仅开启模型句开关时注入',
+      drop_if_empty: true,
+      role: 'system',
+      type: 'text',
+      text: '{{model_sentence}}',
+    }),
+    Object.freeze({
+      id: 'env_instructions',
+      note: '2.1.303 抓包长环境说明。仅显式开启时加载',
+      role: 'system',
+      drop_if_empty: true,
+      type: 'text',
+      text: '{{env_instructions_303}}',
+    }),
+    Object.freeze({
+      id: 'env_timezone',
+      note: '可选时区，默认不加载',
+      role: 'system',
+      drop_if_empty: true,
+      type: 'text',
+      text: '{{env_timezone}}',
+    }),
+    Object.freeze({
+      id: 'env_locale',
+      note: '可选语言，默认不加载',
+      role: 'system',
+      drop_if_empty: true,
+      type: 'text',
+      text: '{{env_locale}}',
     }),
     Object.freeze({
       id: 'caller_system',
-      note: '调用方 --append-system-prompt 剩余 system，原文追加不清洗',
+      note: '第三方 system。不进顶层 system，包成 <system-reminder> 放在第一条 user 最前面',
       drop_if_empty: true,
       type: 'text',
-      text: '{{caller_system}}',
+      text: '<system-reminder>\n{{caller_system}}\n</system-reminder>\n',
     }),
   ]),
   official_full: Object.freeze([
     Object.freeze({
       id: 'billing',
-      note: '计费归因头：cc_version / cc_entrypoint / cch / cc_prompt_id，官方必带',
+      note: '2.1.303 计费归因头，不打缓存点',
       type: 'text',
       text: '{{billing}}',
     }),
     Object.freeze({
       id: 'identity',
-      note: '官方身份句（Claude Agent SDK）',
+      note: '官方 CLI 身份句，不打缓存点',
       type: 'text',
-      text: '{{identity}}',
+      text: '{{identity_cli}}',
     }),
     Object.freeze({
-      id: 'agent_official',
-      note: '常驻约束为第一段 + 官方 Claude Code 基础提示词全文。2.1.263 起 1h global 缓存',
+      id: 'harness',
+      note: '2.1.303 harness。常驻约束放在段首',
       type: 'text',
-      text: '{{agent_standing}}{{agent_official}}',
-      cache_control: Object.freeze({ type: 'ephemeral', ttl: '1h', scope: 'global' }),
+      text: '{{agent_standing}}{{harness_303}}',
+      cache_control: Object.freeze({ type: 'ephemeral', scope: 'global' }),
     }),
     Object.freeze({
-      id: 'env_official',
-      note: '官方 continuation + Environment。2.1.263 起 1h 缓存，无 scope',
+      id: 'dynamic_boundary',
+      note: 'cli-node 拆分点。标记本身不出站',
       type: 'text',
-      text: '{{env_official}}',
-      cache_control: Object.freeze({ type: 'ephemeral', ttl: '1h' }),
+      text: '{{dynamic_boundary}}',
+    }),
+    Object.freeze({
+      id: 'guidance',
+      note: '2.1.303 guidance。断点 TTL 取面板缓存 TTL，不带 scope',
+      type: 'text',
+      text: '{{guidance_303}}',
+      cache_control: Object.freeze({ type: 'ephemeral' }),
+    }),
+    Object.freeze({
+      id: 'env',
+      note: '写入 messages 的 role=system，不混入顶层 system',
+      role: 'system',
+      drop_if_empty: true,
+      type: 'text',
+      text: '{{env_303}}',
+    }),
+    Object.freeze({
+      id: 'env_extra',
+      note: 'Environment 之后的附加段。默认是当前模型句，可在 system提示词页改写或清空',
+      drop_if_empty: true,
+      role: 'system',
+      type: 'text',
+      text: '{{model_sentence}}',
+    }),
+    Object.freeze({
+      id: 'env_instructions',
+      note: '2.1.303 抓包长环境说明。仅显式开启时加载，可修改或整块移除',
+      role: 'system',
+      drop_if_empty: true,
+      type: 'text',
+      text: '{{env_instructions_303}}',
+    }),
+    Object.freeze({
+      id: 'env_timezone',
+      note: '可选时区，默认不加载',
+      role: 'system',
+      drop_if_empty: true,
+      type: 'text',
+      text: '{{env_timezone}}',
+    }),
+    Object.freeze({
+      id: 'env_locale',
+      note: '可选语言，默认不加载',
+      role: 'system',
+      drop_if_empty: true,
+      type: 'text',
+      text: '{{env_locale}}',
     }),
     Object.freeze({
       id: 'caller_system',
-      note: '调用方 --append-system-prompt 剩余 system，原文追加不清洗',
+      note: '第三方 system。不进顶层 system，包成 <system-reminder> 放在第一条 user 最前面',
       drop_if_empty: true,
       type: 'text',
-      text: '{{caller_system}}',
+      text: '<system-reminder>\n{{caller_system}}\n</system-reminder>\n',
     }),
   ]),
   zero: Object.freeze([
     Object.freeze({
-      id: 'billing_zero',
-      hide: true,
+      id: 'billing',
+      note: '0注入计费头，官方身份句放在 prompt_version；调用方 system 另按原块保留',
       type: 'text',
-      text: '{{billing_semi}} prompt_version=<{{identity_compact}}>',
-    }),
-    Object.freeze({
-      id: 'identity_slot',
-      hide: true,
-      type: 'text',
-      text: '\u200b',
-    }),
-    Object.freeze({
-      id: 'agent_slot',
-      hide: true,
-      type: 'text',
-      text: '{{agent_standing}}{{caller_agent}}',
-      cache_control: Object.freeze({ type: 'ephemeral', ttl: '1h' }),
-    }),
-    Object.freeze({
-      id: 'env',
-      hide: true,
-      drop_if_empty: true,
-      type: 'text',
-      text: '{{env}}',
-    }),
-    Object.freeze({
-      id: 'caller_system',
-      drop_if_empty: true,
-      type: 'text',
-      text: '{{caller_system}}',
+      text: '{{billing_semi}} prompt_version=<{{identity_cli}}>',
     }),
   ]),
   custom: Object.freeze([]),
@@ -194,13 +315,6 @@ export const DEFAULT_OVERLAY_TEMPLATES = Object.freeze({
       drop_if_empty: true,
       text: '{{standing}}',
     }),
-    Object.freeze({
-      id: 'rules',
-      note: '命中末轮 user 的 persona_rules append',
-      type: 'body',
-      drop_if_empty: true,
-      text: '{{rules}}',
-    }),
   ]),
   minimal: Object.freeze([
     Object.freeze({
@@ -215,13 +329,6 @@ export const DEFAULT_OVERLAY_TEMPLATES = Object.freeze({
       type: 'body',
       drop_if_empty: true,
       text: '{{standing}}',
-    }),
-    Object.freeze({
-      id: 'rules',
-      note: '命中规则 append',
-      type: 'body',
-      drop_if_empty: true,
-      text: '{{rules}}',
     }),
   ]),
   custom: Object.freeze([]),
@@ -242,7 +349,31 @@ export function normalizePersonaPreset(value) {
     return 'official'
   if (raw === 'zero' || raw === 'zero_inject' || raw === '0inject' || raw === '0-inject') return 'zero'
   if (raw === 'custom' || raw === 'diy' || raw === 'manual') return 'custom'
+  if (raw === OFFICIAL_303_PRESET || raw === '303' || raw === 'official-303') return 'official_full'
   return DEFAULT_PERSONA_PRESET
+}
+
+/**
+ * Retired preset names resolve to the same template as official_full.
+ */
+export function templatePresetFor(preset) {
+  return normalizePersonaPreset(preset)
+}
+
+/** Retired 303 selections and their saved switches/templates follow official_full without losing edits. */
+export function canonicalPersonaCompat(compat = {}) {
+  if (!compat || typeof compat !== 'object' || Array.isArray(compat)) return compat
+  const next = { ...compat }
+  if ([OFFICIAL_303_PRESET, '303', 'official-303'].includes(compat.persona_preset))
+    next.persona_preset = 'official_full'
+  for (const field of ['persona_templates', 'persona_block_presets', ...PRESET_FLAG_FIELDS]) {
+    const map = compat[field]
+    if (!map || typeof map !== 'object' || Array.isArray(map) || !Object.hasOwn(map, OFFICIAL_303_PRESET)) continue
+    next[field] = { ...map }
+    if (!Object.hasOwn(map, 'official_full')) next[field].official_full = map[OFFICIAL_303_PRESET]
+    delete next[field][OFFICIAL_303_PRESET]
+  }
+  return next
 }
 
 export function normalizeOverlayPreset(value) {
@@ -277,15 +408,28 @@ export function agentStandingText(compat = {}) {
 
 /**
  * Per-preset switch maps (agent_standing_presets / agent_standing_hide_presets /
- * persona_env_presets). Standing injection is opt-in per preset; other maps
- * remain opt-out for backwards-compatible masking/env behavior.
+ * persona_env_presets). Standing injection and optional sub-sections are opt-in.
+ * For `persona_env_presets`, Mode 1 (`official`) and Mode 3 (`zero`) default OFF
+ * (opt-in), while Mode 2 (`official_full`) defaults ON (opt-out).
  */
 export function presetFlagEnabled(compat, field, preset) {
-  const defaultValue = field === 'agent_standing_presets' ? false : true
+  const key = normalizePersonaPreset(preset)
+  const optIn =
+    [
+      'agent_standing_presets',
+      'model_env_extra_presets',
+      'persona_env_instructions_presets',
+      'persona_timezone_presets',
+      'persona_locale_presets',
+      'persona_guidance_presets',
+      'usage_passthrough_presets',
+    ].includes(field) ||
+    (field === 'persona_env_presets' && (key === 'official' || key === 'zero'))
+  const defaultValue = !optIn
   const map = compat?.[field]
   if (!map || typeof map !== 'object' || Array.isArray(map)) return defaultValue
-  const value = map[normalizePersonaPreset(preset)]
-  if (field === 'agent_standing_presets') return value === true
+  const value = map[key]
+  if (optIn) return value === true
   return value !== false
 }
 
@@ -298,7 +442,85 @@ export const PRESET_FLAG_FIELDS = Object.freeze([
   'agent_standing_hide_presets',
   'persona_env_presets',
   'persona_hide_presets',
+  'model_env_extra_presets',
+  'persona_env_instructions_presets',
+  'persona_timezone_presets',
+  'persona_locale_presets',
+  'persona_guidance_presets',
+  'usage_passthrough_presets',
 ])
+
+/** Unified SSOT check for core prompt (`harness`): off by default on `official`, on by default on `official_full`, always off on `zero`. */
+export function isPresetHarnessEnabled(compat = {}, preset) {
+  const key = normalizePersonaPreset(preset)
+  if (key === 'zero') return false
+  const selected = compat?.persona_block_presets?.[key]
+  const hasBlockMap = Boolean(selected && typeof selected === 'object' && !Array.isArray(selected))
+  if (key === 'official') return hasBlockMap && selected.harness === true
+  if (hasBlockMap && selected.harness === false) return false
+  return true
+}
+
+/**
+ * Unified SSOT check for behavior guidance (`guidance`): eliminates the old
+ * double-gate between `persona_block_presets[p].guidance` and `persona_guidance_presets[p]`.
+ * Defaults OFF on both `official` and `official_full`; always OFF on `zero`.
+ */
+export function isPresetGuidanceEnabled(compat = {}, preset) {
+  const key = normalizePersonaPreset(preset)
+  if (key === 'zero') return false
+  const selected = compat?.persona_block_presets?.[key]
+  if (selected && typeof selected === 'object' && !Array.isArray(selected) && typeof selected.guidance === 'boolean') {
+    return selected.guidance
+  }
+  return presetFlagEnabled(compat, 'persona_guidance_presets', key)
+}
+
+/**
+ * Unified SSOT check for master environment injection (`persona_env_presets`):
+ * off by default on `official`/`zero`, on by default on `official_full`.
+ * Individual block opt-out (`persona_block_presets[p].env = false`) only drops
+ * the `env` block while letting sub-blocks (e.g. `env_timezone`) remain controllable.
+ */
+export function isPresetEnvEnabled(compat = {}, preset) {
+  const key = normalizePersonaPreset(preset)
+  return presetFlagEnabled(compat, 'persona_env_presets', key)
+}
+
+/**
+ * zero、官方、官方完整都可按块 id 开关：
+ * - `harness` (核心提示词)：`official` 默认关，`official_full` 默认开
+ * - `guidance` (行为指引)：统一走 `isPresetGuidanceEnabled`，默认关
+ * - `dynamic_boundary`：当 `harness` 与 `guidance` 均关闭且未显式开启 `dynamic_boundary: true` 时自动省略
+ */
+export function selectedTemplateBlocks(blocks, compat = {}, preset) {
+  const key = normalizePersonaPreset(preset)
+  if (!['zero', 'official', 'official_full'].includes(key)) return blocks
+  const selected = compat?.persona_block_presets?.[key]
+  const hasSelected = selected && typeof selected === 'object' && !Array.isArray(selected)
+  const filtered = blocks.filter((block) => {
+    const id = String(block?.id || '')
+    if (id === 'harness') return isPresetHarnessEnabled(compat, key)
+    if (id === 'guidance') return isPresetGuidanceEnabled(compat, key)
+    if (!hasSelected) return true
+    return selected[id] !== false
+  })
+  if (key === 'official' || key === 'official_full') {
+    const definesCoreOrGuidance = blocks.some((block) => {
+      const id = String(block?.id || '')
+      return id === 'harness' || id === 'guidance'
+    })
+    const hasCoreOrGuidance = filtered.some((block) => {
+      const id = String(block?.id || '')
+      return id === 'harness' || id === 'guidance'
+    })
+    const explicitBoundary = hasSelected && selected.dynamic_boundary === true
+    if (definesCoreOrGuidance && !hasCoreOrGuidance && !explicitBoundary) {
+      return filtered.filter((block) => String(block?.id || '') !== 'dynamic_boundary')
+    }
+  }
+  return filtered
+}
 
 /** {{agent_standing}} 的值：非空时以换行结尾，紧跟下一段不粘连。 */
 export function agentStandingVar(compat = {}, preset) {
@@ -318,7 +540,10 @@ export function parsePersonaTemplateLines(text) {
     try {
       parsed = JSON.parse(line)
     } catch (err) {
-      errors.push({ line: index + 1, message: `不是合法 JSON：${err.message}` })
+      errors.push({
+        line: index + 1,
+        message: `不是合法 JSON：${err.message}`,
+      })
       return
     }
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -365,13 +590,12 @@ function withStandingSlot(blocks, standingText) {
   const idx = blocks.findIndex((block) => {
     const id = String(block?.id || '')
     const text = String(block?.text || '')
-    return /agent/i.test(id) || text.includes('{{caller_agent}}') || text.includes('{{agent_official}}')
+    return (
+      id === 'harness' || id === 'guidance' || text.includes('{{harness_303}}') || text.includes('{{agent_official}}')
+    )
   })
   const copy = blocks.map((block) => ({ ...block }))
-  if (idx < 0) {
-    copy.splice(Math.min(copy.length, 2), 0, { id: 'agent_standing', type: 'text', text: '{{agent_standing}}' })
-    return copy
-  }
+  if (idx < 0) return blocks
   const existing = String(copy[idx].text || '')
   copy[idx].text = existing.replace(/\u200b/g, '').trim() ? `{{agent_standing}}${existing}` : '{{agent_standing}}'
   return copy
@@ -382,19 +606,79 @@ function withStandingSlot(blocks, standingText) {
  * other blank blocks keep their slot as a zero-width space because upstream
  * rejects empty text (0注入 agent slot with standing off and no caller agent).
  */
-export function renderPersonaTemplate(blocks, vars = {}) {
+export function renderPersonaTemplate(
+  blocks,
+  vars = {},
+  { role = null, blockVars = null, templateOwned = null, usedCallerCache = new Set(), separator = '' } = {},
+) {
   const source = withStandingSlot(blocks, vars?.agent_standing)
   if (!Array.isArray(source)) return []
   const out = []
   for (const block of source) {
     if (!block || typeof block !== 'object') continue
+    if ((block.role || null) !== role) continue
     const text = renderText(block.text, vars)
+    // cli-hop needs the literal so splitSysPromptPrefix can separate harness
+    // from guidance. HTTP has no splitter and must not send it upstream.
+    if (text === '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__' && vars?.keep_dynamic_boundary !== true) continue
     const blank = !text.trim()
-    if (block.drop_if_empty && blank) continue
+    const emptyEnvironment =
+      blank &&
+      extractTemplateVars(block.text).some((name) =>
+        [
+          'env',
+          'env_official',
+          'env_timezone_only',
+          'env_303',
+          'env_instructions_303',
+          'env_timezone',
+          'env_locale',
+          'timezone',
+        ].includes(name),
+      )
+    if (blank && (block.drop_if_empty || emptyEnvironment)) continue
+    // Zero's caller variables may carry several independent cache boundaries.
+    // Expand those as blocks, retaining controls only on their first use.
+    if (blockVars && extractTemplateVars(block.text).some((name) => blockVars[name]?.length)) {
+      const parts = []
+      const generated = (value) => {
+        if (!value) return
+        const part = { type: 'text', text: value.trim() ? value : `${EMPTY_BLOCK_TEXT}${value}` }
+        templateOwned?.add(part)
+        parts.push(part)
+      }
+      let offset = 0
+      for (const match of String(block.text ?? '').matchAll(VAR_RE)) {
+        const caller = blockVars[match[1].toLowerCase()]
+        if (!caller?.length) continue
+        generated(renderText(block.text.slice(offset, match.index), vars))
+        caller.forEach((original, index) => {
+          if (index) generated('\n\n')
+          const copy = { ...original }
+          if (copy.cache_control != null) {
+            if (usedCallerCache.has(original)) delete copy.cache_control
+            else usedCallerCache.add(original)
+          }
+          parts.push(copy)
+        })
+        offset = match.index + match[0].length
+      }
+      generated(renderText(block.text.slice(offset), vars))
+      if (block.cache_control && typeof block.cache_control === 'object') {
+        // A template policy must never replace a caller's boundary.
+        if (!templateOwned?.has(parts.at(-1))) generated(EMPTY_BLOCK_TEXT)
+        parts.at(-1).cache_control = { ...block.cache_control }
+      }
+      if (out.length && separator) out.push({ type: 'text', text: separator })
+      out.push(...parts)
+      continue
+    }
     const next = { type: 'text', text: blank ? EMPTY_BLOCK_TEXT : text }
     if (block.cache_control && typeof block.cache_control === 'object') {
       next.cache_control = { ...block.cache_control }
     }
+    templateOwned?.add(next)
+    if (out.length && separator) out.push({ type: 'text', text: separator })
     out.push(next)
   }
   return out
@@ -444,9 +728,67 @@ function templateFrom(templates, key, defaults) {
   return defaults.official
 }
 
+/** Only upgrade the known old default; edited templates and explicit block switches still win. */
+export function migrateLegacyOfficialTemplate(preset, blocks) {
+  if (preset !== 'official') return blocks
+  const defaults = DEFAULT_PERSONA_TEMPLATES.official
+  const legacyNoCaller = defaults.filter((block) => block.id !== 'caller_system')
+  const legacyPreExtra = defaults.filter(
+    (block) => block.id !== 'caller_system' && block.id !== 'env_extra' && block.id !== 'env_instructions',
+  )
+  const shape = (value) => {
+    if (!value || typeof value !== 'object') return value
+    const { note: _note, ...block } = value
+    return block
+  }
+  const shaped = blocks.map(shape)
+  if (isDeepStrictEqual(shaped, legacyNoCaller.map(shape)) || isDeepStrictEqual(shaped, legacyPreExtra.map(shape))) {
+    return [...blocks, defaults.find((block) => block.id === 'caller_system')]
+  }
+  return blocks
+}
+
 /** Empty array means "use the built-in preset"; empty custom falls back to official. */
 export function resolvePersonaTemplate(preset, templates) {
-  return templateFrom(templates, normalizePersonaPreset(preset), DEFAULT_PERSONA_TEMPLATES)
+  const key = normalizePersonaPreset(preset)
+  const blocks = dropLegacyAutoScope(
+    key,
+    migrateLegacyOfficialTemplate(key, templateFrom(templates, key, DEFAULT_PERSONA_TEMPLATES)),
+  )
+  if (!['official', 'official_full'].includes(key)) return blocks
+  return blocks.map((block) =>
+    ['env', 'env_official', 'env_timezone_only', 'env_extra'].includes(block?.id)
+      ? { ...block, role: 'system' }
+      : block,
+  )
+}
+
+const LEGACY_AUTO_SCOPE_BLOCKS = new Set(['agent', 'agent_official'])
+
+/**
+ * Edited built-in templates saved before the default stopped emitting scope still carry
+ * {ephemeral, 1h, global}, which upstream rejects with a 400. Only that exact old default is
+ * dropped; custom presets and any other explicit scope stay.
+ */
+function dropLegacyAutoScope(key, blocks) {
+  if (key === 'custom' || !Array.isArray(blocks)) return blocks
+  let changed = false
+  const out = blocks.map((block) => {
+    const cc = block?.cache_control
+    if (
+      !LEGACY_AUTO_SCOPE_BLOCKS.has(block?.id) ||
+      !cc ||
+      typeof cc !== 'object' ||
+      Object.keys(cc).length !== 3 ||
+      cc.type !== 'ephemeral' ||
+      cc.ttl !== '1h' ||
+      cc.scope !== 'global'
+    )
+      return block
+    changed = true
+    return { ...block, cache_control: { type: 'ephemeral', ttl: '1h' } }
+  })
+  return changed ? out : blocks
 }
 
 export function resolveOverlayTemplate(preset, templates) {
@@ -497,6 +839,9 @@ export function validatePersonaTemplate(blocks, { overlay = false } = {}) {
       }
     } else if (block.type != null && block.type !== 'text') {
       errors.push(`${at} type 只能是 text`)
+    }
+    if (block.role != null && (overlay || block.role !== 'system')) {
+      errors.push(`${at} role 只能是 system（环境注入）`)
     }
     for (const name of extractTemplateVars(block.text)) {
       if (!allowed.includes(name)) errors.push(`${at} 使用了未登记的占位符 {{${name}}}`)

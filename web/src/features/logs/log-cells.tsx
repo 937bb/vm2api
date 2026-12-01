@@ -1,5 +1,5 @@
 import type { UsageLogRow } from '@/types/panel-usage-logs'
-import { ArrowRight } from 'lucide-react'
+import { ArrowRight, Loader2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import {
@@ -10,6 +10,8 @@ import {
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import {
   copyText,
+  livePhaseBadgeClass,
+  livePhaseLabel,
   resolveModelAuditDisplay,
   statusBadgeClass,
   statusBadgeTooltip,
@@ -20,13 +22,49 @@ export function StatusBadge({
   statusCode,
   finalState = null,
   errorCode = null,
+  inFlight = false,
+  livePhase = null,
+  attemptCount = null,
   className,
 }: {
   statusCode: number | null
   finalState?: string | null
   errorCode?: string | null
+  inFlight?: boolean
+  livePhase?: string | null
+  attemptCount?: number | null
   className?: string
 }) {
+  if (inFlight) {
+    const phaseText = livePhaseLabel(livePhase)
+    const liveBadge = (
+      <Badge
+        variant='outline'
+        data-in-flight='true'
+        data-live-phase={livePhase ?? undefined}
+        className={cn(
+          'inline-flex items-center gap-1 whitespace-nowrap',
+          livePhaseBadgeClass(livePhase),
+          className
+        )}
+      >
+        <Loader2 className='h-3 w-3 shrink-0 animate-spin' />
+        <span>{phaseText}</span>
+      </Badge>
+    )
+    const liveTip =
+      attemptCount != null && attemptCount > 1
+        ? `请求进行中 · ${phaseText}（第 ${attemptCount} 次尝试）`
+        : `请求进行中 · ${phaseText}`
+    return (
+      <Tooltip delayDuration={250}>
+        <TooltipTrigger asChild>
+          <span className='inline-flex'>{liveBadge}</span>
+        </TooltipTrigger>
+        <TooltipContent className='max-w-xs text-xs'>{liveTip}</TooltipContent>
+      </Tooltip>
+    )
+  }
   const badge = (
     <Badge
       variant='outline'
@@ -62,8 +100,8 @@ export function ThinkingEffortBadge({ effort }: { effort: string }) {
 }
 
 /**
- * 思考强度。vm2api 只记录客户端请求值（无供应商覆写审计），
- * 因此没有 hub 的「请求 → 实际」箭头。
+ * 思考强度。出站 envelope 上的等级：调用方写了就用调用方的，
+ * 否则是模型缺省（面板 default_effort，没有则目录缺省）。off 不显示。
  */
 export function ThinkingEffortDisplay({ effort }: { effort: string | null }) {
   if (!effort) return <span className='text-muted-foreground'>-</span>
@@ -79,8 +117,8 @@ export function ThinkingEffortDisplay({ effort }: { effort: string | null }) {
       </TooltipTrigger>
       <TooltipContent className='max-w-xs space-y-1'>
         <p className='text-xs'>
-          客户端请求中声明的思考强度（reasoning.effort / output_config.effort /
-          thinking budget），按归一后的等级显示。
+          实际发往槽位的思考强度。调用方带了 effort
+          用调用方的；没带则显示模型缺省。不补（off）为空。
         </p>
       </TooltipContent>
     </Tooltip>
@@ -130,7 +168,7 @@ export function ModelDisplayWithRedirect({
             </div>
           </TooltipTrigger>
           <TooltipContent className='max-w-xs'>
-            上游供应商实际返回的模型与请求的模型不一致。计费仍然基于请求模型。
+            上游实际返回的模型与请求的模型不一致。计费仍然基于请求模型。
           </TooltipContent>
         </Tooltip>
       ) : null}

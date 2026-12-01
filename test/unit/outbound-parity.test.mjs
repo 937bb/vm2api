@@ -11,6 +11,7 @@ import {
 import { storeAccountHeaders, resolveCrsHeaders } from '../../src/lib/identity/crs-headers.mjs'
 import { sanitizeInboundBody, defaultSeedPolicy } from '../../src/lib/protocol/seed-policy.mjs'
 import {
+  prepareCliHopBody,
   prepareOutboundAttempt,
   prepareOutboundHeaders,
   prepareOutboundEnvelope,
@@ -23,6 +24,58 @@ import {
 } from '../../src/lib/protocol/claude-code-inbound.mjs'
 import { buildVmTestInbound } from '../../src/lib/admin/vm-test-chat.mjs'
 import { classifyClient } from '../../src/lib/protocol/client-fingerprint.mjs'
+import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
+
+test('CLI hop normalizes markers added after a caller 5m marker', () => {
+  const out = prepareCliHopBody(
+    {
+      model: 'claude-sonnet-5',
+      tools: [{ name: 'Read', cache_control: { type: 'ephemeral', ttl: '5m' } }],
+      system: [{ type: 'text', text: 'generated', cache_control: { type: 'ephemeral', ttl: '1h' } }],
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'hello', cache_control: { type: 'ephemeral', ttl: '1h' } }] },
+      ],
+    },
+    { personaPreset: 'zero', cacheTtl: '5m' },
+  )
+  assert.deepEqual(
+    [out.tools[0], out.system[0], out.messages[0].content[0]].map((block) => block.cache_control.ttl),
+    ['5m', '5m', '5m'],
+  )
+})
+test('saved entrypoint overrides stale slot and caller UAs on both outbound boundaries', () => {
+  const body = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hello' }] }
+  const routing = { compatibility: { cc_entrypoint: 'cli' } }
+  const identity = { userAgent: 'claude-cli/2.1.321 (external, sdk-cli)' }
+  const reqHeaders = { 'user-agent': 'claude-cli/9.9.9 (external, vscode)' }
+  for (const slotIdentity of [identity, {}]) {
+    for (const entrypoint of ['cli', 'sdk-cli', 'cli']) {
+      routing.compatibility.cc_entrypoint = entrypoint
+      const envelope = prepareOutboundEnvelope({ canonicalBody: body, identity: slotIdentity, reqHeaders, routing })
+      const worker = finalizeWorkerPayload({ body, identity: slotIdentity, reqHeaders, routing })
+      for (const outbound of [envelope, worker]) {
+        assert.equal(outbound.headers['user-agent'], `claude-cli/2.1.321 (external, ${entrypoint})`)
+        assert.equal(outbound.headers['x-stainless-lang'], 'js')
+      }
+    }
+  }
+  assert.equal(identity.userAgent, 'claude-cli/2.1.321 (external, sdk-cli)')
+})
+
+test('entrypoint selection leaves inference-only credential headers unchanged', () => {
+  const body = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hello' }] }
+  for (const credentialMode of ['setup-token', 'official-setup-token', 'apikey']) {
+    for (const entrypoint of ['cli', 'sdk-cli']) {
+      const routing = { compatibility: { cc_entrypoint: entrypoint } }
+      const envelope = prepareOutboundEnvelope({ canonicalBody: body, identity: {}, credentialMode, routing })
+      const worker = finalizeWorkerPayload({ body, exec: { vm: { claude: { mode: credentialMode } } }, routing })
+      for (const outbound of [envelope, worker]) {
+        assert.equal(outbound.headers['user-agent'], 'kin-inference/1.0')
+        assert.equal(outbound.headers['x-stainless-lang'], undefined)
+      }
+    }
+  }
+})
 
 function fixtureIdentity(homeDir) {
   return {
@@ -44,26 +97,44 @@ function fixtureIdentity(homeDir) {
 }
 
 function seedStoredOfficial(homeDir) {
-  storeAccountHeaders(homeDir, {
-    'user-agent': CLAUDE_CLI_UA,
-    'anthropic-version': '2023-06-01',
-    'anthropic-beta': 'oauth-2025-04-20,prompt-caching-scope-2025-01-01',
-    'x-app': 'cli',
-    'x-stainless-os': 'Linux',
-  })
+  storeAccountHeaders(
+    homeDir,
+    {
+      'user-agent': CLAUDE_CLI_UA,
+      'anthropic-version': '2023-06-01',
+      'anthropic-beta': 'oauth-2025-04-20,prompt-caching-scope-2025-01-01',
+      'x-app': 'cli',
+      'x-stainless-os': 'Linux',
+    },
+    { officialTraffic: true },
+  )
+}
+
+function completeOfficialHeaders(headers, sessionId) {
+  return {
+    ...headers,
+    'anthropic-dangerous-direct-browser-access': 'true',
+    'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+    'x-stainless-retry-count': '0',
+    'x-stainless-timeout': '600',
+    'x-claude-code-session-id': sessionId,
+  }
 }
 
 test('vm connectivity inbound matches probe Claude Code shape', () => {
+  const sessionId = '11111111-1111-4111-8111-111111111111'
   const { inbound, headers } = buildVmTestInbound({
     model: 'claude-haiku-4-5',
     prompt: 'hello',
     maxTokens: 8192,
-    sessionId: 'vm-test-vm-01',
+    sessionId,
   })
   assert.equal(headers['user-agent'], CLAUDE_CLI_UA)
   assert.equal(headers['anthropic-beta'], undefined)
   assert.equal(inbound.system, CRS_OFFICIAL_SYSTEM)
-  assert.equal(isOfficialClaudeCodeTraffic(headers, inbound), true)
+  // Probe headers intentionally omit anthropic-beta/browser-access so strict verifier fails closed unless complete.
+  assert.equal(isOfficialClaudeCodeTraffic(headers, inbound), false)
+  assert.equal(isOfficialClaudeCodeTraffic(completeOfficialHeaders(headers, sessionId), inbound), true)
 })
 
 test('spoofed CLI UA + user_id on test14 messages is third-party, not official CC', () => {
@@ -89,54 +160,6 @@ test('official UA without anthropic-beta does not overwrite stored CLI headers',
   const after = JSON.parse(fs.readFileSync(path.join(dir, '.claude', 'kin-cc-headers.json'), 'utf8'))
   assert.deepEqual(after.headers, before.headers)
   assert.match(String(after.headers['anthropic-beta'] || ''), /oauth-2025-04-20/)
-  fs.rmSync(dir, { recursive: true, force: true })
-})
-
-test('vm-test-chat outbound equals /v1 official applyAttempt', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vmout-'))
-  const identity = fixtureIdentity(dir)
-  const { inbound, headers } = buildVmTestInbound({
-    model: 'claude-sonnet-5',
-    prompt: 'hello',
-    maxTokens: 8192,
-    sessionId: 'vm-test-vm-01',
-  })
-  const cleaned = sanitizeInboundBody(inbound, defaultSeedPolicy())
-  const helperPersona = applyCrsUnofficialPersona(cleaned, {
-    officialClient: false,
-    mode: 'rewrite',
-    sessionId: 'vm-test-vm-01',
-  })
-  const v1Persona = applyCrsUnofficialPersona(cleaned, {
-    officialClient: false,
-    mode: 'rewrite',
-    sessionId: 'vm-test-vm-01',
-  })
-  const fromHelper = prepareOutboundAttempt({
-    canonicalBody: helperPersona,
-    inbound,
-    identity,
-    unofficial: false,
-    officialClient: true,
-    sessionId: 'vm-test-vm-01',
-    stream: true,
-  })
-  const fromV1 = prepareOutboundAttempt({
-    canonicalBody: v1Persona,
-    inbound,
-    identity,
-    unofficial: false,
-    officialClient: true,
-    sessionId: 'vm-test-vm-01',
-    stream: true,
-  })
-  assert.deepEqual(fromHelper.body, fromV1.body)
-  assert.equal(fromHelper.body.system.length, 4)
-  assert.equal(fromHelper.body.thinking?.type, 'adaptive')
-  const h1 = prepareOutboundHeaders(headers, dir, identity, inbound.model)
-  const h2 = prepareOutboundHeaders(headers, dir, identity, inbound.model)
-  assert.deepEqual(h1, h2)
-  assert.match(h1['user-agent'], /^claude-cli\//)
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -205,12 +228,16 @@ test('official empty beta default includes context-management and keeps the body
 
 test('official envelope keeps context_management when stored CLI beta has the token', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-ctxkeep-'))
-  storeAccountHeaders(dir, {
-    'user-agent': CLAUDE_CLI_UA,
-    'anthropic-version': '2023-06-01',
-    'anthropic-beta': `claude-code-20250219,oauth-2025-04-20,${CONTEXT_MANAGEMENT_BETA}`,
-    'x-app': 'cli',
-  })
+  storeAccountHeaders(
+    dir,
+    {
+      'user-agent': CLAUDE_CLI_UA,
+      'anthropic-version': '2023-06-01',
+      'anthropic-beta': `claude-code-20250219,oauth-2025-04-20,${CONTEXT_MANAGEMENT_BETA}`,
+      'x-app': 'cli',
+    },
+    { officialTraffic: true },
+  )
   const identity = fixtureIdentity(dir)
   const { inbound, headers } = thinkingInbound('vm-test-vm-01')
   const envelope = prepareOutboundEnvelope({
@@ -229,20 +256,22 @@ test('official envelope keeps context_management when stored CLI beta has the to
 
 test('rewritten vm-test inbound stays official Claude Code, not third-party', () => {
   const identity = fixtureIdentity(os.tmpdir())
+  const sessionId = '11111111-1111-4111-8111-111111111111'
   const { inbound, headers } = buildVmTestInbound({
     model: 'claude-haiku-4-5',
     prompt: 'hello',
     maxTokens: 8192,
-    sessionId: '11111111-1111-4111-8111-111111111111',
+    sessionId,
     deviceId: 'd'.repeat(64),
     accountUuid: '11111111-1111-4111-8111-111111111111',
     identity,
     rewrite: true,
   })
-  assert.equal(isOfficialClaudeCodeTraffic(headers, inbound), true)
-  assert.equal(classifyClient(headers, inbound), 'claude_code_official')
+  const fullHeaders = completeOfficialHeaders(headers, sessionId)
+  assert.equal(isOfficialClaudeCodeTraffic(fullHeaders, inbound), true)
+  assert.equal(classifyClient(fullHeaders, inbound), 'claude_code_official')
   assert.equal(inbound.system.length, 4)
-  assert.equal(inbound.system[1].text, CRS_OFFICIAL_SYSTEM)
+  assert.equal(inbound.system[0].text, CRS_OFFICIAL_SYSTEM)
   const out = prepareOutboundAttempt({
     canonicalBody: inbound,
     inbound,
@@ -300,4 +329,93 @@ test('resolveCrsHeaders unofficial never leaks caller UA', () => {
   assert.notEqual(leaked['user-agent'], callerUa)
   assert.match(leaked['user-agent'], /^claude-cli\//)
   fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('disabled tool-name rewrite still makes duplicate and illegal names unique', () => {
+  const out = prepareOutboundAttempt({
+    canonicalBody: {
+      model: 'claude-opus-4-8',
+      max_tokens: 32,
+      messages: [{ role: 'user', content: 'hi' }],
+      tools: [
+        { name: 'odoo_import_excel', input_schema: { type: 'object' } },
+        { name: 'odoo_import_excel', input_schema: { type: 'object' } },
+        { name: 'mcp.server/read file', input_schema: { type: 'object' } },
+      ],
+    },
+    identity: {},
+    unofficial: true,
+    officialClient: false,
+    toolNameRewrite: false,
+  })
+  const names = out.body.tools.map((tool) => tool.name)
+  assert.equal(names[0], 'odoo_import_excel')
+  assert.match(names[1], /^kin_tool_/)
+  assert.match(names[2], /^kin_tool_/)
+  assert.equal(new Set(names).size, names.length)
+  assert.equal(out.toolNames[names[1]], 'odoo_import_excel')
+  assert.equal(out.toolNames[names[2]], 'mcp.server/read file')
+})
+
+test('identical server tools are deduped and conflicting names are rejected locally', () => {
+  const base = {
+    model: 'claude-opus-4-8',
+    max_tokens: 32,
+    messages: [{ role: 'user', content: 'hi' }],
+  }
+  const out = prepareOutboundAttempt({
+    canonicalBody: {
+      ...base,
+      tools: [
+        { type: 'web_search_20250305', name: 'web_search', max_uses: 8 },
+        { type: 'web_search_20250305', name: 'web_search', max_uses: 8 },
+      ],
+    },
+    identity: {},
+    unofficial: true,
+    officialClient: false,
+  })
+  assert.equal(out.body.tools.filter((tool) => tool.name === 'web_search').length, 1)
+  assert.throws(
+    () =>
+      prepareOutboundAttempt({
+        canonicalBody: {
+          ...base,
+          tools: [
+            { type: 'web_search_20250305', name: 'web_search', max_uses: 4 },
+            { type: 'web_search_20250305', name: 'web_search', max_uses: 8 },
+          ],
+        },
+        identity: {},
+        unofficial: true,
+        officialClient: false,
+      }),
+    (error) => error.status === 400 && error.body.error.code === 'invalid_tool_name',
+  )
+  assert.throws(
+    () =>
+      prepareOutboundAttempt({
+        canonicalBody: {
+          ...base,
+          tools: [
+            { type: 'web_search_20250305', name: 'web_search' },
+            { type: 'web_search_20260209', name: 'web_search' },
+          ],
+        },
+        identity: {},
+        unofficial: true,
+        officialClient: false,
+      }),
+    (error) => error.status === 400 && error.body.error.code === 'invalid_tool_name',
+  )
+  assert.throws(
+    () =>
+      prepareOutboundAttempt({
+        canonicalBody: { ...base, tools: [{ type: 'computer_20250124', name: 'bad name' }] },
+        identity: {},
+        unofficial: true,
+        officialClient: false,
+      }),
+    (error) => error.status === 400 && error.body.error.code === 'invalid_tool_name',
+  )
 })

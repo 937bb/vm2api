@@ -4,6 +4,7 @@ import type { AuthScheme, Vm } from '@/types/panel-vm'
 import { Copy, ExternalLink } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { copyText } from '@/lib/clipboard'
 import {
   authSchemeLabel,
   defaultAuthScheme,
@@ -19,6 +20,7 @@ import {
   type ImportMethod,
 } from '@/lib/cred-type'
 import { importErrorMessage } from '@/lib/import-errors'
+import type { LoginCommit } from '@/lib/login-terminal'
 import { proxyNamedLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -32,12 +34,12 @@ import {
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import { ClaudeLogin } from '@/features/vm/claude-login'
 import { CodexCredentialPanel } from '@/features/vm/codex-credential-panel'
 import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { vmQueryOptions } from '@/features/vm/queries'
 
-export type CommitResult = {
-  official_cc_bootstrap?: { scheduled?: boolean; reason?: string } | null
+export type CommitResult = LoginCommit & {
   oauth_email?: string
 }
 
@@ -132,6 +134,7 @@ export function CredentialPanel({
   }
   return (
     <ClaudeCredentialPanel
+      key={vm.id}
       vm={vm}
       onCommitted={onCommitted}
       showConvert={showConvert}
@@ -163,7 +166,6 @@ function ClaudeCredentialPanel({
   const [code, setCode] = useState('')
   const [sessionKey, setSessionKey] = useState('')
   const [apiKey, setApiKey] = useState('')
-
   const activeMethod = resolveImportMethod(kind, method)
   const sig = `${kind}:${activeMethod}`
   const linkReady = !!(link.sessionId && link.authUrl && link.sig === sig)
@@ -246,7 +248,8 @@ function ClaudeCredentialPanel({
       setCode('')
       setLink(EMPTY_LINK)
       await invalidate()
-      onCommitted?.(d, vmId, '换票完成')
+      toast.success('换票完成，已同步到 VM 客户端')
+      onCommitted?.(d, vmId, '换票并同步完成')
     },
     onError: (e: Error) => toast.error(importErrorMessage(e)),
   })
@@ -281,7 +284,8 @@ function ClaudeCredentialPanel({
       setApiKey('')
       setSessionKey('')
       await invalidate()
-      onCommitted?.(d, vmId, '已导入')
+      toast.success('凭证已导入并同步到 VM 客户端')
+      onCommitted?.(d, vmId, '已导入并同步')
     },
     onError: (e: Error) => toast.error(importErrorMessage(e)),
   })
@@ -369,6 +373,17 @@ function ClaudeCredentialPanel({
             <Hint>需要 sk-ant-api03- 开头的 Console API Key。</Hint>
           ) : null}
         </div>
+      ) : activeMethod === 'cc' ? (
+        <ClaudeLogin
+          vm={vm}
+          disabled={busy}
+          onLogin={async (result) => {
+            await invalidate()
+            const message = 'Claude Code 授权已保存并同步'
+            toast.success(message)
+            onCommitted?.(result, vmId, message)
+          }}
+        />
       ) : activeMethod === 'session' ? (
         <div className='space-y-2'>
           <Label htmlFor='cred-session-key'>sessionKey / access token</Label>
@@ -407,13 +422,15 @@ function ClaudeCredentialPanel({
         <div className='space-y-2'>
           <div className='flex flex-wrap items-center gap-2'>
             <Button
+              type='button'
               size='sm'
               variant='outline'
-              onClick={() => {
-                void navigator.clipboard
-                  ?.writeText(link.authUrl)
-                  .then(() => toast.success('已复制授权链接'))
-                  .catch(() => toast.error('复制失败，请手动选中链接'))
+              onClick={async () => {
+                if (await copyText(link.authUrl)) {
+                  toast.success('已复制授权链接')
+                } else {
+                  toast.error('复制失败，请手动选中链接')
+                }
               }}
             >
               <Copy className='size-3.5' aria-hidden='true' />
@@ -477,9 +494,7 @@ function ClaudeCredentialPanel({
           <Hint>
             {kind === 'setup-token'
               ? `连接形式：生成完整 OAuth 权限授权链接。换票经槽 SOCKS5，浏览器须走 ${proxyHint || '同一槽出口'}；落盘后仍以 Setup Token 模式运行。`
-              : activeMethod === 'cc'
-                ? '官方 Claude Code 授权页。换票经槽 SOCKS5，打开链接仍是本机浏览器。'
-                : `换票经槽 SOCKS5，浏览器须走 ${proxyHint || '同一 SOCKS5'}。`}
+              : `换票经槽 SOCKS5，浏览器须走 ${proxyHint || '同一 SOCKS5'}。`}
           </Hint>
           <Button
             size='sm'

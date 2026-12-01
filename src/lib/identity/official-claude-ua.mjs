@@ -1,5 +1,5 @@
 /**
- * Official Claude Code User-Agent, aligned with sub2api:
+ * Official Claude Code User-Agent prefix:
  *   `(?i)^claude-cli/\d+\.\d+\.\d+`
  *
  * VS Code (`claude-vscode`), Cowork (`local-agent`), Desktop, and Agent SDK
@@ -9,7 +9,7 @@
  * Body passthrough still needs the other official-traffic gates
  * (user_id / tools / official system). oh-my-pi is rejected by system shape.
  *
- * Outbound pin is `OFFICIAL_CLI_VERSION` in `vm-identity.mjs` (`2.1.293`).
+ * Outbound pin is `OFFICIAL_CLI_VERSION` in `vm-identity.mjs`.
  * This check accepts any `claude-cli` semver; it does not pin the version.
  */
 

@@ -3,6 +3,8 @@
  * Derived from status / error_code / message so historical rows classify without a migration.
  */
 
+import { isThirdPartyClientMessage, isUnanswerablePromptMessage } from '../core/errors.mjs'
+
 export const ERROR_CLASSES = {
   auth: { id: 'auth', owner: 'client', label: '认证' },
   request: { id: 'request', owner: 'client', label: '请求格式' },
@@ -15,6 +17,7 @@ export const ERROR_CLASSES = {
   credential: { id: 'credential', owner: 'platform', label: '凭证' },
   proxy: { id: 'proxy', owner: 'platform', label: '代理' },
   upstream: { id: 'upstream', owner: 'provider', label: '上游' },
+  gateway_protocol: { id: 'gateway_protocol', owner: 'platform', label: '网关协议' },
   other: { id: 'other', owner: 'platform', label: '其它' },
   distill: { id: 'distill', owner: 'platform', label: '蒸馏拦截' },
   refusal: { id: 'refusal', owner: 'provider', label: '拒答拦截' },
@@ -28,9 +31,13 @@ const CODE_MAP = {
   api_key_expired: 'auth',
   key_group_mismatch: 'request',
   vm_pool_unavailable: 'request',
+  api_key_model_not_allowed: 'request',
   claude_code_only: 'request',
+  client_blocked: 'request',
+  third_party_client: 'request',
   invalid_json: 'request',
   body_too_large: 'request',
+  image_too_large: 'request',
   empty_body: 'request',
   missing_field: 'request',
   invalid_field: 'request',
@@ -62,11 +69,27 @@ const CODE_MAP = {
   account_pool_exhausted: 'unavailable',
   api_pool_exhausted: 'unavailable',
   no_eligible_accounts: 'unavailable',
+  no_available_account: 'unavailable',
   pool_unavailable: 'unavailable',
+  agent_session_slot_unavailable: 'unavailable',
+  risk_route_unavailable: 'unavailable',
   server_overloaded: 'overloaded',
+  server_is_overloaded: 'overloaded',
+  overloaded_error: 'overloaded',
   upstream_overloaded: 'overloaded',
+  provider_overloaded: 'overloaded',
+  runtime_queue_full: 'overloaded',
+  runtime_queue_timeout: 'overloaded',
   slot_busy: 'overloaded',
-  // Kernel restarting / slot restore: platform side, not provider overload.
+  // Kernel / slot local storage / worker exit: platform side, not provider overload or rate limit.
+  continuation_storage_error: 'other',
+  tool_grant_storage_error: 'other',
+  tool_grant_wal_error: 'other',
+  storage_unavailable: 'other',
+  worker_process_exit: 'other',
+  scheduler_unavailable: 'other',
+  codex_kernel_unavailable: 'other',
+  gemini_host_unavailable: 'other',
   kernel_unavailable: 'other',
   restore_in_progress: 'other',
   wrap_connection_error: 'other',
@@ -76,16 +99,20 @@ const CODE_MAP = {
   request_cancelled: 'timeout',
   client_aborted: 'timeout',
   selection_cancelled: 'timeout',
+  gemini_inference_cancelled: 'timeout',
   ECONNRESET: 'timeout',
   aborted: 'timeout',
   upstream_auth_error: 'credential',
   oauth_need_reimport: 'credential',
   oauth_refresh_failed: 'credential',
   upstream_error: 'upstream',
+  upstream_server_error: 'upstream',
   distill_blocked: 'distill',
   refusal_guard: 'refusal',
   content_filter_refusal: 'refusal',
   policy_blocked: 'refusal',
+  risk_tool_blocked: 'refusal',
+  system_prompt_rewrite_blocked: 'refusal',
 }
 
 export const IGNORED_ERROR_CODES = new Set([
@@ -93,11 +120,12 @@ export const IGNORED_ERROR_CODES = new Set([
   'request_cancelled',
   'client_aborted',
   'selection_cancelled',
+  'gemini_inference_cancelled',
 ])
 
 /**
  * Client ingress auth (missing / unknown / disabled / expired sk-kin).
- * Same cut as sub2api MarkIngressRejected: visible in logs, not an ops/SLA failure.
+ * Log these rejections without counting them as operational or SLA failures.
  */
 export const INGRESS_AUTH_ERROR_CODES = new Set([
   'auth_failed',
@@ -124,9 +152,14 @@ export const SLA_OK_ERROR_CODES = new Set([
   'refusal_guard',
   'content_filter_refusal',
   'policy_blocked',
+  'risk_tool_blocked',
+  'system_prompt_rewrite_blocked',
   'key_group_mismatch',
   'vm_pool_unavailable',
+  'api_key_model_not_allowed',
   'claude_code_only',
+  'client_blocked',
+  'third_party_client',
   // Pool queue full / timeout moved from 429 to 529; SLA keeps counting them as it did at 429.
   'pool_overloaded',
   'pool_wait_queue_full',
@@ -230,12 +263,41 @@ export function classifyRequestError(row = {}) {
   if (!isErrorRow(row)) return null
   const status = Number(row.status) || 0
   const code = String(row.error_code || '').trim()
+  const subCode = String(row.error_details?.sub_category || '').trim()
   const text = hay(row)
-  let id = CODE_MAP[code] || null
+  let id = CODE_MAP[code] || CODE_MAP[subCode] || null
 
   if (/signature|thinking block|skip_thought_signature|must contain thinking/.test(text)) id = 'signature'
   else if ((id === 'upstream' || (!id && status === 503)) && /overload|负载过高/.test(text)) id = 'overloaded'
+  else if (!id && /负载过高/.test(text)) id = 'overloaded'
   else if (!id && /no eligible|无可用账号|没有可用账号/.test(text)) id = 'unavailable'
+  // Kernel labels an AUP refusal HTTP 400 upstream_invalid_request. The audit
+  // feed only reads the refusal class, so the sentence wins over that code.
+  // Auth stays credential even when the body quotes the Usage Policy.
+  if (
+    id !== 'auth' &&
+    id !== 'credential' &&
+    isUnanswerablePromptMessage(row?.error_message) &&
+    !isOauthCredentialFailure(row, text, code)
+  ) {
+    id = 'refusal'
+  }
+  // Kernel / gateway protocol mismatches (e.g. stripped advisor beta or
+  // kernel-injected input_schema on a typed server tool) are platform bugs,
+  // not client request-format errors.
+  if (
+    code === 'gateway_protocol_error' ||
+    (id === 'request' &&
+      status === 400 &&
+      /(?:tools\.\d+\.advisor_\w+\.input_schema:\s*extra inputs are not permitted|input tag 'advisor_\w+' found using 'type' does not match)/i.test(
+        text,
+      ))
+  ) {
+    id = 'gateway_protocol'
+  }
+  // "Third-party apps now draw from your extra usage": the caller is not
+  // Claude Code. Older rows logged it as refusal_guard; it is a client error.
+  if (id !== 'auth' && id !== 'credential' && isThirdPartyClientMessage(row?.error_message)) id = 'request'
   if (!id) {
     if (/extra usage|entitlement|quota|5h|7d/.test(text) && (status === 429 || /quota|usage/.test(text))) id = 'quota'
     else if (/socks|proxy|cloudflare|just a moment/.test(text)) id = 'proxy'

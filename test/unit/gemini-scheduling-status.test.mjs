@@ -1,0 +1,1308 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
+import { normalizeStickyPlatform, scopeStickyKey } from '../../src/lib/pool/sticky-router.mjs'
+import {
+  buildDirectEnvelope,
+  extractCragErrorFields,
+  mapCragWorkerError,
+  normalizeTargetCapabilities,
+} from '../../src/lib/gemini/direct-client.mjs'
+import {
+  DEFAULT_GEMINI_ROUTING,
+  mergeGeminiRouting,
+  normalizeGeminiRouting,
+  validateGeminiRoutingPatch,
+} from '../../src/lib/gemini/routing-config.mjs'
+import {
+  checkGeminiAccounts,
+  createGeminiPanelHandler,
+  createGeminiPublicHandler,
+} from '../../src/lib/gemini/routes.mjs'
+import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
+import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+
+function makeMockGeminiRuntime() {
+  let seq = 0
+  return {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const key = allowed.find((k) => !excluded.has(k))
+      if (!key) {
+        throw new SchedulerApiError({
+          status: 429,
+          code: 'pool_exhausted',
+          message: 'No gemini environment available',
+          retryAfterSec: 5,
+        })
+      }
+      const id = key.split(':').slice(1).join(':')
+      return {
+        lease_id: `gem-lease-${++seq}`,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: params.originPoolId || '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
+        explain: { affinity: { why: 'balanced' } },
+      }
+    },
+    async switchNode(body) {
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease() {},
+    async releaseLease() {},
+  }
+}
+
+function sseResponse(chunks, { statusCode = 200, contentType = 'text/event-stream', headers = {} } = {}) {
+  return {
+    statusCode,
+    headers: { 'content-type': contentType, ...headers },
+    async *[Symbol.asyncIterator]() {
+      for (const chunk of chunks) {
+        yield Buffer.from(chunk)
+      }
+    },
+    destroy() {},
+  }
+}
+
+function okSse(text) {
+  return sseResponse([
+    `data: ${JSON.stringify({
+      candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }],
+    })}\n\n`,
+  ])
+}
+
+function makeEnv(id, extra = {}) {
+  return {
+    id,
+    name: id,
+    proxy_id: `px-${id}`,
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    models_discovered: true,
+    max_concurrency: 4,
+    capabilities: ['streaming', 'multi_turn'],
+    models: ['gemini-4-neon-high'],
+    account: { state: 'ok', checked_at: '2026-11-26T00:00:00Z', quotas: [], quota_groups: [] },
+    ...extra,
+  }
+}
+
+function makeMemoryStickyRouter() {
+  const rows = new Map()
+  return {
+    rows,
+    extractPoolKey(req, body, { platform } = {}) {
+      const sid = req?.headers?.['x-session-id'] || body?.conversation_id || ''
+      if (!sid) return null
+      return scopeStickyKey(`k1:${sid}`, platform)
+    },
+    resolve(key, { platform } = {}) {
+      const scoped = scopeStickyKey(key, platform)
+      return rows.get(scoped) || null
+    },
+    bind(key, value, { platform } = {}) {
+      const scoped = scopeStickyKey(key, platform)
+      rows.set(scoped, { ...value })
+    },
+    unbind(key, { platform } = {}) {
+      const scoped = scopeStickyKey(key, platform)
+      rows.delete(scoped)
+    },
+  }
+}
+
+test('StickyRouter platform normalization supports gemini and routing-config validates new 502 & account check fields', () => {
+  assert.equal(normalizeStickyPlatform('gemini'), 'gemini')
+  assert.equal(normalizeStickyPlatform('antigravity'), 'gemini')
+  assert.equal(scopeStickyKey('k1:sess-1', 'gemini'), 'p:gemini:k1:sess-1')
+
+  const def = normalizeGeminiRouting({})
+  assert.equal(def.failover.unschedulable_on_502, false)
+  assert.equal(def.pool.account_check_interval_secs, 300)
+
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { failover: { unschedulable_on_502: 'yes' } } }), {
+    code: 'invalid_gemini_failover',
+  })
+  assert.throws(() => validateGeminiRoutingPatch({ gemini: { pool: { account_check_interval_secs: 30 } } }), {
+    code: 'invalid_gemini_pool',
+  })
+  validateGeminiRoutingPatch({
+    gemini: { failover: { unschedulable_on_502: false }, pool: { account_check_interval_secs: 0 } },
+  })
+  const merged = mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, {
+    failover: { unschedulable_on_502: false },
+    pool: { account_check_interval_secs: 600 },
+  })
+  assert.equal(merged.failover.unschedulable_on_502, false)
+  assert.equal(merged.pool.account_check_interval_secs, 600)
+})
+
+test('Req 1: Gemini sticky session reuses Codex StickyRouter, retries 429 once with restart_resume, and switches+releases sticky on second 429', async () => {
+  const envs = [makeEnv('env-a'), makeEnv('env-b')]
+  const stickyRouter = makeMemoryStickyRouter()
+  const inferCalls = []
+  let failAWith429 = false
+
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
+  let leaseSeq = 0
+  const stickyRuntime = {
+    async acquireNode(params) {
+      const excluded = new Set(params.excludeNodes || [])
+      const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const pinned = params.sessionId ? stickyBySession.get(params.sessionId) : null
+      const key =
+        pinned && allowed.includes(pinned) && !excluded.has(pinned) ? pinned : allowed.find((k) => !excluded.has(k))
+      if (!key) {
+        throw new SchedulerApiError({
+          status: 429,
+          code: 'pool_exhausted',
+          message: 'No gemini environment available',
+          retryAfterSec: 5,
+        })
+      }
+      const id = key.split(':').slice(1).join(':')
+      const leaseId = `gem-sticky-${++leaseSeq}`
+      activeLeases.set(leaseId, { sessionId: params.sessionId || null, nodeKey: key })
+      return {
+        lease_id: leaseId,
+        lease_ttl_ms: 30_000,
+        resolved_pool_id: params.originPoolId || '__default_gemini__',
+        selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
+        explain: { affinity: { why: pinned === key ? 'session_sticky' : 'balanced' } },
+      }
+    },
+    async switchNode(body) {
+      activeLeases.delete(body.release_lease_id)
+      return this.acquireNode(body.next_attempt || {})
+    },
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec?.sessionId && payload?.outcome === 'ok') {
+        stickyBySession.set(rec.sessionId, rec.nodeKey)
+      }
+    },
+  }
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: stickyRuntime,
+    stickyRouter,
+    rateLimitRetryDelayMs: 0,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      inferCalls.push({
+        id: payload.id,
+        restart_resume: payload.restart_resume === true,
+        conversation_id: payload.body?.conversation_id || null,
+      })
+      if (payload.id === 'env-a' && failAWith429) {
+        return sseResponse([JSON.stringify({ code: 'gemini_quota_exhausted', message: 'rate limited' })], {
+          statusCode: 429,
+          contentType: 'application/json',
+        })
+      }
+      return okSse(`ok-from-${payload.id}`)
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  // Turn 1 pins sticky session to env-a in Rust scheduler runtime and remembers outbound conversation_id.
+  const t1 = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'first turn',
+    stickyKey: 'k1:sess-429',
+  })
+  assert.equal(t1.account_id, 'env-a')
+  assert.equal(stickyBySession.get('k1:sess-429'), 'gemini_env:env-a')
+  assert.ok(t1.conversation_id, 'outbound conversation_id is minted and returned')
+
+  // Turn 2: env-a hits 429 twice -> must actively retry env-a ONCE with restart_resume:true
+  // keeping the same conversation_id, then release sticky and failover to env-b with new conv id!
+  failAWith429 = true
+  const beforeTurn2 = inferCalls.length
+  const t2 = await scheduler.complete({
+    model: 'gemini-4-neon-high',
+    text: 'second turn hits 429',
+    stickyKey: 'k1:sess-429',
+  })
+  assert.equal(t2.account_id, 'env-b')
+  const turn2Calls = inferCalls.slice(beforeTurn2)
+  assert.equal(turn2Calls.length, 3, '1st try env-a (429) -> 2nd try env-a (restart_resume 429) -> 3rd try env-b (ok)')
+  assert.equal(turn2Calls[0].id, 'env-a')
+  assert.equal(turn2Calls[0].restart_resume, false)
+  assert.equal(turn2Calls[1].id, 'env-a')
+  assert.equal(turn2Calls[1].restart_resume, true, '429 retry must request agy restart+resume once')
+  assert.equal(
+    turn2Calls[1].conversation_id,
+    turn2Calls[0].conversation_id,
+    'same-account 429 restart_resume retry must keep same conversation_id',
+  )
+  assert.equal(turn2Calls[2].id, 'env-b')
+  assert.equal(turn2Calls[2].restart_resume, false)
+  assert.notEqual(
+    turn2Calls[2].conversation_id,
+    turn2Calls[0].conversation_id,
+    'switching account must mint a new conversation_id',
+  )
+  assert.equal(
+    turn2Calls[2].conversation_id.includes(':'),
+    false,
+    'switched recovery conversation_id must use _r<epoch> without colon',
+  )
+  assert.equal(stickyBySession.get('k1:sess-429'), 'gemini_env:env-b', 'sticky binding migrated cleanly after failover')
+
+  // Verify buildDirectEnvelope forwards restart_resume: true when requested and strips colon conv ids.
+  const envPayload = buildDirectEnvelope({
+    model: 'gemini-4-neon-high',
+    requestId: 'req-1',
+    bodyObj: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    restartResume: true,
+    conversationId: 'cs_abcd1234_r1',
+  })
+  assert.equal(envPayload.restart_resume, true)
+  assert.equal(envPayload.conversation_id, 'cs_abcd1234_r1')
+  const colonPayload = buildDirectEnvelope({
+    model: 'gemini-4-neon-high',
+    requestId: 'req-2',
+    bodyObj: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+    conversationId: 'cs_abcd1234:r1',
+  })
+  assert.equal(colonPayload.conversation_id, undefined, 'colon conversation_id must be rejected before wire')
+})
+
+test('Req 2: 503/529/502/520/empty/HTML-403 inherit Anthropic failover without parking accounts unschedulable', async () => {
+  // Verify distinct 503, 529, 520, invalid_conversation, and HTML Cloudflare 403 mappings in direct-client.
+  const err503 = mapCragWorkerError(503, {
+    code: 'upstream_unavailable',
+    upstream_status: 503,
+    error: 'upstream 503',
+  })
+  assert.equal(err503.code, 'gemini_upstream_unavailable')
+  assert.equal(err503.status, 503)
+  assert.equal(err503.upstreamStatus, 503)
+
+  const err529 = mapCragWorkerError(529, {
+    code: 'upstream_overloaded',
+    upstream_status: 529,
+    error: 'overloaded',
+  })
+  assert.equal(err529.code, 'gemini_upstream_unavailable')
+  assert.equal(err529.status, 529)
+  assert.equal(err529.upstreamStatus, 529)
+
+  const err520 = mapCragWorkerError(502, {
+    code: 'upstream_error',
+    upstream_status: 520,
+    error: 'Cloudflare 520 origin error',
+  })
+  assert.equal(err520.code, 'gemini_inference_failed')
+  assert.equal(err520.status, 520)
+  assert.equal(err520.upstreamStatus, 520)
+
+  const errInvalidConv = mapCragWorkerError(400, {
+    code: 'invalid_conversation',
+    error: 'invalid conversation_id',
+  })
+  assert.equal(errInvalidConv.code, 'gemini_invalid_request')
+  assert.equal(errInvalidConv.status, 400)
+
+  const errCf403 = mapCragWorkerError(502, {
+    code: 'upstream_http',
+    upstream_status: 403,
+    error: '<html><title>Just a moment... Cloudflare</title></html>',
+  })
+  assert.equal(errCf403.code, 'gemini_proxy_error')
+  assert.equal(errCf403.upstreamStatus, 403)
+  assert.equal(errCf403.proxyEdgeForbidden, true)
+
+  const envs = [makeEnv('env-a'), makeEnv('env-b')]
+  const slotPrefs = createGeminiSlotPrefs()
+  const pool = new PoolScheduler()
+  pool.unitCircuit.configure({ failureThreshold: 3, openMs: 30_000 })
+  const stickyRouter = makeMemoryStickyRouter()
+  const reportedFailures = []
+  const baseRt = makeMockGeminiRuntime()
+  const recordingRt = {
+    ...baseRt,
+    async switchNode(body) {
+      reportedFailures.push(body.failure)
+      return baseRt.switchNode(body)
+    },
+  }
+  const routing = { gemini: mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { failover: { unschedulable_on_502: true } }) }
+  let mode = '503_on_a'
+  const calls = []
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: recordingRt,
+    slotPrefs,
+    poolScheduler: pool,
+    stickyRouter,
+    sameAccountRetryDelayMs: 0,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      calls.push(payload.id)
+      if (payload.id === 'env-a' && mode === '503_on_a') {
+        return sseResponse([JSON.stringify({ code: 'gemini_upstream_unavailable', message: '503 overloaded' })], {
+          statusCode: 503,
+          contentType: 'application/json',
+        })
+      }
+      if (payload.id === 'env-a' && mode === '502_on_a') {
+        return sseResponse([JSON.stringify({ code: 'gemini_inference_failed', message: '502 bad gateway' })], {
+          statusCode: 502,
+          contentType: 'application/json',
+        })
+      }
+      if (payload.id === 'env-a' && mode === '520_on_a') {
+        return sseResponse([JSON.stringify({ code: 'gemini_inference_failed', message: '520 origin error' })], {
+          statusCode: 520,
+          contentType: 'application/json',
+        })
+      }
+      if (payload.id === 'env-a' && mode === 'empty_on_a') {
+        return sseResponse([JSON.stringify({ code: 'empty_upstream_stream', message: 'empty stream' })], {
+          statusCode: 502,
+          contentType: 'application/json',
+        })
+      }
+      if (payload.id === 'env-a' && mode === 'cf403_on_a') {
+        return sseResponse([JSON.stringify({ message: '<html>Cloudflare 403</html>' })], {
+          statusCode: 403,
+          contentType: 'application/json',
+        })
+      }
+      return okSse(`ok-${payload.id}`)
+    },
+    getRoutingConfig: () => routing,
+  })
+
+  // 1. Upstream 503 on env-a -> switches to env-b, reports overloaded529, no circuit trip, no unschedulable.
+  const r503 = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'test 503', stickyKey: 'k1:s503' })
+  assert.equal(r503.account_id, 'env-b')
+  assert.deepEqual(calls, ['env-a', 'env-b'])
+  assert.equal(reportedFailures.at(-1)?.error_class, 'overloaded529')
+  assert.equal(pool.unitCircuit.inspect('gemini:env-a').ok, true, '503 must NOT trip circuit breaker')
+  assert.equal(slotPrefs.resolved('env-a').unschedulable, null, '503 must NOT mark account unschedulable')
+
+  // 2. Upstream 502 on env-a -> switches directly to env-b, NEVER marks unschedulable even with legacy config!
+  mode = '502_on_a'
+  calls.length = 0
+  const r502 = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'test 502', stickyKey: 'k1:s502' })
+  assert.equal(r502.account_id, 'env-b')
+  assert.deepEqual(calls, ['env-a', 'env-b'])
+  assert.equal(reportedFailures.at(-1)?.error_class, 'server5xx')
+  assert.equal(slotPrefs.resolved('env-a').unschedulable, null, 'single 502 must NEVER mark account unschedulable')
+
+  // 3. Upstream 520 on env-a -> switches directly to env-b with exact http_status 520, never unschedulable!
+  mode = '520_on_a'
+  calls.length = 0
+  const r520 = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'test 520', stickyKey: 'k1:s520' })
+  assert.equal(r520.account_id, 'env-b')
+  assert.deepEqual(calls, ['env-a', 'env-b'])
+  assert.equal(reportedFailures.at(-1)?.http_status, 520)
+  assert.equal(reportedFailures.at(-1)?.error_class, 'server5xx')
+  assert.equal(slotPrefs.resolved('env-a').unschedulable, null)
+
+  // 4. Empty upstream stream on env-a -> switches to env-b without incrementing unitCircuit.
+  pool.unitCircuit.reset('gemini:env-a')
+  mode = 'empty_on_a'
+  calls.length = 0
+  const rEmpty = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'test empty', stickyKey: 'k1:sempty' })
+  assert.equal(rEmpty.account_id, 'env-b')
+  assert.equal(
+    pool.unitCircuit.snapshot('gemini:env-a')?.failures || 0,
+    0,
+    'empty stream must NOT increment unitCircuit',
+  )
+
+  // 5. Cloudflare HTML 403 on env-a -> switches to env-b and reports transport (NOT permanent_ban).
+  mode = 'cf403_on_a'
+  calls.length = 0
+  const rCf403 = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'test cf403', stickyKey: 'k1:scf403' })
+  assert.equal(rCf403.account_id, 'env-b')
+  assert.equal(reportedFailures.at(-1)?.error_class, 'transport', 'HTML/Cloudflare 403 must NOT report permanent_ban')
+  assert.equal(slotPrefs.resolved('env-a').unschedulable, null)
+})
+
+test('Req 2b: single-account transient 502/520 retries once with bounded backoff and public error never leaks Chinese ops copy', async () => {
+  const envs = [makeEnv('env-only', { capabilities: ['streaming', 'multi_turn', 'generation_config'] })]
+  let attempts = 0
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    sameAccountRetryDelayMs: 0,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async () => {
+      attempts += 1
+      if (attempts === 1) {
+        return sseResponse([JSON.stringify({ code: 'gemini_inference_failed', message: 'origin 520' })], {
+          statusCode: 520,
+          contentType: 'application/json',
+        })
+      }
+      return okSse('recovered-same-account')
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  const okRes = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'retry once' })
+  assert.equal(okRes.text, 'recovered-same-account')
+  assert.equal(attempts, 2, 'single account must do 1 bounded transient retry on 520')
+
+  // When all attempts fail with 502/520, public protocol error must match Anthropic format and NEVER leak Chinese ops wording.
+  let failAttempts = 0
+  const failScheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    sameAccountRetryDelayMs: 0,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async () => {
+      failAttempts += 1
+      return sseResponse([JSON.stringify({ code: 'gemini_inference_failed', message: 'origin 520 error' })], {
+        statusCode: 520,
+        contentType: 'application/json',
+      })
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler: failScheduler,
+  })
+  const errRes = await handle(
+    {
+      method: 'POST',
+      url: '/v1/messages',
+      body: { model: 'gemini-4-neon-high', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      headers: {},
+      once() {},
+    },
+    { setHeader() {}, once() {} },
+  )
+  assert.equal(failAttempts, 2)
+  assert.equal(errRes.status, 520)
+  assert.equal(errRes.body.type, 'error')
+  assert.equal(errRes.body.error.type, 'api_error')
+  assert.equal(errRes.body.error.code, 'upstream_error')
+  assert.doesNotMatch(errRes.body.error.message, /上游推理失败|Google 身份验证|风控|宿主服务日志/)
+
+  // OpenAI-chat & Gemini native protocols also format 502/520 cleanly without Chinese ops guidance.
+  const chatErr = await handle(
+    {
+      method: 'POST',
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon-high', messages: [{ role: 'user', content: 'hi' }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      headers: {},
+      once() {},
+    },
+    { setHeader() {}, once() {} },
+  )
+  assert.equal(chatErr.status, 520)
+  assert.equal(chatErr.body.error.code, 'upstream_error')
+  assert.doesNotMatch(JSON.stringify(chatErr.body), /上游推理失败|Google 身份验证|风控|宿主服务日志/)
+
+  const nativeErr = await handle(
+    {
+      method: 'POST',
+      url: '/v1beta/models/gemini-4-neon-high:generateContent',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      headers: {},
+      once() {},
+    },
+    { setHeader() {}, once() {} },
+  )
+  assert.equal(nativeErr.status, 520)
+  assert.equal(nativeErr.body.error.status, 'UNAVAILABLE')
+  assert.doesNotMatch(JSON.stringify(nativeErr.body), /上游推理失败|Google 身份验证|风控|宿主服务日志/)
+})
+
+test('Req 3: All Gemini accounts unschedulable returns HTTP 429 High Load (gemini_pool_overloaded)', async () => {
+  const envs = [makeEnv('env-a'), makeEnv('env-b')]
+  const slotPrefs = createGeminiSlotPrefs()
+  slotPrefs.markUnschedulable('env-a', 'upstream_502', '502 bad gateway')
+  slotPrefs.patch('env-b', { schedulable: false })
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    slotPrefs,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      return {}
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler,
+  })
+
+  const headers = {}
+  const res = await handle(
+    {
+      method: 'POST',
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon-high', messages: [{ role: 'user', content: 'hi' }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+      headers: {},
+      once() {},
+    },
+    {
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v
+      },
+      once() {},
+    },
+  )
+  assert.equal(res.status, 429)
+  assert.equal(res.body.error.type, 'rate_limit_error')
+  assert.equal(res.body.error.code, 'gemini_pool_overloaded')
+  assert.match(res.body.error.message, /负载过高/)
+  assert.ok(Number(headers['retry-after']) >= 1)
+})
+
+test('Req 3b (#2049): a legacy 502 mark ages out, so the same healthy account serves again without re-parking', async () => {
+  const envs = [makeEnv('env-a')]
+  const clock = { t: Date.parse('2026-11-28T06:24:57.670Z') }
+  const slotPrefs = createGeminiSlotPrefs({ now: () => clock.t })
+  slotPrefs.markUnschedulable('env-a', 'upstream_502', 'LLM response received', { upstream_status: 502 })
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    slotPrefs,
+    sameAccountRetryDelayMs: 0,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      return {}
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler,
+  })
+  const call = () =>
+    handle(
+      {
+        method: 'POST',
+        url: '/v1/chat/completions',
+        body: { model: 'gemini-4-neon-high', messages: [{ role: 'user', content: 'hi' }] },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'k1', group_type: 'gemini' },
+        headers: {},
+        once() {},
+      },
+      { setHeader() {}, once() {} },
+    )
+
+  const parked = await call()
+  assert.equal(parked.status, 429)
+  assert.equal(parked.body.error.code, 'gemini_pool_overloaded')
+
+  clock.t += 10 * 60 * 1000
+  const after = await call()
+  assert.notEqual(
+    after.body?.error?.code,
+    'gemini_pool_overloaded',
+    'expired 502 mark must not keep the pool overloaded',
+  )
+  // After expiry, a subsequent 502 does not re-park the account into unschedulable.
+  assert.equal(slotPrefs.resolved('env-a').unschedulable, null)
+})
+
+test('Req 4: Periodic account status checker updates unschedulable errors, replenishes recovered quotas, and projects fields in panel API', async () => {
+  const nowMs = Date.parse('2026-11-26T12:00:00Z')
+  const envs = [
+    makeEnv('env-reauth', {
+      account: { state: 'ok', checked_at: '2026-11-26T10:00:00Z', quotas: [], quota_groups: [] },
+    }),
+    makeEnv('env-recovered', {
+      account: {
+        state: 'ok',
+        checked_at: '2026-11-26T10:00:00Z',
+        quotas: [{ model: 'gemini-3-pro', remaining_fraction: 0.8, reset_at: null }],
+        quota_groups: [],
+      },
+    }),
+    makeEnv('env-fresh', {
+      account: { state: 'ok', checked_at: '2026-11-26T11:58:00Z', quotas: [], quota_groups: [] },
+    }),
+  ]
+  const slotPrefs = createGeminiSlotPrefs({ now: () => nowMs })
+  slotPrefs.markUnschedulable('env-recovered', 'verification_required', 'need verify')
+  const refreshedIds = []
+  let syncedQuotaArgs = null
+
+  const proxyPool = {
+    snapshot: () => ({
+      proxies: envs.map((e) => ({
+        id: e.proxy_id,
+        enabled: true,
+        status: 'ok',
+      })),
+    }),
+    getProxyByIdWithAuth: (id) => ({ id, url: 'socks5h://u:p@192.0.2.15:1080' }),
+  }
+
+  const report = await checkGeminiAccounts({
+    now: () => nowMs,
+    proxyPool,
+    slotPrefs,
+    getRoutingConfig: () => ({ gemini: { pool: { account_check_interval_secs: 300 } } }),
+    geminiScheduler: {
+      invalidateCatalogCache() {},
+      syncAccountQuotaState(id, account) {
+        syncedQuotaArgs = { id, account }
+        return { clearedModels: 1, clearedGroups: 0 }
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'refresh') {
+        refreshedIds.push(payload.id)
+        if (payload.id === 'env-reauth') {
+          return {
+            ...envs[0],
+            auth_state: 'reauth_required',
+            account: {
+              state: 'reauth_required',
+              checked_at: '2026-11-26T12:00:00Z',
+              error_code: 'gemini_oauth_required',
+              error_message: 'OAuth token revoked (401)',
+              http_status: 401,
+              quotas: [],
+              quota_groups: [],
+              credits: [],
+            },
+          }
+        }
+        return {
+          ...envs[1],
+          auth_state: 'authorized',
+          account: {
+            state: 'ok',
+            checked_at: '2026-11-26T12:00:00Z',
+            quotas: [{ model: 'gemini-3-pro', remaining_fraction: 0.85, reset_at: null }],
+            quota_groups: [],
+            credits: [],
+          },
+        }
+      }
+      return {}
+    },
+  })
+
+  assert.deepEqual(refreshedIds, ['env-reauth', 'env-recovered'], 'only stale environments should be checked')
+  assert.equal(report.checked, 2)
+  assert.equal(report.ok, 1)
+  assert.equal(report.errors, 1)
+  assert.equal(report.skipped, 1)
+  assert.equal(slotPrefs.resolved('env-reauth').unschedulable?.reason, 'reauth_required')
+  assert.equal(slotPrefs.resolved('env-reauth').unschedulable?.detail, 'OAuth token revoked (401)')
+  assert.equal(slotPrefs.resolved('env-recovered').unschedulable, null, 'recovered eligibility clears unschedulable')
+  assert.equal(syncedQuotaArgs?.id, 'env-recovered')
+
+  // Verify panel GET projects error_code / error_message / http_status and unschedulable cleanly.
+  let listRes = null
+  const panel = createGeminiPanelHandler({
+    json: (_res, status, body) => {
+      listRes = { status, body }
+      return true
+    },
+    readBody: async () => ({}),
+    proxyPool: () => proxyPool,
+    geminiSlotPrefs: slotPrefs,
+    callHost: async (op) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: [
+            {
+              ...envs[0],
+              auth_state: 'reauth_required',
+              account: {
+                state: 'reauth_required',
+                checked_at: '2026-11-26T12:00:00Z',
+                error_code: 'gemini_oauth_required',
+                error_message: 'OAuth token revoked (401)',
+                http_status: 401,
+                quotas: [],
+                quota_groups: [],
+                credits: [],
+              },
+            },
+          ],
+        }
+      }
+      return {}
+    },
+  })
+  await panel({ method: 'GET', url: '/api/panel/gemini' }, { setHeader() {} }, '/api/panel/gemini')
+  assert.equal(listRes?.status, 200)
+  const projected = listRes.body.data.environments[0]
+  assert.equal(projected.unschedulable_reason, 'reauth_required')
+  assert.equal(projected.account.error_code, 'gemini_oauth_required')
+  assert.equal(projected.account.error_message, 'OAuth token revoked (401)')
+  assert.equal(projected.account.http_status, 401)
+})
+
+test('local bridge_disconnected 502 does not mark accounts unschedulable or cascade across entire pool (#1985)', async (t) => {
+  const mapped = mapCragWorkerError(502, {
+    code: 'bridge_disconnected',
+    error: 'native bridge disconnected',
+  })
+  assert.equal(mapped.code, 'gemini_inference_failed')
+  assert.equal(mapped.status, 502)
+  assert.equal(mapped.workerCode, 'bridge_disconnected')
+  assert.equal(mapped.bridgeDisconnected, true)
+
+  // Genuine upstream 502 is NOT flagged as bridgeDisconnected.
+  const real502 = mapCragWorkerError(502, {
+    code: 'upstream_error',
+    upstream_status: 502,
+    error: '502 bad gateway',
+  })
+  assert.equal(real502.bridgeDisconnected, undefined)
+
+  const envs = [makeEnv('env-bridge-a'), makeEnv('env-bridge-b'), makeEnv('env-bridge-c')]
+  const slotPrefs = createGeminiSlotPrefs()
+  const pool = new PoolScheduler()
+  pool.unitCircuit.configure({ failureThreshold: 1, openMs: 30_000 })
+  for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  t.after(() => {
+    for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  })
+  const stickyRouter = makeMemoryStickyRouter()
+  const routing = { gemini: mergeGeminiRouting(DEFAULT_GEMINI_ROUTING, { failover: { unschedulable_on_502: true } }) }
+  const calls = []
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: makeMockGeminiRuntime(),
+    slotPrefs,
+    poolScheduler: pool,
+    stickyRouter,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      calls.push(payload.id)
+      return sseResponse([JSON.stringify({ code: 'bridge_disconnected', error: 'native bridge disconnected' })], {
+        statusCode: 502,
+        contentType: 'application/json',
+      })
+    },
+    getRoutingConfig: () => routing,
+  })
+
+  await assert.rejects(
+    () =>
+      scheduler.complete({ model: 'gemini-4-neon-high', text: 'trigger bridge disconnect', stickyKey: 'k1:bridge' }),
+    (err) => err?.code === 'gemini_inference_failed',
+  )
+
+  // At most 2 attempts (initial + 1 failover), never cascading to env-bridge-c.
+  assert.deepEqual(calls, ['env-bridge-a', 'env-bridge-b'])
+  // Zero accounts marked unschedulable and zero circuits tripped.
+  for (const env of envs) {
+    assert.equal(slotPrefs.resolved(env.id).unschedulable, null, `${env.id} must stay schedulable`)
+    assert.equal(pool.unitCircuit.inspect(`gemini:${env.id}`).ok, true, `${env.id} circuit must stay closed`)
+  }
+})
+
+test('account-level 403s (ToS disabled / suspended / location / auth_failed / proxy 403 / nested 5-mode JSON) auto-failover across 3-account pool until healthy account succeeds', async () => {
+  // 1. Nested 5-mode Gemini / Anthropic / OpenAI 403 & 409 error payload parsing in mapCragWorkerError
+  const nestedGeminiTos = mapCragWorkerError(403, {
+    error: {
+      code: 403,
+      message:
+        'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.',
+      status: 'PERMISSION_DENIED',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'TOS_VIOLATION' }],
+    },
+  })
+  assert.equal(nestedGeminiTos.code, 'gemini_account_ineligible')
+  assert.equal(nestedGeminiTos.status, 403)
+  assert.equal(nestedGeminiTos.upstreamReason, 'TOS_VIOLATION')
+  assert.match(nestedGeminiTos.message, /Terms of Service/i)
+
+  const cragMisclassifiedTos = mapCragWorkerError(403, {
+    error: {
+      code: 'gemini_account_verification_required',
+      message:
+        'This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.',
+      upstream_status: 403,
+      validation_url: 'https://forms.gle/hGzM9MEUv2azZsrb9',
+    },
+  })
+  assert.equal(cragMisclassifiedTos.code, 'gemini_account_ineligible')
+  assert.equal(cragMisclassifiedTos.status, 403)
+  assert.equal(cragMisclassifiedTos.upstreamReason, 'TOS_VIOLATION')
+  assert.equal(cragMisclassifiedTos.validationUrl, 'https://forms.gle/hGzM9MEUv2azZsrb9')
+
+  const nestedAnthropicSuspended = mapCragWorkerError(403, {
+    type: 'error',
+    error: {
+      type: 'permission_error',
+      code: 'ACCOUNT_SUSPENDED',
+      message: 'Account has been suspended',
+    },
+  })
+  assert.equal(nestedAnthropicSuspended.code, 'gemini_account_suspended')
+  assert.equal(nestedAnthropicSuspended.status, 403)
+
+  const nestedGeminiCancelled409 = mapCragWorkerError(409, {
+    error: {
+      code: 409,
+      message: 'native turn cancelled',
+      status: 'ABORTED',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'cancelled' }],
+    },
+  })
+  assert.equal(nestedGeminiCancelled409.code, 'gemini_inference_cancelled')
+  assert.equal(nestedGeminiCancelled409.status, 499)
+  assert.equal(nestedGeminiCancelled409.message, 'native turn cancelled')
+
+  const nestedGeminiNonSession409 = mapCragWorkerError(409, {
+    error: {
+      code: 409,
+      message: 'specified env_id does not match account_id strict binding',
+      status: 'ABORTED',
+      details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'account_env_mismatch' }],
+    },
+  })
+  assert.equal(nestedGeminiNonSession409.code, 'gemini_inference_failed')
+  assert.equal(nestedGeminiNonSession409.status, 409)
+  assert.match(nestedGeminiNonSession409.message, /env_id/)
+
+  // 2. 3-account pool failover (s1 fails -> switches to s0 -> switches to s2)
+  const envs = [makeEnv('env-s1'), makeEnv('env-s0'), makeEnv('env-s2')]
+  const reportedSwitches = []
+  const switchExcludes = []
+  const baseRt = makeMockGeminiRuntime()
+  const recordingRt = {
+    ...baseRt,
+    async switchNode(body) {
+      reportedSwitches.push(body.failure)
+      switchExcludes.push([...(body.next_attempt?.excludeNodes || [])])
+      return baseRt.switchNode(body)
+    },
+  }
+
+  let scenario = 'tos_on_s1'
+  const attemptsSeen = []
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: recordingRt,
+    stickyRouter: makeMemoryStickyRouter(),
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      attemptsSeen.push(payload.id)
+      if (scenario === 'tos_on_s1' && payload.id === 'env-s1') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              error: {
+                code: 403,
+                message: 'This service has been disabled in this account for violation of Terms of Service.',
+                status: 'PERMISSION_DENIED',
+                details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'TOS_VIOLATION' }],
+              },
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'suspended_on_s1' && payload.id === 'env-s1') {
+        return sseResponse([JSON.stringify({ code: 'gemini_account_suspended', message: 'Account suspended (403)' })], {
+          statusCode: 403,
+          contentType: 'application/json',
+        })
+      }
+      if (scenario === 'location_on_s1_and_s0' && (payload.id === 'env-s1' || payload.id === 'env-s0')) {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_location_unsupported',
+              upstream_reason: 'UNSUPPORTED_REGION',
+              message: 'Location not supported',
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      if (scenario === 'auth_failed_on_s1' && payload.id === 'env-s1') {
+        return sseResponse([JSON.stringify({ code: 'gemini_auth_failed', message: 'Auth rejected (403)' })], {
+          statusCode: 403,
+          contentType: 'application/json',
+        })
+      }
+      if (scenario === 'proxy_403_on_s1' && payload.id === 'env-s1') {
+        return sseResponse([JSON.stringify({ message: '<html>Cloudflare proxy 403</html>' })], {
+          statusCode: 403,
+          contentType: 'application/json',
+        })
+      }
+      if (scenario === 'all_403') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              error: {
+                code: 403,
+                message: 'This service has been disabled in this account for violation of Terms of Service.',
+                status: 'PERMISSION_DENIED',
+                details: [{ reason: 'TOS_VIOLATION' }],
+              },
+            }),
+          ],
+          { statusCode: 403, contentType: 'application/json' },
+        )
+      }
+      return okSse(`healthy-${payload.id}`)
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  // Case A: s1 returns nested Google 403 PERMISSION_DENIED / TOS_VIOLATION -> switches to s0 (200)
+  const resTos = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:tos' })
+  assert.equal(resTos.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
+  assert.ok(switchExcludes.at(-1)?.includes('gemini_env:env-s1'))
+
+  // Case B: s1 returns gemini_account_suspended -> switches to s0 (200)
+  scenario = 'suspended_on_s1'
+  attemptsSeen.length = 0
+  const resSusp = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:susp' })
+  assert.equal(resSusp.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
+
+  // Case C: s1 and s0 both return 403 gemini_location_unsupported -> switches across both to s2 (200)
+  scenario = 'location_on_s1_and_s0'
+  attemptsSeen.length = 0
+  const resLoc = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:loc' })
+  assert.equal(resLoc.account_id, 'env-s2')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0', 'env-s2'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'permanent_ban')
+  assert.deepEqual(switchExcludes.at(-1)?.sort(), ['gemini_env:env-s0', 'gemini_env:env-s1'])
+
+  // Case D: s1 returns gemini_auth_failed -> reports auth_error, switches to s0 (200)
+  scenario = 'auth_failed_on_s1'
+  attemptsSeen.length = 0
+  const resAuth = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:auth' })
+  assert.equal(resAuth.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'auth_error')
+
+  // Case E: s1 returns proxy/Cloudflare 403 -> reports transport, switches to s0 (200)
+  scenario = 'proxy_403_on_s1'
+  attemptsSeen.length = 0
+  const resProxy = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:proxy' })
+  assert.equal(resProxy.account_id, 'env-s0')
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0'])
+  assert.equal(reportedSwitches.at(-1)?.error_class, 'transport')
+
+  // Case F: all 3 accounts fail with 403 -> tries all 3 accounts, only throws 403 when pool exhausted
+  scenario = 'all_403'
+  attemptsSeen.length = 0
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:all403' }),
+    (err) => err?.status === 403 && err?.code === 'gemini_account_ineligible' && err?.attemptCount === 3,
+  )
+  assert.deepEqual(attemptsSeen, ['env-s1', 'env-s0', 'env-s2'])
+})
+
+test('Step 2 guard: closed §4 error dictionary, generic 400/413/422 zero-circuit/zero-failover, retryable/failoverable flags, protocolCapabilities passthrough, and single cache_read releaseLease metering', async (t) => {
+  // 1. Direct error field extraction & mapping parity
+  const extracted = extractCragErrorFields({
+    error: {
+      code: 'acp_builtin_tool_denied',
+      message: 'builtin bash denied',
+      details: { retryable: true, failoverable: false },
+    },
+  })
+  assert.equal(extracted.code, 'acp_builtin_tool_denied')
+  assert.equal(extracted.retryable, true)
+  assert.equal(extracted.failoverable, false)
+
+  for (const valCode of [
+    'unsupported_field',
+    'invalid_messages',
+    'invalid_media',
+    'unsupported_media_type',
+    'prompt_part_too_long',
+    'invalid_system_prompt',
+    'invalid_rules_config',
+  ]) {
+    const m = mapCragWorkerError(400, { code: valCode, message: `bad ${valCode}` })
+    assert.equal(m.status, 400, valCode)
+    assert.equal(m.code, 'gemini_invalid_request', valCode)
+    assert.equal(m.retryable, false, valCode)
+    assert.equal(m.failoverable, false, valCode)
+  }
+
+  // Generic unmapped 400 / 413 / 422 must map to gemini_invalid_request, NEVER gemini_inference_failed
+  const unk400 = mapCragWorkerError(400, { code: 'future_unmapped_400', message: 'unknown 400' })
+  assert.equal(unk400.code, 'gemini_invalid_request')
+  assert.equal(unk400.status, 400)
+  assert.equal(unk400.failoverable, false)
+
+  const unk413 = mapCragWorkerError(413, { code: 'request_size', message: 'payload too large' })
+  assert.equal(unk413.code, 'gemini_invalid_request')
+  assert.equal(unk413.status, 413)
+  assert.equal(unk413.failoverable, false)
+
+  const unk422 = mapCragWorkerError(422, { code: 'future_unmapped_422', message: 'unprocessable' })
+  assert.equal(unk422.code, 'gemini_invalid_request')
+  assert.equal(unk422.status, 400)
+  assert.equal(unk422.failoverable, false)
+
+  const modelsUninit = mapCragWorkerError(502, { code: 'acp_models_uninitialized', message: 'availableModels empty' })
+  assert.equal(modelsUninit.status, 502)
+  assert.equal(modelsUninit.code, 'gemini_inference_invalid_output')
+  assert.equal(modelsUninit.failoverable, true)
+
+  const builtinDenied = mapCragWorkerError(502, { code: 'acp_builtin_tool_denied', message: 'denied' })
+  assert.equal(builtinDenied.status, 502)
+  assert.equal(builtinDenied.code, 'gemini_inference_invalid_output')
+  assert.equal(builtinDenied.failoverable, false)
+
+  // Literal 403 account codes without HTTP/upstream_status 403 still map to 403 (not 502)
+  for (const acc403Code of [
+    'gemini_account_ineligible',
+    'gemini_account_verification_required',
+    'gemini_client_unsupported',
+    'gemini_location_unsupported',
+  ]) {
+    const m403 = mapCragWorkerError(null, { code: acc403Code, message: acc403Code })
+    assert.equal(m403.status, 403, acc403Code)
+    assert.equal(m403.code, acc403Code, acc403Code)
+  }
+
+  // Legacy 0.5.7 429 QUOTA_EXHAUSTED / INSUFFICIENT_G1_CREDITS_BALANCE without explicit retryable defaults to retryable=false, failoverable=true
+  for (const hardReason of ['QUOTA_EXHAUSTED', 'INSUFFICIENT_G1_CREDITS_BALANCE']) {
+    const m429 = mapCragWorkerError(429, {
+      code: 'gemini_quota_exhausted',
+      upstream_reason: hardReason,
+      message: 'exhausted',
+    })
+    assert.equal(m429.status, 429, hardReason)
+    assert.equal(m429.code, 'gemini_quota_exhausted', hardReason)
+    assert.equal(m429.retryable, false, hardReason)
+    assert.equal(m429.failoverable, true, hardReason)
+  }
+
+  // 2. normalizeTargetCapabilities preserves extended protocol_capabilities while validating internal_wire_protocols
+  const normCaps = normalizeTargetCapabilities(['provider_result_v2'], {
+    internal_wire_protocols: ['anthropic', 'gemini', 'bogus_proto'],
+    provider_result_v2: true,
+    per_session_mcp: true,
+    acp_admission_v1: true,
+    error_contract_v2: true,
+    acp_process_per_session_v1: true,
+  })
+  assert.deepEqual(normCaps.protocolCapabilities, {
+    acp_admission_v1: true,
+    error_contract_v2: true,
+    acp_process_per_session_v1: true,
+    internal_wire_protocols: ['anthropic', 'gemini'],
+    provider_result_v2: true,
+    per_session_mcp: true,
+  })
+
+  // 3. Scheduler end-to-end: HTTP & SSE 400/422 zero-circuit/zero-failover, acp_models_uninitialized failover,
+  //    acp_builtin_tool_denied non-failover, 429 retryable:false direct failover, and releaseLease single cache_read count
+  const envs = [makeEnv('env-g1'), makeEnv('env-g2')]
+  const pool = new PoolScheduler()
+  pool.unitCircuit.configure({ failureThreshold: 1, openMs: 30_000 })
+  for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  t.after(() => {
+    for (const env of envs) pool.unitCircuit.reset(`gemini:${env.id}`)
+  })
+
+  const releasedPayloads = []
+  const baseRt = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRt,
+    async releaseLease(leaseId, payload) {
+      releasedPayloads.push(payload)
+      return baseRt.releaseLease(leaseId, payload)
+    },
+  }
+
+  let mode = 'http_unmapped_400'
+  const seenAccounts = []
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    poolScheduler: pool,
+    resolveProxy: () => 'socks5h://u:p@192.0.2.10:1080',
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return envs.find((e) => e.id === payload.id)
+      return {}
+    },
+    callHostStream: async (_op, payload) => {
+      seenAccounts.push(payload.id)
+      if (mode === 'http_unmapped_400') {
+        return sseResponse([JSON.stringify({ code: 'future_unmapped_400', message: 'bad field' })], {
+          statusCode: 400,
+          contentType: 'application/json',
+        })
+      }
+      if (mode === 'sse_unmapped_422') {
+        return sseResponse([
+          `event: error\ndata: ${JSON.stringify({ status: 422, error: { code: 'future_unmapped_422', message: 'bad sse turn' } })}\n\n`,
+        ])
+      }
+      if (mode === 'models_uninit_first' && payload.id === 'env-g1') {
+        return sseResponse([JSON.stringify({ code: 'acp_models_uninitialized', message: 'models empty' })], {
+          statusCode: 502,
+          contentType: 'application/json',
+        })
+      }
+      if (mode === 'builtin_denied') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'acp_builtin_tool_denied',
+              message: 'denied',
+              retryable: true,
+              failoverable: false,
+            }),
+          ],
+          { statusCode: 502, contentType: 'application/json' },
+        )
+      }
+      if (mode === 'hard_429_first' && payload.id === 'env-g1') {
+        return sseResponse(
+          [
+            JSON.stringify({
+              code: 'gemini_quota_exhausted',
+              upstream_reason: 'QUOTA_EXHAUSTED',
+              retryable: false,
+              failoverable: true,
+              message: 'quota exhausted',
+            }),
+          ],
+          { statusCode: 429, contentType: 'application/json' },
+        )
+      }
+      return sseResponse([
+        `data: ${JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: `ok-${payload.id}` }] }, finishReason: 'STOP' }],
+        })}\n\n`,
+        `event: kin_provider_result\ndata: ${JSON.stringify({
+          conversation_id: 'cs_0123456789abcdef01234567',
+          visible_output: true,
+          provider_complete: true,
+          finish_reason: 'STOP',
+          usage: {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_input_tokens: 1000,
+            cache_creation_input_tokens: 20,
+            thinking_tokens: 10,
+          },
+        })}\n\n`,
+      ])
+    },
+    getRoutingConfig: () => ({ gemini: DEFAULT_GEMINI_ROUTING }),
+  })
+
+  // (a) Unmapped HTTP 400 -> gemini_invalid_request, 0 failovers, 0 circuit failures
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:u400' }),
+    (err) => err?.code === 'gemini_invalid_request' && err?.status === 400,
+  )
+  assert.deepEqual(seenAccounts, ['env-g1'])
+  assert.equal(pool.unitCircuit.inspect('gemini:env-g1').ok, true)
+
+  // (b) Unmapped mid-stream SSE 422 -> gemini_invalid_request, 0 failovers, 0 circuit failures
+  mode = 'sse_unmapped_422'
+  seenAccounts.length = 0
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:u422' }),
+    (err) => err?.code === 'gemini_invalid_request' && err?.status === 400,
+  )
+  assert.deepEqual(seenAccounts, ['env-g1'])
+  assert.equal(pool.unitCircuit.inspect('gemini:env-g1').ok, true)
+
+  // (c) acp_models_uninitialized -> fails over from env-g1 to env-g2; releaseLease counts cache_read ONCE (100+50+1000+20+10 = 1180, NOT 2180!)
+  mode = 'models_uninit_first'
+  seenAccounts.length = 0
+  releasedPayloads.length = 0
+  const okAfterUninit = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:uninit' })
+  assert.equal(okAfterUninit.account_id, 'env-g2')
+  assert.deepEqual(seenAccounts, ['env-g1', 'env-g2'])
+  const okRelease = releasedPayloads.find((p) => p.outcome === 'ok')
+  assert.equal(okRelease?.tokens_used, 1180, 'cache_read_input_tokens must be counted once in tokens_used')
+
+  // (d) acp_builtin_tool_denied (failoverable: false) -> stops on env-g1 without failover or circuit trip
+  mode = 'builtin_denied'
+  seenAccounts.length = 0
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:denied' }),
+    (err) => err?.code === 'gemini_inference_invalid_output' && err?.status === 502,
+  )
+  assert.deepEqual(seenAccounts, ['env-g1'])
+  assert.equal(pool.unitCircuit.inspect('gemini:env-g1').ok, true)
+
+  // (e) 429 QUOTA_EXHAUSTED (retryable: false, failoverable: true) -> skips same-account retry and switches straight to env-g2
+  mode = 'hard_429_first'
+  seenAccounts.length = 0
+  const okAfter429 = await scheduler.complete({ model: 'gemini-4-neon-high', text: 'hi', stickyKey: 'k:hard429' })
+  assert.equal(okAfter429.account_id, 'env-g2')
+  assert.deepEqual(
+    seenAccounts,
+    ['env-g1', 'env-g2'],
+    'retryable:false 429 must switch directly without same-account retry',
+  )
+})

@@ -2,16 +2,19 @@ import {
   Activity,
   Archive,
   BellRing,
+  Bot,
   Fingerprint,
   Gauge,
   Info,
   Layers,
-  ListChecks,
   Magnet,
   Network,
   PackageCheck,
+  Sparkles,
   RadioTower,
   ScrollText,
+  ShieldCheck,
+  Wrench,
   type LucideIcon,
 } from 'lucide-react'
 
@@ -19,9 +22,11 @@ export const SETTINGS_TABS = [
   ['sticky', '粘性'],
   ['pool', '账号池'],
   ['quota', '配额'],
-  ['logs', '日志'],
+  ['openai', 'OpenAI'],
+  ['gemini-config', 'Gemini'],
+  ['logs', '日志保留'],
   ['protocol', '协议'],
-  ['whitelist', '白名单'],
+  ['redaction', '脱敏'],
   ['init', '初装'],
   ['health', '探测'],
   ['notify', '通知'],
@@ -29,13 +34,14 @@ export const SETTINGS_TABS = [
   ['socks5', 'SOCKS5'],
   ['backup', '备份'],
   ['about', '关于'],
+  ['gemini', 'Gemini 维护'],
 ] as const
 
 export type SettingsTabId = (typeof SETTINGS_TABS)[number][0]
 
 /**
  * 设置页左侧分组导航。id 必须来自 SETTINGS_TABS（类型层面约束），
- * 分组只改呈现顺序，不改路由与合法 tab 集合。
+ * 分组只改呈现顺序，不改路由与合法 tab 集合。每个 tab 只出现一次。
  */
 export const SETTINGS_NAV_GROUPS: {
   label: string
@@ -47,13 +53,15 @@ export const SETTINGS_NAV_GROUPS: {
       { id: 'sticky', icon: Magnet },
       { id: 'pool', icon: Layers },
       { id: 'quota', icon: Gauge },
+      { id: 'openai', icon: Bot },
+      { id: 'gemini-config', icon: Sparkles },
     ],
   },
   {
     label: '协议',
     items: [
       { id: 'protocol', icon: Fingerprint },
-      { id: 'whitelist', icon: ListChecks },
+      { id: 'redaction', icon: ShieldCheck },
     ],
   },
   {
@@ -72,6 +80,7 @@ export const SETTINGS_NAV_GROUPS: {
       { id: 'logs', icon: ScrollText },
       { id: 'backup', icon: Archive },
       { id: 'about', icon: Info },
+      { id: 'gemini', icon: Wrench },
     ],
   },
 ]
@@ -86,3 +95,7 @@ export function settingsTabId(tab: string | undefined): SettingsTabId {
     ? (tab as SettingsTabId)
     : 'sticky'
 }
+
+export const SETTINGS_NAV_ITEMS = SETTINGS_NAV_GROUPS.flatMap(
+  (group) => group.items
+)

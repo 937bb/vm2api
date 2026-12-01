@@ -5,6 +5,8 @@
  * Unofficial agent block is CRS_AGENT_EXPANSION (not the official SWE prompt).
  */
 import { createRequire } from 'node:module'
+import { validTimezone } from '../core/timezone.mjs'
+import { DEFAULT_SLOT_HOME, slotHome } from '../vm/slot-identity.mjs'
 
 const require = createRequire(import.meta.url)
 const FIXTURE = require('./official-cc-system-2.1.241.json')
@@ -12,8 +14,17 @@ const FIXTURE = require('./official-cc-system-2.1.241.json')
 export const CRS_OFFICIAL_AGENT_IDENTITY = FIXTURE.identity
 export const CRS_OFFICIAL_AGENT_PROMPT = FIXTURE.agent_prompt
 export const CRS_OFFICIAL_CONTINUATION = FIXTURE.continuation
-export const OFFICIAL_SLOT_CWD = '/home/kincli'
+export const OFFICIAL_SLOT_CWD = DEFAULT_SLOT_HOME
 export const MAX_INBOUND_CWD_LEN = 512
+
+export function officialSlotCwd(vm = null) {
+  return vm ? slotHome(vm) : OFFICIAL_SLOT_CWD
+}
+
+/** Official 2.1.296 `DXt`. Must be its own system block for cli-node `mpo` to lift it. */
+export const CRS_REPORTING_OUTCOMES = `# Reporting outcomes
+
+Report what actually happened, not what you intended. When you say something is done, sent, saved, fixed, or verified, that claim must rest on a result you observed in this session — tool output, the file as it now reads, the page as it now loads — not on what the step should have produced. If you did not check, say you did not check. If any step failed, was skipped, or came back different from what you expected, say so in the first sentence of your report, before anything else, even when the rest of the work succeeded. Never quietly work around a failure in a way that makes it look resolved; a problem the user can see is recoverable, one your summary hides is not. When you stop before the task is complete, your first line says so plainly and names what is left. Do not describe partial work as done, and do not let a summary read as more certain than the evidence behind it.`
 
 /** KIN unofficial rewrite agent. Structure matches 2.1.241 block 3; wording is original. */
 export const CRS_AGENT_EXPANSION = `
@@ -135,8 +146,8 @@ export function parseInboundEnvFacts(texts = []) {
       facts.locale = sanitizeEnvToken(firstEnvField(loc?.[1] || ''), 64)
     }
     if (!facts.timezone) {
-      const tz = text.match(/\bTimezone:\s*([^\n]+)/i)
-      facts.timezone = sanitizeEnvToken(firstEnvField(tz?.[1] || ''), 64)
+      const tz = text.match(/(?:^|\n)\s*-?\s*(?:Timezone|Time zone|TZ)\s*[:=]\s*([^\n]+)/i)
+      facts.timezone = validTimezone(firstEnvField(tz?.[1] || ''))
     }
     if (!facts.osVersion) {
       const os = text.match(/(?:^|\n)\s*-?\s*OS Version:\s*([^\n]+)/i)
@@ -153,6 +164,7 @@ export function parseInboundEnvFacts(texts = []) {
 
 export function displayNameForModel(modelId = '') {
   const id = String(modelId || '').split('[')[0]
+  if (/fable-5[-.]2/i.test(id)) return 'Fable 5.2'
   if (/fable-5[-.]1/i.test(id)) return 'Fable 5.1'
   if (/fable-5/i.test(id)) return 'Fable 5'
   if (/opus-5(?:[-.]5)(?=-|$)/i.test(id)) return 'Opus 5.5'
@@ -253,9 +265,7 @@ export function buildOverwriteEnvironmentSection({
   const shellLine = `\n - Shell: ${sanitizeEnvToken(shell) || 'unknown'}`
   const osLine = resolvedOs
     ? `\n - OS Version: ${resolvedOs}${loc}${tz}`
-    : loc || tz
-      ? `\n - OS Version:${loc}${tz}`
-      : ''
+    : `${loc ? `\n - Locale: ${locValue}` : ''}${tz ? `\n - Timezone: ${tzValue}` : ''}`
   return `# Environment
 You have been invoked in the following environment: 
 ${cwdLine}${gitLine}${platformLine}${shellLine}${osLine}
@@ -299,8 +309,8 @@ export function buildOfficialEnvironmentSection(env = {}, { sourceTexts = [], co
   return `${envBlock}\n\n${OFFICIAL_CONTEXT_MANAGEMENT}`
 }
 
-export function buildOfficialContinuationText(env = {}, sourceTexts = [], { overwrite = false } = {}) {
-  const cwd = sanitizeInboundCwd(env.cwd)
+export function buildOfficialContinuationText(env = {}, sourceTexts = [], { overwrite = false, vm = null } = {}) {
+  const cwd = sanitizeInboundCwd(env.cwd) || (vm ? slotHome(vm) : '')
   let body = String(CRS_OFFICIAL_CONTINUATION || '')
   const slug = officialProjectSlug(cwd)
   if (cwd && slug) {

@@ -1,7 +1,9 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { ApiKeyItem } from '@/types/panel-keys'
+import { ArrowRight, Network } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
@@ -23,12 +25,17 @@ import { PageHeader } from '@/components/page-header'
 import { TableSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
+import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
+import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
+import { usersQueryOptions } from '@/features/users/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import {
   keyExpiryText,
   keyIsDead,
+  keyModelsText,
   keyQuotaLabel,
   keyQuotaPct,
   keyStatusTone,
@@ -38,23 +45,42 @@ import {
 import { KeyLimitsDialog } from './key-limits-dialog'
 import { keyLimitsPayload, type KeyLimitsDraft } from './key-payload'
 import { KeyRevealDialog, type RevealedKey } from './key-reveal-dialog'
-import { KeyStatsDialog } from './key-stats-dialog'
-import { VmPoolsCard, vmPoolsQueryOptions } from './vm-pools-card'
+
+// 统计弹窗带 recharts（约 100 KB gzip），只在点开时加载。
+const KeyStatsDialog = lazy(() =>
+  import('./key-stats-dialog').then((m) => ({ default: m.KeyStatsDialog }))
+)
 
 export function KeysPage() {
   const qc = useQueryClient()
   const q = useQuery(apiKeysQueryOptions())
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
-  const pools = useQuery({ ...vmPoolsQueryOptions(), enabled: isAdmin })
+  const pools = useQuery({ ...schedulerPoolsQueryOptions(), enabled: isAdmin })
   const vms = useQuery(vmsListQueryOptions())
   const vmItems = vms.data?.items || []
   const [createOpen, setCreateOpen] = useState(false)
   const [editId, setEditId] = useState('')
   const [statsId, setStatsId] = useState('')
+  // 首次打开后保持挂载，关闭动画照常播放。
+  const [statsOpened, setStatsOpened] = useState(false)
+  if (statsId && !statsOpened) setStatsOpened(true)
   const [rotateId, setRotateId] = useState('')
   const [revealed, setRevealed] = useState<RevealedKey | null>(null)
   const [delId, setDelId] = useState('')
+  const dialogOpen = createOpen || !!editId
+  const channels = useQuery({
+    ...apiEndpointsQueryOptions(),
+    enabled: isAdmin && dialogOpen,
+  })
+  const users = useQuery({
+    ...usersQueryOptions(),
+    enabled: isAdmin && dialogOpen,
+  })
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: isAdmin && dialogOpen,
+  })
   const keys = q.data?.keys || []
   const editing = keys.find((k) => k.id === editId) || null
   const rotating = keys.find((k) => k.id === rotateId) || null
@@ -63,7 +89,7 @@ export function KeysPage() {
 
   const create = useMutation({
     mutationFn: (draft: KeyLimitsDraft) => {
-      const body = keyLimitsPayload(draft, 'create')
+      const body = keyLimitsPayload(draft, 'create', { isAdmin })
       return api<unknown>('/api/panel/api-keys', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -86,10 +112,10 @@ export function KeysPage() {
     mutationFn: ({ id, draft }: { id: string; draft: KeyLimitsDraft }) =>
       api(`/api/panel/api-keys/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        body: JSON.stringify(keyLimitsPayload(draft, 'edit')),
+        body: JSON.stringify(keyLimitsPayload(draft, 'edit', { isAdmin })),
       }),
     onSuccess: async () => {
-      toast.success('并发已更新')
+      toast.success('密钥已更新')
       setEditId('')
       await refresh()
     },
@@ -196,9 +222,36 @@ export function KeysPage() {
   return (
     <PageHeader
       title={VIEW_TITLES.keys}
+      description='发给客户端的 sk-vm- 密钥。请求走这张密钥，不要把主控密钥写进环境变量。'
       extra={<Button onClick={() => setCreateOpen(true)}>生成</Button>}
     >
-      {isAdmin ? <VmPoolsCard vms={vmItems} /> : null}
+      {isAdmin ? (
+        <div className='mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card/70 px-4 py-3'>
+          <div className='flex items-start gap-2.5'>
+            <Network
+              className='mt-0.5 size-4 shrink-0 text-primary'
+              aria-hidden
+            />
+            <div>
+              <div className='text-sm font-medium'>
+                分组池管理已迁移至独立工作台
+                {pools.data ? `（当前 ${pools.data.length} 个分组池）` : ''}
+              </div>
+              <p className='text-xs text-muted-foreground'>
+                支持 Anthropic / OpenAI / Google / API
+                全平台建池、权重等级编排、双级粘性与 Anthropic System Prompt
+                隔离。在下方创建或编辑密钥可直接绑定默认池与允许池列表。
+              </p>
+            </div>
+          </div>
+          <Button asChild size='sm' variant='outline'>
+            <Link to='/pools'>
+              前往分组池
+              <ArrowRight className='size-3.5' />
+            </Link>
+          </Button>
+        </div>
+      ) : null}
       <QueryGate
         loading={q.isLoading}
         error={q.error}
@@ -260,7 +313,14 @@ export function KeysPage() {
         onOpenChange={setCreateOpen}
         pending={create.isPending}
         vms={vmItems}
-        pools={isAdmin ? pools.data?.pools || [] : undefined}
+        vmsReady={vms.isSuccess && !vms.isFetching}
+        vmsError={vms.isError}
+        pools={isAdmin ? pools.data || [] : undefined}
+        channels={isAdmin ? channels.data?.items || [] : undefined}
+        channelsLoading={channels.isPending}
+        channelsError={channels.isError}
+        users={isAdmin ? users.data?.items || [] : undefined}
+        geminiEnvs={isAdmin ? gemini.data?.environments || [] : undefined}
         onSubmit={(draft) => create.mutate(draft)}
       />
       <KeyLimitsDialog
@@ -271,7 +331,14 @@ export function KeysPage() {
         }}
         initial={editing}
         vms={vmItems}
-        pools={isAdmin ? pools.data?.pools || [] : undefined}
+        vmsReady={vms.isSuccess && !vms.isFetching}
+        vmsError={vms.isError}
+        pools={isAdmin ? pools.data || [] : undefined}
+        channels={isAdmin ? channels.data?.items || [] : undefined}
+        channelsLoading={channels.isPending}
+        channelsError={channels.isError}
+        users={isAdmin ? users.data?.items || [] : undefined}
+        geminiEnvs={isAdmin ? gemini.data?.environments || [] : undefined}
         pending={edit.isPending}
         onSubmit={(draft) => {
           if (!editId) return
@@ -279,13 +346,17 @@ export function KeysPage() {
         }}
       />
       <KeyRevealDialog value={revealed} onClose={() => setRevealed(null)} />
-      <KeyStatsDialog
-        item={keys.find((k) => k.id === statsId) || null}
-        vms={vmItems}
-        onOpenChange={(open) => {
-          if (!open) setStatsId('')
-        }}
-      />
+      {statsOpened ? (
+        <Suspense fallback={null}>
+          <KeyStatsDialog
+            item={keys.find((k) => k.id === statsId) || null}
+            vms={vmItems}
+            onOpenChange={(open) => {
+              if (!open) setStatsId('')
+            }}
+          />
+        </Suspense>
+      ) : null}
       <ConfirmDialog
         open={!!rotateId}
         onOpenChange={() => setRotateId('')}
@@ -355,6 +426,7 @@ function KeyRow({
   const pct = keyQuotaPct(item)
   const conc = Number(item.max_concurrency || 0)
   const rpm = Number(item.rpm || 0)
+  const models = keyModelsText(item)
   return (
     <TableRow className={cn(keyIsDead(item) && 'bg-destructive/10')}>
       <TableCell>
@@ -400,7 +472,13 @@ function KeyRow({
           )}
         </div>
       </TableCell>
-      <TableCell>{item.category === 'api' ? 'API' : 'OAuth'}</TableCell>
+      <TableCell>
+        {item.category === 'api'
+          ? 'API'
+          : item.category === 'all'
+            ? '全部'
+            : 'OAuth'}
+      </TableCell>
       <TableCell>
         <StatusMark tone={keyStatusTone(item)} />
       </TableCell>
@@ -410,6 +488,12 @@ function KeyRow({
       </TableCell>
       <TableCell className='text-xs'>
         {conc ? `${conc} 并发` : '并发不限'} · {rpm ? `RPM ${rpm}` : 'RPM 不限'}
+        <div
+          className={cn(!models.title && 'text-muted-foreground')}
+          title={models.title}
+        >
+          {models.text}
+        </div>
       </TableCell>
       <TableCell
         className={cn('text-xs', expiry.expired && 'text-destructive')}
@@ -443,10 +527,24 @@ function KeyRow({
 }
 
 function scopeText(item: ApiKeyItem): string {
-  if (item.vm_pool_id) return `账号池 · ${item.vm_pool_name || item.vm_pool_id}`
+  const defaultPool = item.default_pool_id || item.vm_pool_id
+  const allowedCount = (item.allowed_pool_ids || []).length
+  if (item.pool_binding_mode === 'strict_pool' || defaultPool) {
+    const label =
+      item.default_pool_name || item.vm_pool_name || defaultPool || '未指定'
+    const extra = allowedCount > 1 ? ` +${allowedCount - 1} 池` : ''
+    const modeTag =
+      item.pool_binding_mode === 'strict_pool' ? '严格分组池' : '分组池'
+    return `${modeTag} · ${label}${extra}`
+  }
+  if (item.group_type === 'gemini') return 'Gemini · CRAGAnti'
+  const count = item.allowed_vms?.length || 0
+  const unpinnedMulti =
+    count === 0 &&
+    (item.category === 'all' || item.permission_tier === 'tenant')
   if (item.group_type === 'anthropic')
-    return `Anthropic · ${item.allowed_vms?.length || 0} 台`
+    return unpinnedMulti ? 'Anthropic' : `Anthropic · ${count} 台`
   if (item.group_type === 'openai')
-    return `OpenAI · ${item.allowed_vms?.length || 0} 台`
+    return unpinnedMulti ? 'OpenAI' : `OpenAI · ${count} 台`
   return '全局'
 }

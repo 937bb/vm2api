@@ -1,18 +1,25 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { VIEW_TITLES } from '@/config/nav'
-import type { Vm } from '@/types/panel-vm'
+import type { CragLicenseStatus, Vm } from '@/types/panel-vm'
+import {
+  CheckCircle2,
+  Download,
+  KeyRound,
+  Loader2,
+  Power,
+  RefreshCw,
+  Terminal,
+  TriangleAlert,
+  X,
+} from 'lucide-react'
 import { toast } from 'sonner'
-import { fmtBytes } from '@/lib/format'
+import { isApiError } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Checkbox } from '@/components/ui/checkbox'
-import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import {
   Select,
   SelectContent,
@@ -20,907 +27,1105 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { EmptyState } from '@/components/empty-state'
 import { PageHeader } from '@/components/page-header'
-import { CardGridSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
+import { meQueryOptions } from '@/features/auth/queries'
+import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { dashboardQueryOptions } from '@/features/overview/queries'
-import { dataplaneLabel } from '@/features/vm/dataplane-contract'
+import { maintenanceQueryOptions } from '@/features/settings/gemini-maintenance'
 import {
-  inferenceEngineLabel,
-  normalizeInferenceEngine,
-} from '@/features/vm/engine-contract'
+  CragRuntimeCounts,
+  CragRuntimeDetail,
+} from '@/features/vm/crag-runtime-counts'
+import { cragHostStatusQueryOptions } from '@/features/vm/queries'
+import { CragGeminiKernelRow } from './craggemini-row'
+import { KernelLicenseDialog } from './license-dialog'
 import {
-  installReleaseKernel,
-  makeWrapSample,
-  promoteWrapSample,
-  setKernelDataplane,
-  syncWrapSample,
-  uploadCragKernelBinary,
-  uploadKernelBinary,
-  wrapSampleQueryOptions,
-  type WrapKernelPayload,
-  type WrapSyncReport,
-} from '@/features/wrap/queries'
+  installKernelTargets,
+  cancelKernelInstall,
+  kernelCatalogQueryOptions,
+  kernelVersionsQueryOptions,
+  pullKernelRelease,
+  updateCragTargets,
+  type KernelId,
+  type KernelInstallItem,
+  type KernelTarget,
+} from './queries'
 
-const MAX_KERNEL_UPLOAD_BYTES = 32 * 1024 * 1024
-
-function sampleDirLabel(dir?: string) {
-  if (!dir) return 'share/wrap-cli'
-  const parts = dir.replace(/\\/g, '/').split('/')
-  const i = parts.lastIndexOf('share')
-  if (i >= 0) return parts.slice(i).join('/')
-  return parts.slice(-2).join('/')
+const KERNEL_NAMES = { 'cli-node': 'cli-node', crag: 'CRAG' } as const
+const LICENSE_LABELS: Record<CragLicenseStatus['status'], string> = {
+  valid: '授权有效',
+  unlicensed: '未授权',
+  expired: '已到期',
+  not_yet_valid: '尚未生效',
+  invalid: '授权无效',
+  unconfigured: '未配置',
 }
 
-function kernelPathLabel(p?: string) {
-  if (!p) return '—'
-  const parts = p.replace(/\\/g, '/').split('/')
-  const i = Math.max(
-    parts.lastIndexOf('bin'),
-    parts.lastIndexOf('wrap-cli'),
-    parts.lastIndexOf('crag')
-  )
-  if (i >= 0) return parts.slice(i).join('/')
-  return parts.slice(-2).join('/')
+const VM_STATUS: Record<string, string> = {
+  running: '运行中',
+  stopped: '已停用',
+  created: '未启动',
+  unknown: '未知',
+  error: '异常',
 }
 
-function osOf(vm: Vm) {
-  const runtime = vm.runtime && typeof vm.runtime === 'object' ? vm.runtime : {}
-  const os = String(runtime.os || runtime.image || vm.kernel || '').trim()
-  return os || '—'
-}
-
-function engineOf(vm: Vm) {
-  return vm.resolved_inference_engine || vm.inference_engine || 'auto'
-}
-
-function selectedDataplane(
-  value: string | null | undefined
-): 'wrap' | 'cc' | 'crag' {
-  return value === 'cc' || value === 'crag' ? value : 'wrap'
-}
-
-function dataplaneOf(vm: Vm): 'wrap' | 'cc' | 'crag' | '—' {
-  if (isCodexVm(vm)) return '—'
-  return selectedDataplane(vm.resolved_dataplane)
-}
-
-function DataplaneOption({
-  value,
-  title,
-  desc,
-  current,
-  disabled,
-  children,
-}: {
-  value: 'wrap' | 'cc' | 'crag'
-  title: string
-  desc: string
-  current: boolean
-  disabled?: boolean
-  children?: ReactNode
-}) {
-  return (
-    <div
-      className={cn(
-        'rounded-lg border border-border/60 transition-colors',
-        current && 'border-primary/50 bg-primary/5',
-        disabled && 'opacity-60'
-      )}
-    >
-      <Label
-        className={cn(
-          'flex items-start gap-3 p-4 font-normal',
-          disabled ? 'cursor-not-allowed' : 'cursor-pointer'
-        )}
-      >
-        <RadioGroupItem value={value} className='mt-0.5' disabled={disabled} />
-        <span className='min-w-0 flex-1 space-y-2'>
-          <span className='flex items-center justify-between gap-2'>
-            <span className='text-sm leading-none font-medium'>{title}</span>
-            {current ? (
-              <span className='text-xs text-muted-foreground'>当前</span>
-            ) : null}
-          </span>
-          <span className='block text-xs leading-snug text-muted-foreground'>
-            {desc}
-          </span>
-        </span>
-      </Label>
-      <div className='space-y-3 px-4 pb-4'>{children}</div>
-    </div>
-  )
-}
-
-type HopJob = {
-  phase: 'download' | 'slots' | 'done'
-  done: number
+type InstallProgress = {
   total: number
-  current: string
-  failed: string[]
+  completed: number
+  activeId: string | null
+  results: Record<string, KernelInstallItem>
 }
 
-function hopProgressValue(job: HopJob) {
-  if (job.phase === 'download') return 8
-  if (!job.total) return 0
-  return Math.round((job.done / job.total) * 100)
-}
-
-function slotSyncFailed(report: WrapSyncReport, id: string) {
-  const item = report.items?.find((row) => row.id === id) || report.items?.[0]
-  if (!item) return report.ok === false
-  if (item.ok === false) return true
-  return item.kernel?.ok === false
-}
-
-function HopProgress({ job }: { job: HopJob }) {
-  const label =
-    job.phase === 'download'
-      ? '拉取 GitHub wrap kernel、cli-node、cc-node 和 crag kernel'
-      : job.phase === 'done'
-        ? job.failed.length
-          ? `内核重装结束，失败 ${job.failed.length}`
-          : `最新内核已重装 ${job.done}/${job.total}`
-        : `正在按当前数据面换 ${job.current || '槽'} 的内核`
-  return (
-    <div className='space-y-1.5'>
-      <div className='flex items-center justify-between gap-3 text-xs text-muted-foreground'>
-        <span>{label}</span>
-        <span>
-          {job.phase === 'download' ? '下载中' : `${job.done}/${job.total}`}
-        </span>
-      </div>
-      <Progress
-        value={hopProgressValue(job)}
-        className='h-2'
-        indicatorClassName={job.phase === 'done' ? undefined : 'animate-pulse'}
-      />
-      {job.failed.length ? (
-        <p className='text-xs text-destructive'>
-          失败：{job.failed.join('、')}
-        </p>
-      ) : null}
-    </div>
-  )
-}
-
-function Flag({ ok, label }: { ok?: boolean; label: string }) {
-  return (
-    <div className='flex items-center justify-between gap-2 text-sm'>
-      <span className='text-muted-foreground'>{label}</span>
-      <span className={ok ? 'text-foreground' : 'text-destructive'}>
-        {ok ? '有' : '缺'}
-      </span>
-    </div>
-  )
-}
-
-function KernelPayload({
-  payload,
-  kind = 'kernel',
-}: {
-  payload?: WrapKernelPayload | null
-  kind?: 'kernel' | 'cli'
-}) {
-  const label =
-    payload?.source === 'configured'
-      ? '仓内最新 kernel'
-      : payload?.source === 'sample'
-        ? kind === 'cli'
-          ? '仓内 CLI'
-          : '母样本 kernel'
-        : kind === 'cli'
-          ? '未找到 CLI'
-          : '未找到 kernel'
-  return (
-    <div className='space-y-2 text-sm'>
-      <div className='flex items-center justify-between gap-2'>
-        <span className='text-muted-foreground'>来源</span>
-        <span className='font-medium'>{label}</span>
-      </div>
-      <div className='flex items-center justify-between gap-2'>
-        <span className='text-muted-foreground'>文件</span>
-        <code className='text-xs'>{kernelPathLabel(payload?.path)}</code>
-      </div>
-      <div className='flex items-center justify-between gap-2'>
-        <span className='text-muted-foreground'>大小</span>
-        <span className='font-mono text-xs'>
-          {payload?.size ? fmtBytes(payload.size) : '—'}
-        </span>
-      </div>
-      <div className='flex items-center justify-between gap-2'>
-        <span className='text-muted-foreground'>mtime</span>
-        <span className='font-mono text-xs'>{payload?.mtime || '—'}</span>
-      </div>
-    </div>
-  )
-}
+/**
+ * `crag-update` swaps the payload on slots that already run CRAG; `install`
+ * is the ordinary path that can also switch a slot's kernel type.
+ */
+type InstallMode = 'install' | 'crag-update'
+type ConfirmState = { targets: KernelTarget[]; mode: InstallMode }
 
 export function WrapSamplePage() {
   const qc = useQueryClient()
-  const sample = useQuery(wrapSampleQueryOptions())
-  const dash = useQuery(dashboardQueryOptions())
-  const vms: Vm[] = dash.data?.vms || []
-  const [restart, setRestart] = useState(true)
-  const [selected, setSelected] = useState<string[]>([])
-  const [pendingDataplane, setPendingDataplane] = useState<
-    'wrap' | 'cc' | 'crag' | null
-  >(null)
-  const [promoteId, setPromoteId] = useState<string | null>(null)
-  const [makeOpen, setMakeOpen] = useState(false)
-  const [glibcVm, setGlibcVm] = useState('')
-  const [uploadFile, setUploadFile] = useState<File | null>(null)
-  const [releaseOpen, setReleaseOpen] = useState(false)
-  const [hopOpen, setHopOpen] = useState(false)
-  const [hopIds, setHopIds] = useState<string[]>([])
-  const [pullLatest, setPullLatest] = useState(true)
-  const [hopJob, setHopJob] = useState<HopJob | null>(null)
-  const [hopBusy, setHopBusy] = useState(false)
-  const hopToken = useRef(0)
-  const fileRef = useRef<HTMLInputElement>(null)
-
-  const rustVms = useMemo(
-    () => vms.filter((vm) => engineOf(vm) === 'rust'),
-    [vms]
+  const catalog = useQuery(kernelCatalogQueryOptions())
+  const dashboard = useQuery(dashboardQueryOptions())
+  const me = useQuery(meQueryOptions())
+  const canEdit = me.data?.role === 'admin'
+  const cragHost = useQuery({
+    ...cragHostStatusQueryOptions(),
+    enabled: canEdit,
+    refetchInterval: canEdit ? 10_000 : false,
+  })
+  const cragStatus = canEdit && !cragHost.isError ? cragHost.data : undefined
+  const [versionMenuOpened, setVersionMenuOpened] = useState(false)
+  const versions = useQuery({
+    ...kernelVersionsQueryOptions(),
+    enabled: canEdit && versionMenuOpened,
+  })
+  const [selectedTags, setSelectedTags] = useState<Record<KernelId, string>>({
+    'cli-node': 'latest',
+    crag: 'latest',
+  })
+  const [drafts, setDrafts] = useState<Record<string, KernelId>>({})
+  const [confirm, setConfirm] = useState<ConfirmState | null>(null)
+  const [licenseVm, setLicenseVm] = useState<Vm | null>(null)
+  const [installing, setInstalling] = useState(false)
+  const [job, setJob] = useState<InstallProgress | null>(null)
+  const [pullError, setPullError] = useState<{
+    kernel: KernelId
+    message: string
+  } | null>(null)
+  const rows = useMemo<{ vm: Vm; kernel: KernelId }[]>(
+    () =>
+      (dashboard.data?.vms || [])
+        .filter((vm) => !isCodexVm(vm))
+        .map((vm) => ({
+          vm,
+          kernel:
+            drafts[vm.id] ??
+            (vm.resolved_dataplane === 'crag' ? 'crag' : 'cli-node'),
+        })),
+    [dashboard.data?.vms, drafts]
   )
-  const reinstallIds = selected.length ? selected : vms.map((vm) => vm.id)
+  const vmById = useMemo(
+    () => new Map(rows.map(({ vm }) => [vm.id, vm])),
+    [rows]
+  )
+  const cragProduct = catalog.data?.kernels.find(
+    (product) => product.id === 'crag'
+  )
+  const cragOptions = cragProduct?.release_options
 
-  const invalidate = async () => {
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: wrapSampleQueryOptions().queryKey }),
-      qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    ])
+  function cragReleaseLabel(tag?: string) {
+    if (!tag) return tag
+    const named = cragOptions?.find((option) => option.tag === tag)?.label
+    // A payload tag carries a date before its version, so read the version out
+    // of the `-crag-` segment rather than letting the date match first.
+    const pinned = /-crag-(\d+\.\d+\.\d+)(?:-|$)/.exec(tag)?.[1]
+    const version = /(?:^|-)(\d+\.\d+\.\d+)(?:-|$)/.exec(named || tag)?.[1]
+    return pinned || version || named || tag
   }
 
-  const openHop = (ids: string[], pull: boolean) => {
-    setHopIds(ids)
-    setPullLatest(pull)
-    setHopOpen(true)
+  const pull = useMutation({
+    mutationFn: pullKernelRelease,
+    onMutate: () => setPullError(null),
+    onSuccess: async (data, { kernel }) => {
+      await qc.invalidateQueries({
+        queryKey: kernelCatalogQueryOptions().queryKey,
+      })
+      toast.success(
+        `${KERNEL_NAMES[kernel]} ${data.release?.tag || ''} 安装包已下载`
+      )
+    },
+    onError: (error: Error, { kernel }) => {
+      const message =
+        isApiError(error) && error.code === 'crag_v2_asset_missing'
+          ? '发布源尚无 CRAG 授权包，现有版本未改动。'
+          : error.message
+      setPullError({ kernel, message })
+    },
+  })
+  const busy = installing || pull.isPending
+  const eligible = rows.filter(({ vm }) => vm.node_platform !== 'darwin')
+  const allTargets = eligible.map(({ vm, kernel }) => ({ id: vm.id, kernel }))
+  function slotTargets(kernel: KernelId) {
+    return eligible.map(({ vm }) => ({ id: vm.id, kernel }))
   }
+  const failedCount = job
+    ? Object.values(job.results).filter((item) => !item.ok).length
+    : 0
+  const succeededCount = job
+    ? Object.values(job.results).filter((item) => item.ok).length
+    : 0
+  const installUnconfirmed = Object.values(job?.results || {}).some(
+    (item) => item.code === 'kernel_install_unconfirmed'
+  )
+  const confirmTargets = confirm?.targets
+  const confirmedCrag = confirmTargets?.find(
+    (target) => target.kernel === 'crag'
+  )
+  const confirmedCragTag =
+    confirmedCrag?.payload_tag ?? confirmedCrag?.expected_tag
+  const confirmedCragLabel = cragReleaseLabel(confirmedCragTag)
+  const confirmedMigration = confirmTargets?.some(
+    (target) => target.reissue === true
+  )
 
-  const runHop = async (ids: string[], pull: boolean) => {
-    if (!ids.length || hopBusy) return
-    const token = hopToken.current + 1
-    hopToken.current = token
-    const alive = () => hopToken.current === token
-    setHopBusy(true)
-    setHopJob({
-      phase: pull ? 'download' : 'slots',
-      done: 0,
-      total: ids.length,
-      current: ids[0] || '',
-      failed: [],
-    })
-    const failed: string[] = []
-    try {
-      if (pull) {
-        await installReleaseKernel({ ids: [], restart: false })
-        if (!alive()) return
+  function requestInstall(targets: KernelTarget[]) {
+    if (!canEdit || busy || !targets.length) return
+    const missingPackage = targets.find(
+      (target) =>
+        !catalog.data?.kernels.some((p) => p.id === target.kernel && p.ready)
+    )
+    if (missingPackage) {
+      toast.error(`请先下载 ${KERNEL_NAMES[missingPackage.kernel]} 安装包`)
+      return
+    }
+    const products = new Map(
+      catalog.data?.kernels.map((product) => [product.id, product])
+    )
+    const pending = targets.find(
+      ({ kernel }) =>
+        selectedTags[kernel] !== 'latest' &&
+        (products.get(kernel)?.payload_tag ||
+          products.get(kernel)?.release_tag) !== selectedTags[kernel]
+    )
+    if (pending) {
+      toast.error(
+        `请先拉取 ${KERNEL_NAMES[pending.kernel]} ${selectedTags[pending.kernel]}`
+      )
+      return
+    }
+    const mac = targets.find(
+      (target) => vmById.get(target.id)?.node_platform === 'darwin'
+    )
+    if (mac) {
+      toast.error(
+        `${vmById.get(mac.id)?.name || mac.id} 是 macOS 原生节点，不能在内核页重装`
+      )
+      return
+    }
+    const pinned = targets.map((target): KernelTarget => {
+      const product = products.get(target.kernel)
+      return {
+        ...target,
+        ...(product?.payload_tag
+          ? { payload_tag: product.payload_tag }
+          : { expected_tag: product?.release_tag }),
       }
-      for (let i = 0; i < ids.length; i++) {
-        if (!alive()) return
-        const id = ids[i]
-        setHopJob({
-          phase: 'slots',
-          done: i,
-          total: ids.length,
-          current: id,
-          failed: [...failed],
-        })
+    })
+    if (
+      pinned.some(
+        (target) =>
+          target.reissue && !(target.payload_tag || target.expected_tag)
+      )
+    ) {
+      toast.error('迁移授权前请先拉取并确认 CRAG 发行版本')
+      return
+    }
+    setConfirm({ targets: pinned, mode: 'install' })
+  }
+
+  /**
+   * One click upgrades every CRAG slot to the payload this deployment pins,
+   * skipping the slots already on it. Unlike the two-step flow above this does
+   * not consult the version selector: the pin is the target by definition.
+   */
+  function requestCragUpgrade() {
+    if (!canEdit || busy) return
+    const pin = catalog.data?.crag_pin?.tag
+    if (!pin) {
+      toast.error('本次部署未固定 CRAG 版本，请用上方版本选择拉取并安装')
+      return
+    }
+    const cragSlots = eligible.filter(
+      ({ vm }) => vm.resolved_dataplane === 'crag'
+    )
+    if (!cragSlots.length) {
+      toast.error('没有正在运行 CRAG 的槽位')
+      return
+    }
+    const targets = cragSlots
+      .filter(
+        ({ vm }) => catalog.data?.installations?.[vm.id]?.payload_tag !== pin
+      )
+      .map((row): KernelTarget => ({
+        id: row.vm.id,
+        kernel: 'crag',
+        payload_tag: pin,
+      }))
+    if (!targets.length) {
+      toast.success(
+        `${cragSlots.length} 个 CRAG 槽位已是锁定版本 ${cragReleaseLabel(pin) || pin}，无需升级`
+      )
+      return
+    }
+    setConfirm({ targets, mode: 'crag-update' })
+  }
+
+  async function forceCancel(id: string) {
+    try {
+      await cancelKernelInstall(id)
+      toast.warning('已强制取消该虚拟机的安装', {
+        description: '已停止的槽位保持维护状态，请检查后重装或手动启动。',
+      })
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '取消失败')
+    }
+  }
+
+  async function runInstall(targets: KernelTarget[], mode: InstallMode) {
+    setConfirm(null)
+    setInstalling(true)
+    const submit =
+      mode === 'crag-update' ? updateCragTargets : installKernelTargets
+    let failures = 0
+    let reclaimPending = 0
+    let unconfirmed = false
+    try {
+      // The install reads the cached package, so the pin has to be local before
+      // the first slot stops. A failed download must never touch a slot.
+      if (
+        mode === 'crag-update' &&
+        cragProduct?.payload_tag !== targets[0].payload_tag
+      ) {
         try {
-          const report = await syncWrapSample({ ids: [id], restart })
-          if (slotSyncFailed(report, id)) failed.push(id)
-        } catch {
-          failed.push(id)
+          await pullKernelRelease({ kernel: 'crag', latest: false })
+          await qc.invalidateQueries({
+            queryKey: kernelCatalogQueryOptions().queryKey,
+          })
+        } catch (error) {
+          toast.error(
+            error instanceof Error ? error.message : '拉取锁定版本失败',
+            { description: '槽位未改动，请确认发布源后重试。' }
+          )
+          return
         }
       }
-      if (!alive()) return
-      setHopJob({
-        phase: 'done',
-        done: ids.length,
-        total: ids.length,
-        current: '',
-        failed: [...failed],
+      setJob({
+        total: targets.length,
+        completed: 0,
+        activeId: targets[0].id,
+        results: {},
       })
-      if (failed.length) {
-        toast.error(`内核重装 ${ids.length - failed.length}/${ids.length}`)
-      } else {
-        toast.success(`内核重装 ${ids.length}/${ids.length}`)
-      }
-      await invalidate()
-    } catch (error) {
-      if (!alive()) return
-      toast.error(error instanceof Error ? error.message : '内核重装失败')
-      setHopJob((cur) =>
-        cur
-          ? { ...cur, phase: 'done', failed: failed.length ? failed : ['下载'] }
-          : cur
-      )
-    } finally {
-      if (alive()) setHopBusy(false)
-    }
-  }
-
-  const promote = useMutation({
-    mutationFn: (id: string) => promoteWrapSample(id),
-    onSuccess: async (_data, id) => {
-      toast.success(`已把 ${id} 收成母本`)
-      setPromoteId(null)
-      await invalidate()
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  const make = useMutation({
-    mutationFn: () => makeWrapSample({ glibc_vm: glibcVm || undefined }),
-    onSuccess: async () => {
-      toast.success('已重整 wrap 文件')
-      setMakeOpen(false)
-      await invalidate()
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-
-  const upload = useMutation({
-    mutationFn: (file: File) => uploadKernelBinary(file),
-    onSuccess: async () => {
-      toast.success('已写入仓内 wrap kernel。再重装铺到槽')
-      setUploadFile(null)
-      await invalidate()
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  const releaseUpdate = useMutation({
-    mutationFn: () => installReleaseKernel({ ids: [], restart: false }),
-    onSuccess: async (result) => {
-      setReleaseOpen(false)
-      const tag = result.release?.tag || 'Release'
-      const cli = result.release?.cli_node_size
-        ? `，cli-node ${fmtBytes(result.release.cli_node_size)}`
-        : ''
-      const cc = result.release?.cc_node_size
-        ? `，cc-node ${fmtBytes(result.release.cc_node_size)}`
-        : ''
-      const crag = result.release?.crag_size
-        ? `，crag ${fmtBytes(result.release.crag_size)}`
-        : ''
-      toast.success(`已下载 ${tag}${cli}${cc}${crag}。尚未铺到槽`)
-      await invalidate()
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  const dataplane = useMutation({
-    mutationFn: (next: 'wrap' | 'cc' | 'crag') => {
-      const ids = selected.filter((id) => {
-        const vm = vms.find((item) => item.id === id)
-        return Boolean(vm && !isCodexVm(vm))
-      })
-      if (selected.length && !ids.length) {
-        return Promise.reject(
-          new Error('所选槽都是 Codex，Claude 内核切不到它们')
+      for (let index = 0; index < targets.length; index++) {
+        const target = targets[index]
+        setJob((previous) =>
+          previous ? { ...previous, activeId: target.id } : previous
         )
+        let result: KernelInstallItem
+        try {
+          const report = await submit([target])
+          const item = report.items.find(
+            (entry) => entry.id === target.id && entry.kernel === target.kernel
+          )
+          result = item || {
+            ...target,
+            ok: false,
+            stopped: false,
+            code: 'kernel_install_unconfirmed',
+            error: '未收到该 VM 的安装结果',
+          }
+          if (result.ok && result.restarted !== true)
+            result = { ...result, ok: false, error: '服务未确认重启完成' }
+        } catch (error) {
+          const data = isApiError(error)
+            ? (error.data as { items?: KernelInstallItem[] } | undefined)
+            : undefined
+          const item = Array.isArray(data?.items)
+            ? data.items.find((entry) => entry.id === target.id)
+            : undefined
+          result = {
+            ...target,
+            ok: false,
+            stopped: item?.stopped === true,
+            code: item?.code || (isApiError(error) ? error.code : undefined),
+            error:
+              item?.error ||
+              (error instanceof Error ? error.message : '安装失败'),
+          }
+        }
+        if (!result.ok) failures++
+        else if (result.reclaim_pending) reclaimPending++
+        setJob((previous) =>
+          previous
+            ? {
+                ...previous,
+                completed: index + 1,
+                results: { ...previous.results, [target.id]: result },
+              }
+            : previous
+        )
+        if (result.code === 'kernel_install_unconfirmed') {
+          unconfirmed = true
+          break
+        }
       }
-      return setKernelDataplane({
-        dataplane: next,
-        ids: ids.length ? ids : undefined,
-        all: ids.length === 0,
-        restart,
-      })
-    },
-    onSuccess: async (report, next) => {
-      setPendingDataplane(null)
-      const failed = Number(report.failed_count || 0)
-      if (failed) {
+      if (unconfirmed)
+        toast.warning('安装结果未确认，已停止提交后续槽位', {
+          description: '请先核对当前槽位的实际状态，再决定是否重新安装。',
+        })
+      else if (failures)
         toast.error(
-          `已切 ${next}，${report.ok_count || 0}/${report.total || 0} 槽成功`
+          `${targets.length - failures}/${targets.length} 台安装成功，请检查失败项`
         )
-      } else {
+      else if (reclaimPending)
+        toast.warning(
+          `${targets.length} 台内核已安装并重启，${reclaimPending} 个 CRAG 绑定待回收`,
+          {
+            description:
+              '启用槽位回收后，请重装 cli-node 完成回收，额度以服务端确认为准。',
+          }
+        )
+      else
         toast.success(
-          next === 'crag'
-            ? '已切换到 crag + cc-node'
-            : next === 'cc'
-              ? '已切换到 cc-node + kernel'
-              : '已切换到 cli-node + kernel'
+          mode === 'crag-update'
+            ? `${targets.length} 个 CRAG 槽位已升级到锁定版本并重启`
+            : `${targets.length} 台内核已安装并重启，调度状态已更新`
         )
-      }
-      await invalidate()
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  const uploadCrag = useMutation({
-    mutationFn: (file: File) => uploadCragKernelBinary(file),
-    onSuccess: async () => {
-      toast.success('已写入 Crag kernel。再点切换铺到槽')
-      await invalidate()
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
-  const cragFileRef = useRef<HTMLInputElement>(null)
-
-  const toggle = (id: string, on: boolean) => {
-    setSelected((cur) =>
-      on ? Array.from(new Set([...cur, id])) : cur.filter((x) => x !== id)
-    )
-  }
-
-  const pickKernelFile = (file?: File) => {
-    if (!file) return
-    if (file.size > MAX_KERNEL_UPLOAD_BYTES) {
-      toast.error('kernel 不能超过 32MB')
-      return
+    } finally {
+      setJob((previous) =>
+        previous ? { ...previous, activeId: null } : previous
+      )
+      await Promise.all([
+        qc.invalidateQueries({
+          queryKey: kernelCatalogQueryOptions().queryKey,
+        }),
+        qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
+        qc.invalidateQueries({ queryKey: ['panel', 'vms'] }),
+        qc.invalidateQueries({
+          queryKey: cragHostStatusQueryOptions().queryKey,
+        }),
+      ])
+      setInstalling(false)
     }
-    if (!file.size) {
-      toast.error('kernel 文件为空')
-      return
-    }
-    setUploadFile(file)
   }
-
-  const data = sample.data
-  const complete = data?.ok === true
 
   return (
     <PageHeader
-      title={VIEW_TITLES.wrap}
+      title='内核'
+      description='可拉取、安装或更新 cli-node、CRAG 与 CRAGGemini 内核；拉取只更新缓存，确认后才应用。'
       extra={
-        <div className='flex flex-wrap gap-2'>
-          <input
-            ref={fileRef}
-            type='file'
-            className='hidden'
-            onChange={(event) => {
-              pickKernelFile(event.target.files?.[0])
-              event.target.value = ''
-            }}
-          />
-          <Button
-            size='sm'
-            variant='outline'
-            disabled={releaseUpdate.isPending || hopBusy}
-            loading={releaseUpdate.isPending}
-            onClick={() => setReleaseOpen(true)}
-          >
-            拉取 wrap/crag
-          </Button>
-          <Button
-            size='sm'
-            variant='outline'
-            disabled={upload.isPending || hopBusy}
-            loading={upload.isPending}
-            onClick={() => fileRef.current?.click()}
-          >
-            本地上传
-          </Button>
-          <Button
-            size='sm'
-            variant='outline'
-            disabled={make.isPending || hopBusy}
-            loading={make.isPending}
-            onClick={() => setMakeOpen(true)}
-          >
-            重整母本
-          </Button>
-          <Button
-            size='sm'
-            disabled={!complete || !reinstallIds.length || hopBusy}
-            loading={hopBusy && hopIds.length !== 1}
-            onClick={() => openHop(reinstallIds, true)}
-          >
-            {selected.length
-              ? `重装当前内核 ${selected.length}`
-              : '重装当前内核'}
-          </Button>
-        </div>
+        <Button
+          variant='ghost'
+          className='h-11'
+          disabled={busy}
+          onClick={() => {
+            void catalog.refetch()
+            void dashboard.refetch()
+            if (canEdit) {
+              void cragHost.refetch()
+              void qc.refetchQueries?.({
+                queryKey: maintenanceQueryOptions.queryKey,
+              })
+              void qc.refetchQueries?.({
+                queryKey: geminiInventoryOptions().queryKey,
+              })
+            }
+          }}
+        >
+          <RefreshCw aria-hidden='true' />
+          刷新
+        </Button>
       }
     >
       <QueryGate
-        loading={sample.isLoading || dash.isLoading}
-        error={sample.error || dash.error}
+        loading={catalog.isLoading || dashboard.isLoading}
+        error={catalog.error || dashboard.error}
         skeleton={
-          <CardGridSkeleton cards={2} className='grid gap-4 lg:grid-cols-2' />
+          <div className='space-y-6'>
+            <Skeleton className='h-48 rounded-xl' />
+            <Skeleton className='h-80 rounded-xl' />
+          </div>
         }
       >
-        <p className='mb-4 max-w-3xl text-sm leading-relaxed text-muted-foreground'>
-          三种搭配，点卡片切换。默认是 <code>cli-node + kernel</code>
-          （一进程 20 native 槽）。<code>cc-node + kernel</code> 用同一份 wrap
-          kernel。<code>crag + cc-node</code> 用 crag kernel，claude_bin
-          指向仓内 cc-node。未勾选槽时改全局默认；勾选后只切这些 Claude
-          槽。Codex 不动。不改凭证、不删容器。
-        </p>
-        <Card className='mb-4'>
-          <CardHeader>
-            <CardTitle>内核</CardTitle>
-          </CardHeader>
-          <CardContent className='space-y-3'>
-            <RadioGroup
-              value={selectedDataplane(data?.dataplane)}
-              onValueChange={(value) => {
-                if (value !== 'wrap' && value !== 'cc' && value !== 'crag')
-                  return
-                if (value === selectedDataplane(data?.dataplane)) return
-                setPendingDataplane(value)
-              }}
-              disabled={dataplane.isPending || hopBusy}
-              className='grid gap-3 lg:grid-cols-3'
-            >
-              <DataplaneOption
-                value='wrap'
-                title='cli-node + kernel'
-                desc='默认。patched cli-node，一进程 20 native 槽。kernel.json.claude_bin 指向仓内 cli-node。'
-                current={data?.dataplane !== 'cc' && data?.dataplane !== 'crag'}
-                disabled={!data?.ok}
+        <div className='space-y-7 motion-reduce:[&_svg]:animate-none'>
+          <section
+            aria-label='可用内核'
+            className='divide-y rounded-xl border bg-card'
+          >
+            {catalog.data?.kernels.map((product) => (
+              <div
+                key={product.id}
+                className={cn(
+                  'grid gap-3 p-4 sm:items-center sm:px-5',
+                  product.id === 'crag'
+                    ? 'lg:grid-cols-[minmax(0,1fr)_auto]'
+                    : 'sm:grid-cols-[minmax(0,1fr)_auto]'
+                )}
               >
-                <KernelPayload payload={data?.kernel} />
-                <div className='pt-1 text-xs font-medium text-muted-foreground'>
-                  cli-node
+                <div className='min-w-0'>
+                  <div className='flex flex-wrap items-center gap-2.5'>
+                    {product.paid ? (
+                      <KeyRound
+                        aria-hidden='true'
+                        className='size-5 text-muted-foreground'
+                      />
+                    ) : (
+                      <Terminal
+                        aria-hidden='true'
+                        className='size-5 text-muted-foreground'
+                      />
+                    )}
+                    <h3 className='text-lg font-semibold'>
+                      {KERNEL_NAMES[product.id]}
+                    </h3>
+                    <Badge variant='secondary'>
+                      {product.paid ? '付费 · 授权码' : '默认 · 免费'}
+                    </Badge>
+                  </div>
+                  <div className='mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-base sm:text-sm'>
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1.5',
+                        product.ready ? 'text-primary' : 'text-muted-foreground'
+                      )}
+                    >
+                      {product.ready ? (
+                        <CheckCircle2 aria-hidden='true' className='size-4' />
+                      ) : (
+                        <TriangleAlert aria-hidden='true' className='size-4' />
+                      )}
+                      {product.ready ? '已下载' : '未就绪'}
+                    </span>
+                    <span className='min-w-0 wrap-anywhere text-muted-foreground'>
+                      {product.ready ? '缓存：' : ''}
+                      {cragReleaseLabel(product.payload_tag) ||
+                        product.release_tag ||
+                        product.version ||
+                        '版本未记录'}
+                    </span>
+                  </div>
+                  {product.id === 'crag' && canEdit ? (
+                    <>
+                      <CragRuntimeCounts status={cragStatus} />
+                      <Link
+                        to='/crag-subscription'
+                        className='mt-2 inline-flex text-sm text-primary underline underline-offset-4'
+                      >
+                        兑换槽位
+                      </Link>
+                    </>
+                  ) : null}
+                  {product.error && !product.ready ? (
+                    <p className='mt-2 text-base break-words text-destructive sm:text-sm'>
+                      {product.error}
+                    </p>
+                  ) : null}
+                  {pullError?.kernel === product.id ? (
+                    <p
+                      role='alert'
+                      className='mt-2 flex items-start gap-2 text-base text-destructive sm:text-sm'
+                    >
+                      <TriangleAlert
+                        aria-hidden='true'
+                        className='mt-0.5 size-4 shrink-0'
+                      />
+                      <span className='min-w-0 break-words'>
+                        {pullError.message}
+                      </span>
+                    </p>
+                  ) : null}
                 </div>
-                <KernelPayload payload={data?.cli_node} kind='cli' />
-                <Flag ok={Boolean(data?.cli_node?.size)} label='cli-node' />
-                <Flag ok={data?.kernel_bin} label='kernel.bin' />
-              </DataplaneOption>
-              <DataplaneOption
-                value='cc'
-                title='cc-node + kernel'
-                desc='同一份 wrap kernel。claude_bin 指向仓内 cc-node。'
-                current={data?.dataplane === 'cc'}
-                disabled={!data?.cc_node?.size}
-              >
-                <KernelPayload payload={data?.kernel} />
-                <div className='pt-1 text-xs font-medium text-muted-foreground'>
-                  cc-node
-                </div>
-                <KernelPayload payload={data?.cc_node} kind='cli' />
-                <Flag ok={Boolean(data?.cc_node?.size)} label='cc-node' />
-                <Flag ok={data?.kernel_bin} label='kernel.bin' />
-              </DataplaneOption>
-              <DataplaneOption
-                value='crag'
-                title='crag + cc-node'
-                desc='crag kernel，一进程多槽。claude_bin 指向仓内 cc-node。'
-                current={data?.dataplane === 'crag'}
-                disabled={!data?.crag?.ok || !data?.cc_node?.size}
-              >
-                <KernelPayload payload={data?.crag || undefined} />
-                <Flag
-                  ok={Boolean(data?.crag?.ok)}
-                  label='share/crag/kin-kernel'
-                />
-                <Flag ok={Boolean(data?.cc_node?.size)} label='cc-node' />
-                <input
-                  ref={cragFileRef}
-                  type='file'
-                  className='hidden'
-                  onChange={(event) => {
-                    const file = event.target.files?.[0]
-                    event.target.value = ''
-                    if (!file) return
-                    if (file.size > MAX_KERNEL_UPLOAD_BYTES) {
-                      toast.error('kernel 不能超过 32MB')
-                      return
+                <div className='flex flex-wrap gap-2'>
+                  <Select
+                    value={selectedTags[product.id]}
+                    disabled={!canEdit || busy}
+                    onOpenChange={(open) => {
+                      if (open) {
+                        if (versions.isError) void versions.refetch()
+                        setVersionMenuOpened(true)
+                      }
+                    }}
+                    onValueChange={(tag) =>
+                      setSelectedTags((previous) => ({
+                        ...previous,
+                        [product.id]: tag,
+                      }))
                     }
-                    uploadCrag.mutate(file)
-                  }}
-                />
-                <Button
-                  size='sm'
-                  variant='outline'
-                  disabled={uploadCrag.isPending || hopBusy}
-                  loading={uploadCrag.isPending}
-                  onClick={(event) => {
-                    event.preventDefault()
-                    cragFileRef.current?.click()
-                  }}
-                >
-                  上传 Crag ELF
-                </Button>
-              </DataplaneOption>
-            </RadioGroup>
-            <div className='flex items-center gap-2 text-sm'>
-              <Checkbox
-                checked={restart}
-                onCheckedChange={(v) => setRestart(v === true)}
-              />
-              <label>切换后重启 rust kernel，让槽用上对应二进制</label>
-            </div>
-          </CardContent>
-        </Card>
-
-        <div className='grid gap-4 lg:grid-cols-2'>
-          <Card>
-            <CardHeader>
-              <CardTitle>wrap 文件</CardTitle>
-            </CardHeader>
-            <CardContent className='space-y-2'>
-              {data?.meta?.release_tag ? (
-                <div className='flex items-center justify-between gap-2 text-sm'>
-                  <span className='text-muted-foreground'>GitHub</span>
-                  <span className='font-mono text-xs'>
-                    {data.meta.release_tag}
-                  </span>
+                  >
+                    <SelectTrigger
+                      aria-label={`${KERNEL_NAMES[product.id]} 下载版本`}
+                      className='min-h-11 min-w-32'
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='latest'>最新版本</SelectItem>
+                      {Array.from(
+                        new Set([
+                          ...(versions.data?.[product.id] || []),
+                          ...(product.release_options?.map(({ tag }) => tag) ||
+                            []),
+                          ...(selectedTags[product.id] !== 'latest'
+                            ? [selectedTags[product.id]]
+                            : []),
+                        ])
+                      ).map((tag) => (
+                        <SelectItem key={tag} value={tag}>
+                          {cragReleaseLabel(tag)}
+                        </SelectItem>
+                      ))}
+                      {versions.isFetching ? (
+                        <div
+                          role='status'
+                          className='px-2 py-1.5 text-sm text-muted-foreground'
+                        >
+                          正在读取历史版本…
+                        </div>
+                      ) : null}
+                      {versions.isError ? (
+                        <div
+                          role='status'
+                          className='px-2 py-1.5 text-sm text-muted-foreground'
+                        >
+                          历史版本暂不可用，重开菜单可重试
+                        </div>
+                      ) : null}
+                      {versions.isSuccess &&
+                      !versions.data[product.id].length &&
+                      !product.release_options?.length ? (
+                        <div className='px-2 py-1.5 text-sm text-muted-foreground'>
+                          暂无可选版本
+                        </div>
+                      ) : null}
+                    </SelectContent>
+                  </Select>
+                  <Button
+                    variant='outline'
+                    className='h-11'
+                    aria-label={`拉取 ${KERNEL_NAMES[product.id]} ${selectedTags[product.id] === 'latest' ? '最新版本' : selectedTags[product.id]}`}
+                    disabled={!canEdit || busy}
+                    loading={
+                      pull.isPending && pull.variables?.kernel === product.id
+                    }
+                    onClick={() =>
+                      pull.mutate({
+                        kernel: product.id,
+                        tag:
+                          selectedTags[product.id] === 'latest'
+                            ? undefined
+                            : selectedTags[product.id],
+                      })
+                    }
+                  >
+                    <Download aria-hidden='true' />
+                    {selectedTags[product.id] === 'latest'
+                      ? '拉取最新'
+                      : '拉取版本'}
+                  </Button>
+                  <Button
+                    variant='outline'
+                    className='h-11'
+                    aria-label={`把 ${KERNEL_NAMES[product.id]} 更新到全部槽位`}
+                    disabled={
+                      !canEdit || busy || !product.ready || !eligible.length
+                    }
+                    onClick={() => requestInstall(slotTargets(product.id))}
+                  >
+                    应用缓存到全部槽位
+                  </Button>
+                  {product.id === 'crag' && catalog.data?.crag_pin ? (
+                    <Button
+                      className='h-11'
+                      aria-label={`把全部 CRAG 槽位升级到锁定版本 ${catalog.data.crag_pin.tag}`}
+                      disabled={!canEdit || busy || !eligible.length}
+                      onClick={requestCragUpgrade}
+                    >
+                      <RefreshCw aria-hidden='true' />
+                      升级到锁定版本
+                      {cragReleaseLabel(catalog.data.crag_pin.tag)
+                        ? ` ${cragReleaseLabel(catalog.data.crag_pin.tag)}`
+                        : ''}
+                    </Button>
+                  ) : null}
                 </div>
-              ) : null}
-              <div className='flex items-center justify-between gap-2 text-sm'>
-                <span className='text-muted-foreground'>目录</span>
-                <code className='text-xs'>{sampleDirLabel(data?.dir)}</code>
               </div>
-              <Flag ok={data?.wrapper} label='kernel wrapper' />
-              <Flag ok={data?.glibc_shim} label='glibc 2.39 shim' />
-            </CardContent>
-          </Card>
-          <Card>
-            <CardHeader>
-              <CardTitle>内核重装</CardTitle>
-            </CardHeader>
-            <CardContent className='space-y-3 text-sm leading-relaxed text-muted-foreground'>
-              <p>
-                按各槽当前数据面铺内核：cli-node + kernel、cc-node + kernel，或
-                crag + cc-node。可先从 GitHub Release 拉 linux amd64
-                文件。不改凭证、不改 SOCKS、不删容器。
-              </p>
-              <Button
-                size='sm'
-                disabled={!complete || vms.length === 0 || hopBusy}
-                loading={hopBusy && hopIds.length > 1}
-                onClick={() =>
-                  openHop(
-                    vms.map((vm) => vm.id),
-                    true
-                  )
-                }
-              >
-                一键全部重装最新内核
-              </Button>
-              {hopJob ? <HopProgress job={hopJob} /> : null}
-            </CardContent>
-          </Card>
-        </div>
+            ))}
+            <CragGeminiKernelRow
+              canEdit={canEdit}
+              parentBusy={busy}
+              geminiPin={catalog.data?.gemini_pin}
+              remoteVersions={versions.data?.craggemini}
+              versionsFetching={versions.isFetching}
+              versionsError={versions.isError}
+              onOpenVersionMenu={() => {
+                if (versions.isError) void versions.refetch()
+                setVersionMenuOpened(true)
+              }}
+            />
+          </section>
 
-        <Card className='mt-4'>
-          <CardHeader>
-            <CardTitle>槽位</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {vms.length === 0 ? (
-              <EmptyState
-                reason='还没有槽位。'
-                actionLabel='去虚拟机'
-                to='/vm'
-              />
+          <section aria-labelledby='kernel-vms-heading' className='space-y-3'>
+            <div className='flex flex-wrap items-end justify-between gap-3'>
+              <div>
+                <h3 id='kernel-vms-heading' className='text-lg font-semibold'>
+                  VM 安装
+                </h3>
+                <p className='mt-1 text-base text-muted-foreground sm:text-sm'>
+                  按所选内核重装并重启，完成后恢复调度状态。
+                </p>
+              </div>
+              <Button
+                variant='destructive'
+                className='h-11'
+                disabled={!canEdit || busy || !rows.length}
+                loading={installing && (job?.total || 0) > 1}
+                onClick={() => requestInstall(allTargets)}
+              >
+                <Power aria-hidden='true' />
+                全部重装并重启{rows.length ? ` · ${rows.length} 台` : ''}
+              </Button>
+            </div>
+
+            {job ? (
+              <div
+                role='status'
+                aria-live='polite'
+                className='space-y-2 rounded-lg bg-muted/60 p-3'
+              >
+                <div className='flex flex-wrap items-center justify-between gap-2 text-base sm:text-sm'>
+                  <span className='inline-flex items-center gap-2'>
+                    {installing ? (
+                      <Loader2
+                        aria-hidden='true'
+                        className='size-4 animate-spin motion-reduce:animate-none'
+                      />
+                    ) : failedCount || installUnconfirmed ? (
+                      <TriangleAlert
+                        aria-hidden='true'
+                        className='size-4 text-destructive'
+                      />
+                    ) : (
+                      <CheckCircle2
+                        aria-hidden='true'
+                        className='size-4 text-primary'
+                      />
+                    )}
+                    {installing
+                      ? `正在安装 ${Math.min(job.completed + (job.activeId ? 1 : 0), job.total)}/${job.total}`
+                      : installUnconfirmed
+                        ? `已暂停：${succeededCount} 台成功，当前槽位结果未确认`
+                        : `已完成：${succeededCount} 台成功${failedCount ? `，${failedCount} 台失败` : ''}`}
+                  </span>
+                  {installing && job.activeId ? (
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      onClick={() => void forceCancel(job.activeId!)}
+                    >
+                      强制取消
+                    </Button>
+                  ) : null}
+                  {!installing ? (
+                    <Button
+                      variant='ghost'
+                      className='size-11 p-0'
+                      aria-label='收起安装结果'
+                      onClick={() => setJob(null)}
+                    >
+                      <X aria-hidden='true' />
+                    </Button>
+                  ) : null}
+                </div>
+                <Progress
+                  aria-label='内核安装进度'
+                  value={(job.completed / job.total) * 100}
+                  className='h-1.5'
+                />
+              </div>
+            ) : null}
+
+            {!rows.length ? (
+              <div className='rounded-xl border border-dashed py-12 text-center text-muted-foreground'>
+                暂无 Claude VM。
+                <Link to='/vm' className='ml-2 underline underline-offset-4'>
+                  前往创建
+                </Link>
+              </div>
             ) : (
-              <div className='overflow-x-auto'>
-                <table className='w-full text-sm'>
-                  <thead className='text-left text-muted-foreground'>
-                    <tr>
-                      <th className='w-8 py-2 font-medium'>选</th>
-                      <th className='py-2 font-medium'>槽</th>
-                      <th className='py-2 font-medium'>OS</th>
-                      <th className='py-2 font-medium'>引擎</th>
-                      <th className='py-2 font-medium'>内核</th>
-                      <th className='py-2 font-medium'>母本</th>
-                      <th className='py-2 text-right font-medium'>动作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {vms.map((vm) => {
-                      const engine = engineOf(vm)
-                      const rust = engine === 'rust'
-                      const source = data?.meta?.source_vm === vm.id
-                      return (
-                        <tr key={vm.id} className='border-b last:border-0'>
-                          <td className='py-2'>
-                            <Checkbox
-                              checked={selected.includes(vm.id)}
-                              onCheckedChange={(v) => toggle(vm.id, v === true)}
-                              aria-label={`选择 ${vm.id}`}
-                            />
-                          </td>
-                          <td className='py-2 font-mono text-xs'>
-                            <Link
-                              to='/vm/$id'
-                              params={{ id: vm.id }}
-                              className='underline underline-offset-4'
-                            >
-                              {vm.id}
-                            </Link>
-                          </td>
-                          <td className='py-2 text-muted-foreground'>
-                            {osOf(vm)}
-                          </td>
-                          <td className='py-2'>
-                            {inferenceEngineLabel(
-                              normalizeInferenceEngine(engine, 'auto')
-                            )}
-                          </td>
-                          <td className='py-2 font-mono text-xs'>
-                            {dataplaneOf(vm) === '—'
-                              ? '—'
-                              : dataplaneLabel(dataplaneOf(vm))}
-                          </td>
-                          <td className='py-2 text-muted-foreground'>
-                            {source ? '当前母本' : rust ? '可收成' : '只收文件'}
-                          </td>
-                          <td className='py-2'>
-                            <div className='flex justify-end gap-2'>
-                              <Button
-                                size='sm'
-                                variant='outline'
-                                disabled={!rust || promote.isPending || hopBusy}
-                                onClick={() => setPromoteId(vm.id)}
-                              >
-                                晋升母本
-                              </Button>
-                              <Button
-                                size='sm'
-                                variant='outline'
-                                disabled={!complete || hopBusy}
-                                loading={
-                                  hopBusy &&
-                                  hopIds.length === 1 &&
-                                  hopIds[0] === vm.id
-                                }
-                                onClick={() => openHop([vm.id], false)}
-                              >
-                                替换此槽
-                              </Button>
-                            </div>
-                          </td>
-                        </tr>
+              <div
+                role='table'
+                aria-label='VM 内核安装'
+                aria-colcount={4}
+                className='overflow-hidden rounded-xl border bg-card'
+              >
+                <div
+                  role='row'
+                  className='hidden grid-cols-[minmax(160px,1fr)_minmax(180px,230px)_minmax(160px,1fr)_120px] gap-4 border-b bg-muted/40 px-5 py-3 text-sm text-muted-foreground xl:grid'
+                >
+                  <div role='columnheader'>虚拟机</div>
+                  <div role='columnheader'>安装内核</div>
+                  <div role='columnheader'>授权</div>
+                  <div role='columnheader' className='text-right'>
+                    操作
+                  </div>
+                </div>
+                <div role='rowgroup' className='divide-y'>
+                  {rows.map(({ vm, kernel }) => {
+                    const license = catalog.data?.licenses[vm.id]
+                    const installLicense =
+                      catalog.data?.install_licenses?.[vm.id]
+                    const installed = catalog.data?.installations?.[vm.id]
+                    const result = job?.results[vm.id]
+                    const runtime = cragStatus?.runtime?.vms[vm.id]
+                    const active = installing && job?.activeId === vm.id
+                    const macNative = vm.node_platform === 'darwin'
+                    const migrationRequired =
+                      kernel === 'crag' &&
+                      !macNative &&
+                      (installLicense?.code ===
+                        'license_payload_key_mismatch' ||
+                        result?.code === 'crag_subscription_migration_required')
+                    const kvm = ['kvm', 'qemu', 'libvirt'].includes(
+                      String(vm.runtime?.type || vm.runtime_type || '')
+                        .trim()
+                        .toLowerCase()
+                    )
+                    const repairCrag =
+                      kvm &&
+                      !macNative &&
+                      !(
+                        installed?.kernel === 'crag' &&
+                        installed.version?.trim()
                       )
-                    })}
-                  </tbody>
-                </table>
+                    const currentKernel =
+                      vm.resolved_dataplane === 'crag' &&
+                      vm.resolved_crag_kernel_version === 'v2'
+                        ? 'crag'
+                        : vm.resolved_dataplane === 'wrap'
+                          ? 'cli-node'
+                          : null
+                    const changed = kernel !== currentKernel
+                    return (
+                      <div
+                        role='row'
+                        key={vm.id}
+                        className='grid min-w-0 gap-3 p-4 sm:grid-cols-2 sm:gap-4 xl:grid-cols-[minmax(160px,1fr)_minmax(180px,230px)_minmax(160px,1fr)_120px] xl:items-center xl:px-5'
+                      >
+                        <div role='cell' className='min-w-0'>
+                          <Link
+                            to='/vm/$id'
+                            params={{ id: vm.id }}
+                            className='inline-block min-h-11 max-w-full content-center truncate font-medium underline-offset-4 hover:underline'
+                          >
+                            {vm.name || vm.id}
+                          </Link>
+                          <div className='flex flex-wrap items-center gap-2 text-base text-muted-foreground sm:text-sm'>
+                            <span
+                              className={cn(
+                                'size-1.5 rounded-full',
+                                vm.status === 'running'
+                                  ? 'bg-primary'
+                                  : 'bg-muted-foreground/60'
+                              )}
+                              aria-hidden='true'
+                            />
+                            {result?.restarted
+                              ? '运行中'
+                              : result?.stopped
+                                ? '已停用'
+                                : VM_STATUS[vm.status || 'unknown'] ||
+                                  vm.status ||
+                                  '未知'}
+                            {installed && installed.kernel === currentKernel ? (
+                              installed.kernel === 'crag' ? (
+                                <span className='min-w-0 wrap-anywhere'>
+                                  已安装：
+                                  {cragReleaseLabel(installed.payload_tag) ||
+                                    installed.version ||
+                                    '版本未记录'}
+                                </span>
+                              ) : installed.version ? (
+                                <span>{installed.version}</span>
+                              ) : null
+                            ) : null}
+                            {kvm ? <Badge variant='outline'>KVM</Badge> : null}
+                          </div>
+                          {runtime ? (
+                            <CragRuntimeDetail detail={runtime} />
+                          ) : canEdit && currentKernel === 'crag' ? (
+                            <p className='mt-2 text-sm text-muted-foreground'>
+                              CRAG：运行状态未知
+                            </p>
+                          ) : null}
+                          {repairCrag ? (
+                            <p className='mt-2 text-sm text-muted-foreground'>
+                              未记录 CRAG 版本，可重装补齐内核和配置。
+                            </p>
+                          ) : null}
+                          {result ? (
+                            <p
+                              className={cn(
+                                'mt-2 flex min-w-0 items-start gap-2 text-base break-words sm:text-sm',
+                                result.ok ? 'text-primary' : 'text-destructive'
+                              )}
+                            >
+                              {result.ok ? (
+                                <CheckCircle2
+                                  aria-hidden='true'
+                                  className='mt-0.5 size-4 shrink-0'
+                                />
+                              ) : (
+                                <TriangleAlert
+                                  aria-hidden='true'
+                                  className='mt-0.5 size-4 shrink-0'
+                                />
+                              )}
+                              <span>
+                                {result.ok
+                                  ? `重启完成${result.schedulable ? '，已恢复调度' : '，原调度限制保留'}${result.reclaim_pending ? '；CRAG 绑定待回收' : ''}`
+                                  : `${result.error || '安装失败'}${result.stopped ? '；服务已停用' : ''}`}
+                              </span>
+                            </p>
+                          ) : null}
+                        </div>
+                        <div role='cell' className='min-w-0 space-y-1.5'>
+                          <span className='text-sm text-muted-foreground xl:hidden'>
+                            安装内核
+                          </span>
+                          <Select
+                            value={kernel}
+                            disabled={!canEdit || busy}
+                            onValueChange={(value) => {
+                              if (value === 'cli-node' || value === 'crag')
+                                setDrafts((previous) => ({
+                                  ...previous,
+                                  [vm.id]: value,
+                                }))
+                            }}
+                          >
+                            <SelectTrigger
+                              className='w-full text-base data-[size=default]:h-11 sm:text-sm'
+                              aria-label={`${vm.name || vm.id} 安装内核`}
+                            >
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent className='motion-reduce:animate-none [&_[role=option]]:min-h-11'>
+                              <SelectItem value='cli-node'>
+                                cli-node · 默认
+                              </SelectItem>
+                              <SelectItem value='crag' disabled={macNative}>
+                                CRAG · 付费
+                              </SelectItem>
+                            </SelectContent>
+                          </Select>
+                          {changed ? (
+                            <span className='text-sm text-muted-foreground'>
+                              待安装
+                            </span>
+                          ) : null}
+                        </div>
+                        <div
+                          role='cell'
+                          className='flex min-w-0 flex-wrap items-center gap-2 sm:content-center'
+                        >
+                          {kernel === 'crag' ? (
+                            <>
+                              <div className='min-w-0 space-y-1 text-base sm:text-sm'>
+                                <div
+                                  className={
+                                    license?.valid
+                                      ? 'text-primary'
+                                      : 'text-destructive'
+                                  }
+                                >
+                                  {macNative
+                                    ? 'macOS 原生节点不支持'
+                                    : license
+                                      ? LICENSE_LABELS[license.status]
+                                      : '状态未知'}
+                                </div>
+                                {license?.valid && license.expires_at ? (
+                                  <div className='text-sm text-muted-foreground tabular-nums'>
+                                    {new Date(license.expires_at * 1000)
+                                      .toISOString()
+                                      .slice(0, 10)}{' '}
+                                    UTC
+                                  </div>
+                                ) : null}
+                              </div>
+                              <Button
+                                variant='ghost'
+                                className='h-11'
+                                disabled={!canEdit || busy || macNative}
+                                onClick={() => setLicenseVm(vm)}
+                                aria-label={`管理 ${vm.name || vm.id} CRAG 授权`}
+                              >
+                                <KeyRound aria-hidden='true' />
+                                {license?.valid ? '续期' : '激活'}
+                              </Button>
+                              {migrationRequired ? (
+                                <p className='w-full text-sm text-muted-foreground'>
+                                  所选发行包需要迁移现有授权。请确认迁移后再安装，服务端将核对本机订阅和目标槽位。
+                                </p>
+                              ) : null}
+                            </>
+                          ) : (
+                            <span className='text-base text-muted-foreground sm:text-sm'>
+                              无需授权
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          role='cell'
+                          className='flex flex-wrap items-center justify-end gap-2'
+                        >
+                          {migrationRequired ? (
+                            <Button
+                              variant='outline'
+                              className='h-auto min-h-11 w-full whitespace-normal sm:w-auto'
+                              disabled={!canEdit || busy}
+                              aria-label={`迁移 ${vm.name || vm.id} 授权并安装 CRAG`}
+                              onClick={() =>
+                                requestInstall([
+                                  { id: vm.id, kernel: 'crag', reissue: true },
+                                ])
+                              }
+                            >
+                              迁移授权并安装
+                            </Button>
+                          ) : null}
+                          {repairCrag ? (
+                            <Button
+                              variant='outline'
+                              className='h-11 w-full sm:w-auto'
+                              disabled={!canEdit || busy}
+                              loading={active}
+                              aria-label={`重装 ${vm.name || vm.id} 的 CRAG 并重启`}
+                              onClick={() =>
+                                requestInstall([{ id: vm.id, kernel: 'crag' }])
+                              }
+                            >
+                              <RefreshCw aria-hidden='true' />
+                              重装 CRAG
+                            </Button>
+                          ) : null}
+                          <Button
+                            variant='outline'
+                            className='h-11 w-full sm:w-auto'
+                            disabled={!canEdit || busy || macNative}
+                            loading={active}
+                            aria-label={`${changed ? '安装' : '重装'} ${vm.name || vm.id} 并重启`}
+                            onClick={() =>
+                              requestInstall([{ id: vm.id, kernel }])
+                            }
+                          >
+                            <Power aria-hidden='true' />
+                            {changed ? '安装' : '重装'}
+                          </Button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
               </div>
             )}
-            {rustVms.length === 0 ? (
-              <p className='mt-3 text-xs text-muted-foreground'>
-                没有 rust cli-hop 槽时仍会铺文件，但不会重启 kernel。
+            {!canEdit ? (
+              <p className='text-sm text-muted-foreground'>
+                仅管理员可安装或管理授权。
               </p>
             ) : null}
-          </CardContent>
-        </Card>
+          </section>
+        </div>
       </QueryGate>
       <ConfirmDialog
-        open={pendingDataplane != null}
+        open={confirm != null}
         onOpenChange={(open) => {
-          if (!open) setPendingDataplane(null)
+          if (!open) setConfirm(null)
         }}
         title={
-          pendingDataplane === 'crag'
-            ? '切到 crag + cc-node？'
-            : pendingDataplane === 'cc'
-              ? '切到 cc-node + kernel？'
-              : '切到 cli-node + kernel？'
+          confirmedMigration
+            ? `迁移 ${vmById.get(confirmTargets?.[0]?.id || '')?.name || confirmTargets?.[0]?.id} 的授权并安装 CRAG？`
+            : confirm?.mode === 'crag-update'
+              ? `把 ${confirmTargets?.length || 0} 个 CRAG 槽位升级到锁定版本并重启？`
+              : confirmTargets?.length === 1
+                ? `重装 ${vmById.get(confirmTargets[0].id)?.name || confirmTargets[0].id} 并重启？`
+                : `重装全部 ${confirmTargets?.length || 0} 台 VM 并重启？`
         }
         desc={
-          pendingDataplane === 'crag'
-            ? `${selected.length ? `所选 ${selected.length} 个 Claude 槽` : '全部 Claude 槽'}将铺 crag kernel，claude_bin 指向 /home/kincli/.kin/cc-node，并重启 rust kernel。Codex 不动。不改凭证、不删容器。`
-            : pendingDataplane === 'cc'
-              ? `${selected.length ? `所选 ${selected.length} 个 Claude 槽` : '全部 Claude 槽'}将铺 wrap kernel 和 cc-node，并重启 rust kernel。Codex 不动。不改凭证、不删容器。`
-              : `${selected.length ? `所选 ${selected.length} 个 Claude 槽` : '全部 Claude 槽'}将铺 wrap kernel 和 cli-node，并重启 rust kernel。Codex 不动。不改凭证、不删容器。`
-        }
-        confirmText='切换'
-        cancelBtnText='取消'
-        isLoading={dataplane.isPending}
-        handleConfirm={() => {
-          if (pendingDataplane) dataplane.mutate(pendingDataplane)
-        }}
-      />
-
-      <ConfirmDialog
-        open={!!promoteId}
-        onOpenChange={(open) => {
-          if (!open) setPromoteId(null)
-        }}
-        title='收成母本？'
-        desc={`把 ${promoteId || '此槽'} 里已跑通的 cli-node 收成以后重装用的母本。不拷凭证。kernel 仍用仓内文件。`}
-        confirmText='晋升'
-        cancelBtnText='取消'
-        isLoading={promote.isPending}
-        handleConfirm={() => {
-          if (promoteId) promote.mutate(promoteId)
-        }}
-      />
-      <ConfirmDialog
-        open={makeOpen}
-        onOpenChange={setMakeOpen}
-        title='重整 wrap 文件？'
-        desc='用当前 share/wrap-cli 里已有的 cli-node，补 kernel wrapper / shim，并叠上仓内最新 kernel。缺 cli-node 会失败。Debian 12 可从一台 Ubuntu 槽拷 glibc 2.39 shim。'
-        confirmText='重整'
-        cancelBtnText='取消'
-        isLoading={make.isPending}
-        handleConfirm={() => make.mutate()}
-      >
-        <div className='space-y-1'>
-          <p className='text-sm'>glibc shim 来源槽（可选）</p>
-          <Select
-            value={glibcVm || 'none'}
-            onValueChange={(v) => setGlibcVm(v === 'none' ? '' : v)}
-          >
-            <SelectTrigger aria-label='glibc shim 来源槽'>
-              <SelectValue placeholder='不拷 shim' />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value='none'>不拷 shim</SelectItem>
-              {vms.map((vm) => (
-                <SelectItem key={vm.id} value={vm.id}>
-                  {vm.id} · {osOf(vm)}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-        </div>
-      </ConfirmDialog>
-      <ConfirmDialog
-        open={!!uploadFile}
-        onOpenChange={(open) => {
-          if (!open) setUploadFile(null)
-        }}
-        title='上传 kernel？'
-        desc={`用 ${uploadFile?.name || '所选文件'}（${fmtBytes(uploadFile?.size || 0)}）覆盖仓内 kernel。不会自动改槽。`}
-        confirmText='上传'
-        cancelBtnText='取消'
-        isLoading={upload.isPending}
-        handleConfirm={() => {
-          if (uploadFile) upload.mutate(uploadFile)
-        }}
-      />
-      <ConfirmDialog
-        open={releaseOpen}
-        onOpenChange={setReleaseOpen}
-        title='拉取 GitHub 内核？'
-        desc='下载最新 Release 的 linux amd64 wrap kin-kernel、cli-node、cc-node 和 crag kin-kernel 到仓内。不改槽、不重启。'
-        confirmText='下载'
-        cancelBtnText='取消'
-        isLoading={releaseUpdate.isPending}
-        handleConfirm={() => releaseUpdate.mutate()}
-      />
-      <ConfirmDialog
-        open={hopOpen}
-        onOpenChange={(open) => {
-          if (!open) setHopOpen(false)
-        }}
-        title={
-          hopIds.length === 1
-            ? `替换 ${hopIds[0]}？`
-            : hopIds.length === vms.length
-              ? '一键重装全部槽的最新内核？'
-              : `重装所选 ${hopIds.length} 槽？`
-        }
-        desc={
-          hopIds.length === 1
-            ? '按该槽当前数据面铺内核并重启 rust kernel。不改凭证，不删容器。'
-            : pullLatest
-              ? '先从 GitHub 拉 wrap kernel、cli-node、cc-node 和 crag kernel，再按各槽数据面逐槽换上。不改凭证，不删容器。'
-              : '按各槽当前数据面铺仓内内核并显示进度。不改凭证，不删容器。'
+          <>
+            {confirmedMigration
+              ? '确认使用本机有效订阅，为此槽位换签所选发行包的授权，再安装并重启 CRAG。校验失败会明确报错；不会自动改用其他发行包。'
+              : confirm?.mode === 'crag-update'
+                ? '只替换 CRAG 发行包并重启，内核类型、凭据和工作数据不变；已是锁定版本的槽位已跳过。'
+                : '按所选内核安装并重启，健康检查完成后恢复调度；手动关闭和凭证限制保留。凭据和工作数据不变。'}
+            {confirmedCrag ? (
+              <>
+                <p className='mt-2'>
+                  CRAG 会在停机前校验授权和运行名额。校验未通过的 VM 不会停机。
+                </p>
+                <p className='mt-2 wrap-anywhere'>
+                  CRAG 安装版本：{confirmedCragTag || '未记录'}
+                  {confirmedCragLabel && confirmedCragLabel !== confirmedCragTag
+                    ? `（${confirmedCragLabel}）`
+                    : null}
+                </p>
+              </>
+            ) : null}
+          </>
         }
         confirmText={
-          hopIds.length === 1
-            ? '替换'
-            : hopIds.length === vms.length
-              ? '全部重装'
-              : '开始重装'
+          confirmedMigration
+            ? '确认迁移并安装'
+            : confirm?.mode === 'crag-update'
+              ? '升级并重启'
+              : '重装并重启'
         }
         cancelBtnText='取消'
-        isLoading={hopBusy}
+        disabled={!canEdit || busy}
+        destructive
+        className='motion-reduce:animate-none [&_button]:min-h-11'
         handleConfirm={() => {
-          const ids = hopIds
-          const pull = ids.length === 1 ? false : pullLatest
-          setHopOpen(false)
-          void runHop(ids, pull)
+          if (confirm && canEdit && !busy)
+            void runInstall(confirm.targets, confirm.mode)
         }}
       >
-        {hopIds.length === 1 ? null : (
-          <label className='flex items-center gap-2 text-sm'>
-            <Checkbox
-              checked={pullLatest}
-              onCheckedChange={(v) => setPullLatest(v === true)}
-            />
-            先拉取 GitHub 最新 wrap/crag
-          </label>
-        )}
+        <ul className='max-h-56 space-y-2 overflow-y-auto rounded-lg bg-muted/50 p-3 text-sm'>
+          {confirmTargets?.map((target) => (
+            <li
+              key={target.id}
+              className='flex items-center justify-between gap-3'
+            >
+              <span className='min-w-0 truncate'>
+                {vmById.get(target.id)?.name || target.id}
+              </span>
+              <span className='shrink-0 font-medium'>
+                {KERNEL_NAMES[target.kernel]}
+                {target.expected_tag ? ` ${target.expected_tag}` : ''}
+              </span>
+            </li>
+          ))}
+        </ul>
       </ConfirmDialog>
+      {licenseVm ? (
+        <KernelLicenseDialog
+          key={licenseVm.id}
+          vm={licenseVm}
+          onClose={() => setLicenseVm(null)}
+        />
+      ) : null}
     </PageHeader>
   )
 }

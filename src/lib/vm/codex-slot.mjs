@@ -3,11 +3,23 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { atomicWriteJson, invalidateReadCache, readJsonCached } from './vm-file.mjs'
+import { atomicWriteJson, readJsonCached } from './vm-file.mjs'
 import { isCodexVm } from '../protocol/codex-route.mjs'
-import { buildCodexUsageView, extraToCodexSnapshot } from '../protocol/codex-usage.mjs'
+import {
+  buildCodexUsageView,
+  codexQuotaPark,
+  extraToCodexSnapshot,
+  hasSpendableCodexCredits,
+} from '../protocol/codex-usage.mjs'
+import { openaiClaimsFromIdToken, openaiIdentityFromOauthTokens } from '../oauth/openai-jwt.mjs'
+import { applyUnschedulable } from '../pool/schedule-state.mjs'
+import { buildCodexRuntimeFromVm, getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
 
 export { isCodexVm }
+
+export function openaiUsageAccountId(accountId) {
+  return accountId ? `openai:${accountId}` : null
+}
 
 export function codexCredentialPath(projectRoot, vmId) {
   return path.join(projectRoot, 'vms', vmId, 'codex-credentials.json')
@@ -27,44 +39,9 @@ export function writeCodexAccounts(projectRoot, vmId, accounts) {
   if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
   atomicWriteJson(
     codexCredentialPath(projectRoot, vmId),
-    { accounts: Array.isArray(accounts) ? accounts : [] },
+    { accounts: Array.isArray(accounts) ? accounts.map(enrichCodexAccountIdentity) : [] },
     { mode: 0o600 },
   )
-}
-
-function schedulingValue(value, max) {
-  const number = Number(value)
-  if (!Number.isFinite(number)) return 0
-  return Math.max(0, Math.min(max, Math.trunc(number)))
-}
-
-/**
- * Keep the kernel-owned account limits aligned with the panel VM policy.
- * Missing credentials stay missing; this function never creates a blank
- * credential file and only writes when a stored value actually changed.
- */
-export function syncCodexAccountScheduling(projectRoot, vm = {}) {
-  if (!projectRoot || !vm?.id || !isCodexVm(vm)) {
-    return { updated: false, account_count: 0, max_concurrency: 0, rpm: 0 }
-  }
-  // kin-codex-kernel owns this file too and may rewrite it without changing
-  // the cache signature (mtime, size and inode). Scheduling reconciliation
-  // must observe the kernel's latest bytes rather than a cached pre-hop copy.
-  invalidateReadCache(codexCredentialPath(projectRoot, vm.id))
-  const accounts = readCodexAccounts(projectRoot, vm.id)
-  const maxConcurrency = schedulingValue(vm.policy?.maxConcurrency, 256)
-  const rpm = schedulingValue(vm.policy?.maxRpm, 1_000_000)
-  if (!accounts.length) {
-    return { updated: false, account_count: 0, max_concurrency: maxConcurrency, rpm }
-  }
-  let updated = false
-  const next = accounts.map((account) => {
-    if (Number(account?.max_concurrency) === maxConcurrency && Number(account?.rpm) === rpm) return account
-    updated = true
-    return { ...account, max_concurrency: maxConcurrency, rpm }
-  })
-  if (updated) writeCodexAccounts(projectRoot, vm.id, next)
-  return { updated, account_count: next.length, max_concurrency: maxConcurrency, rpm }
 }
 
 function firstString(...values) {
@@ -155,12 +132,11 @@ function accountFromTokens(source, access, refresh, idToken) {
     source?.accountId,
     nested.accountId,
   )
-  const email = firstString(source?.email, nested.email, nested.id)
+  const email = firstString(source?.email, nested.email)
   const expiresAt = Number(source?.expires_at || nested.expires_at || 0)
   const rpm = Number(source?.rpm ?? nested.rpm)
   const conc = Number(source?.max_concurrency ?? nested.max_concurrency)
-  return {
-    id: email || chatgptAccountId || 'codex',
+  const account = enrichCodexAccountIdentity({
     access_token: access,
     refresh_token: refresh,
     id_token: idToken,
@@ -169,7 +145,11 @@ function accountFromTokens(source, access, refresh, idToken) {
     email: email || null,
     rpm: Number.isFinite(rpm) && rpm > 0 ? rpm : 0,
     max_concurrency: Number.isFinite(conc) && conc > 0 ? conc : 0,
-  }
+  })
+  // Older kernel exports used the email as their account id. Other ids are not emails.
+  const legacyId = firstString(nested.id)
+  if (!account.email && /^[^\s@]+@[^\s@]+$/.test(legacyId)) account.email = legacyId
+  return { ...account, id: account.email || account.chatgpt_account_id || 'codex' }
 }
 
 function parseTokenList(text, mode) {
@@ -279,19 +259,163 @@ export function parseCodexImportPayload(body = {}) {
   return parseCodexCredentialInput(body, { mode })
 }
 
-export function upsertCodexAccount(projectRoot, vmId, patch = {}) {
+export function enrichCodexAccountIdentity(account = {}) {
+  const next = { ...account }
+  const idToken = firstString(next.id_token, next.idToken)
+  if (idToken) {
+    const idClaims = openaiClaimsFromIdToken(idToken)
+    if (idClaims.has_chatgpt_subscription_active_until) {
+      next.chatgpt_subscription_active_until = idClaims.chatgpt_subscription_active_until
+    }
+    if (idClaims.has_chatgpt_plan_type) {
+      next.chatgpt_plan_type = idClaims.chatgpt_plan_type
+    }
+  }
+  const fromTokens = openaiIdentityFromOauthTokens(next)
+  if (!firstString(next.email)) next.email = fromTokens.email || null
+  if (!firstString(next.chatgpt_account_id)) {
+    next.chatgpt_account_id = fromTokens.chatgpt_account_id || null
+  }
+  if (!idToken && !firstString(next.chatgpt_subscription_active_until)) {
+    next.chatgpt_subscription_active_until = fromTokens.chatgpt_subscription_active_until || null
+  }
+  return next
+}
+
+export function upsertCodexAccount(projectRoot, vmId, patch = {}, { replaceCredentials = false } = {}) {
   const accounts = readCodexAccounts(projectRoot, vmId)
-  const cur = { ...(accounts[0] || {}) }
-  Object.assign(cur, patch)
+  const previous = { ...(accounts[0] || {}) }
+  // Importing another account must not inherit the previous account's tokens or identity.
+  // Refreshes still retain metadata when the provider omits it from the response.
+  if (replaceCredentials) {
+    for (const key of [
+      'id',
+      'email',
+      'chatgpt_account_id',
+      'chatgpt_subscription_active_until',
+      'chatgpt_plan_type',
+      'access_token',
+      'refresh_token',
+      'id_token',
+      'expires_at',
+    ]) {
+      delete previous[key]
+    }
+  }
+  const cur = enrichCodexAccountIdentity({ ...previous, ...patch })
   if (!cur.id) cur.id = cur.email || cur.chatgpt_account_id || 'codex'
   if (!accounts.length) accounts.push(cur)
   else accounts[0] = cur
   writeCodexAccounts(projectRoot, vmId, accounts)
+  const store = getActiveCodexRuntimeStore()
+  if (store) {
+    let baseVm = null
+    try {
+      baseVm = readJsonCached(path.join(projectRoot, 'vms', `${vmId}.json`))
+    } catch {}
+    store.patch(
+      vmId,
+      baseVm,
+      (draft) => {
+        draft.email = cur.email || (replaceCredentials ? null : draft.email)
+        draft.chatgpt_account_id = cur.chatgpt_account_id || (replaceCredentials ? null : draft.chatgpt_account_id)
+        draft.chatgpt_plan_type = cur.chatgpt_plan_type || (replaceCredentials ? null : draft.chatgpt_plan_type)
+        draft.subscription_active_until =
+          cur.chatgpt_subscription_active_until || (replaceCredentials ? null : draft.subscription_active_until)
+        if (replaceCredentials) {
+          draft.refresh_error = null
+          draft.refresh_error_at = null
+        }
+      },
+      { critical: replaceCredentials },
+    )
+  }
   return cur
 }
 
-export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredits, planType } = {}) {
-  if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
+/** Drop stale manual parks when window caps no longer apply; same contract as persistCodexUsage. */
+function reconcileCodexLimitedUntil(vm, now = Date.now()) {
+  if (!vm.codex?.extra || typeof vm.codex.extra !== 'object') return
+  const parked = codexQuotaPark({ ...vm.codex.extra, codex_limited_until: null }, now, {
+    waiveWindowCaps: hasSpendableCodexCredits(vm, now),
+  })
+  vm.codex.extra = { ...vm.codex.extra }
+  if (parked.limited) vm.codex.extra.codex_limited_until = new Date(parked.until).toISOString()
+  else delete vm.codex.extra.codex_limited_until
+}
+
+/**
+ * Persist codex OAuth refresh health onto the vm ticket. Without this, a dead
+ * credential lived only in scheduler memory: vm.codex.has_access/has_refresh are
+ * import-time snapshots, so a revoked slot kept looking healthy on the panel for
+ * days (its quota snapshot just went stale). Writing the top-level refresh_error
+ * reuses the panel / availability fallback chains that already read it, and the
+ * next successful quota snapshot clears the mark again. Only structural OAuth
+ * failures should be marked — transient network/upstream errors stay unmarked.
+ */
+export function persistCodexCredentialState(projectRoot, vmId, { error = null, at = null } = {}) {
+  if (!projectRoot || !vmId) return null
+  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
+  let rawVm
+  try {
+    rawVm = readJsonCached(file)
+  } catch {
+    return null
+  }
+  if (!rawVm || typeof rawVm !== 'object') return null
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
+  const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
+  const code = error ? String(error) : null
+  if ((vm.refresh_error || null) === code && (vm.codex?.refresh_error || null) === code) return vm
+  vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
+  const errorAt = code ? at || new Date().toISOString() : null
+  if (code) {
+    vm.refresh_error = code
+    vm.codex.refresh_error = code
+    vm.codex.refresh_error_at = errorAt
+  } else {
+    delete vm.refresh_error
+    delete vm.codex.refresh_error
+    delete vm.codex.refresh_error_at
+  }
+  if (bypassVmJson) {
+    store.noteVmJsonWriteAvoided(1)
+    store.patch(
+      vmId,
+      vm,
+      (draft) => {
+        draft.refresh_error = code
+        draft.refresh_error_at = errorAt
+      },
+      { critical: true },
+    )
+  } else {
+    atomicWriteJson(file, vm, { mode: 0o600 })
+    if (store) {
+      store.patch(
+        vmId,
+        vm,
+        (draft) => {
+          draft.refresh_error = code
+          draft.refresh_error_at = errorAt
+        },
+        { critical: true },
+      )
+    }
+  }
+  return vm
+}
+
+/**
+ * Codex grant 死亡（token_revoked / invalidated oauth token）：对齐 claude 池
+ * markVmRefreshError 的落点，复用 schedule-state 权威 mutator 写四态
+ * unschedulable（仅操作员导入可清）并停调度。上游吊销文案靠 5 分钟内存 hold
+ * 挡不住，必须落盘摘池，面板才能显示「不可调度 · 凭证吊销」。
+ * 已有其他 unschedulable 诊断（如 organization_disabled）不覆盖，保留原判词。
+ */
+export function markCodexGrantDead(projectRoot, vmId, detail = null, { tokenVersion = null } = {}) {
+  if (!projectRoot || !vmId) return null
   const file = path.join(projectRoot, 'vms', `${vmId}.json`)
   let vm
   try {
@@ -300,10 +424,56 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
     return null
   }
   if (!vm || typeof vm !== 'object') return null
+  if (vm.unschedulable?.reason) return vm
+  // 磁盘票在本次 401 之后被操作员换新（重导入/revive）：迟到 park 不得打死新票。
+  if (tokenVersion != null && vm.codex?._token_version != null && Number(vm.codex._token_version) > tokenVersion) {
+    return vm
+  }
+  const message = String(detail?.description || detail?.error || detail || '').slice(0, 300) || null
+  // 复用四态权威 mutator：字段推导（schedulable/schedule_manual/…）与 claude 池同源。
+  applyUnschedulable(vm, 'oauth_revoked', { message, upstream: detail?.status || null })
+  if (String(vm.status || '').toLowerCase() === 'running') vm.status = 'paused'
+  atomicWriteJson(file, vm, { mode: 0o600 })
+  const store = getActiveCodexRuntimeStore()
+  if (store) {
+    store.patch(
+      vmId,
+      vm,
+      (draft) => {
+        draft.refresh_error = 'oauth_revoked'
+        draft.refresh_error_at = new Date().toISOString()
+      },
+      { critical: true },
+    )
+  }
+  return vm
+}
+
+export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredits, credits, planType, now } = {}) {
+  if (!projectRoot || !vmId) throw new Error('projectRoot and vmId required')
+  const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
+  const file = path.join(projectRoot, 'vms', `${vmId}.json`)
+  let rawVm
+  try {
+    rawVm = readJsonCached(file)
+  } catch {
+    return null
+  }
+  if (!rawVm || typeof rawVm !== 'object') return null
+  const store = getActiveCodexRuntimeStore()
+  const bypassVmJson = Boolean(store?.shouldBypassVmJsonHotWrite?.())
+  const vm = store ? structuredClone(store.mergeVm(rawVm)) : { ...rawVm }
   vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
   if (extra && typeof extra === 'object') {
     vm.codex.extra = { ...(vm.codex.extra || {}), ...extra }
     vm.codex.usage = buildCodexUsageView(extraToCodexSnapshot(vm.codex.extra))
+  }
+  if (credits) vm.codex.credits = credits
+  if (extra && typeof extra === 'object') {
+    reconcileCodexLimitedUntil(vm, stampNow)
+  } else if (credits && hasSpendableCodexCredits(vm, stampNow) && vm.codex.extra?.codex_limited_until) {
+    vm.codex.extra = { ...vm.codex.extra }
+    delete vm.codex.extra.codex_limited_until
   }
   const plan = String(planType || '').trim()
   if (plan) vm.codex.plan_type = plan
@@ -318,14 +488,31 @@ export function persistCodexQuotaSnapshot(projectRoot, vmId, { extra, resetCredi
       fetched_at: resetCredits.fetched_at || new Date().toISOString(),
     }
   }
-  vm.updated_at = new Date().toISOString()
-  atomicWriteJson(file, vm, { mode: 0o600 })
+  // A live quota sample means the credential just worked: clear any stale refresh mark.
+  if (vm.refresh_error || vm.codex?.refresh_error) {
+    delete vm.refresh_error
+    vm.codex = { ...vm.codex }
+    delete vm.codex.refresh_error
+    delete vm.codex.refresh_error_at
+  }
+  vm.updated_at = new Date(stampNow).toISOString()
+  if (bypassVmJson) {
+    store.noteVmJsonWriteAvoided(1)
+    store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
+  } else {
+    atomicWriteJson(file, vm, { mode: 0o600 })
+    if (store) {
+      store.put(vmId, buildCodexRuntimeFromVm(vm, { now: stampNow }), { critical: true, now: stampNow })
+    }
+  }
   return vm
 }
 
-export function summarizeCodexSlot(projectRoot, vm = {}) {
+export function summarizeCodexSlot(projectRoot, rawVm = {}) {
+  const store = getActiveCodexRuntimeStore()
+  const vm = store && rawVm?.id ? store.mergeVm(rawVm) : rawVm
   const accounts = projectRoot && vm?.id ? readCodexAccounts(projectRoot, vm.id) : []
-  const first = accounts[0] || {}
+  const first = enrichCodexAccountIdentity(accounts[0] || {})
   const extra = vm.codex?.extra || vm.codex_extra || {}
   // extra is the source of truth; the stored view is only a fallback for slots without extra.
   const usage = buildCodexUsageView(Object.keys(extra).length ? extraToCodexSnapshot(extra) : vm.codex?.usage || {})
@@ -339,9 +526,17 @@ export function summarizeCodexSlot(projectRoot, vm = {}) {
     email: first.email || vm.codex?.email || vm.email || null,
     expires_at: first.expires_at || vm.codex?.expires_at || null,
     chatgpt_account_id: first.chatgpt_account_id || vm.codex?.chatgpt_account_id || null,
+    chatgpt_subscription_active_until:
+      first.chatgpt_subscription_active_until || vm.codex?.chatgpt_subscription_active_until || null,
+    chatgpt_plan_type: first.chatgpt_plan_type || vm.codex?.chatgpt_plan_type || null,
     account_count: accounts.length,
     usage,
     reset_credits: vm.codex?.reset_credits || null,
+    credits: vm.codex?.credits || null,
     plan_type: vm.codex?.plan_type || null,
+    // 凭证健康状态透出：oauth_revoked=吊销 / refresh_rejected=刷新被拒 / null=健康。
+    // 面板据此显示具体状态而非笼统「受限」。
+    refresh_error: vm.codex?.refresh_error || vm.refresh_error || null,
+    refresh_error_at: vm.codex?.refresh_error_at || null,
   }
 }

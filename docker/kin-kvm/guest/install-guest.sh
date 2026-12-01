@@ -1,8 +1,10 @@
 #!/bin/sh
-# First boot only (cloud-init runcmd). Copies units/scripts from cidata,
-# installs 9p kernel modules when the cloud image omitted them, enables
-# systemd units. A single reboot is allowed if a new kernel/modules package
-# was installed.
+# First boot only (cloud-init runcmd; see guest/user-data). Copies units/scripts
+# from cidata into /usr/local/sbin and /etc/systemd/system — not re-run on later
+# boots when instance-id is stable. New cidata requires a recreated kin-kvm runner
+# container (not stop/start alone); see docs/crag-kvm.md «Guest 启动脚本升级».
+# Installs 9p kernel modules when the cloud image omitted them, enables systemd
+# units. A single reboot is allowed if a new kernel/modules package was installed.
 set -eu
 
 log() { echo "kin-guest-install: $*" >&2; }
@@ -26,6 +28,8 @@ fi
 install_files() {
   install -m 0755 "$SEED/kin-guest-setup" /usr/local/sbin/kin-guest-setup
   install -m 0755 "$SEED/kin-kernel-start" /usr/local/sbin/kin-kernel-start
+  install -m 0755 "$SEED/kin-crag-apparmor" /usr/local/sbin/kin-crag-apparmor
+  install -m 0755 "$SEED/kin-kernel-cpu" /usr/local/sbin/kin-kernel-cpu
   install -m 0755 "$SEED/kin-kernel-relay.py" /usr/local/sbin/kin-kernel-relay
   install -m 0644 "$SEED/kin-guest-setup.service" /etc/systemd/system/kin-guest-setup.service
   install -m 0644 "$SEED/kin-kernel.service" /etc/systemd/system/kin-kernel.service

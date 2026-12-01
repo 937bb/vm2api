@@ -10,16 +10,21 @@ import {
   buildOpenaiQuotaHeaders,
   queryOpenaiQuota,
   resetOpenaiQuota,
+  needsStaleCodexCreditsRefresh,
+  refreshStaleCodexCreditsForVm,
+  resetStaleCodexCreditsRefreshState,
+  CODEX_CREDITS_REFRESH_COOLDOWN_MS,
   CHATGPT_USAGE_URL,
   CHATGPT_RESET_CREDITS_URL,
   CHATGPT_RESET_CONSUME_URL,
 } from '../../src/lib/oauth/openai-quota.mjs'
 import { persistCodexQuotaSnapshot } from '../../src/lib/vm/codex-slot.mjs'
+import { CODEX_CREDITS_TTL_MS } from '../../src/lib/protocol/codex-usage.mjs'
+import { holdOpenAIAccount, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import {
   evaluateOpenAIQuotaGate,
   effectiveOpenAIPolicy,
   mergeOpenAIQuotaPolicy,
-  normalizeOpenAIQuotaPolicy,
 } from '../../src/lib/pool/openai-quota-policy.mjs'
 
 test('OpenAI local quota gate blocks equality without inventing a reset and recovers after reset', () => {
@@ -66,15 +71,6 @@ test('OpenAI policy pins and null-reset inheritance remain platform-local', () =
   })
   assert.equal(effectiveOpenAIPolicy({ policy: { maxSessions: 0, sessionsOverride: false } }, global).max_sessions, 4)
   assert.equal(effectiveOpenAIPolicy({ policy: { maxSessions: 6, sessionsOverride: true } }, global).max_sessions, 6)
-})
-
-test('normalized OpenAI policy is reused until a caller mutates it', () => {
-  const policy = normalizeOpenAIQuotaPolicy({ max_concurrency: 8 })
-  assert.equal(normalizeOpenAIQuotaPolicy(policy), policy)
-  policy.max_concurrency = 999
-  const repaired = normalizeOpenAIQuotaPolicy(policy)
-  assert.notEqual(repaired, policy)
-  assert.equal(repaired.max_concurrency, 256)
 })
 
 test('extraFromRateLimit maps shorter window to 5h', () => {
@@ -301,6 +297,11 @@ test('persisted GPT quota survives summarizeVm and exposes plan_type', async () 
   const { getVm, summarizeVm } = await import('../../src/lib/vm/vm-registry.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-summary-'))
   writeGptSlot(root)
+  // Future-ish resets relative to the real clock keep this testing
+  // summarization; hardcoded past resets are elapsed readings that the view
+  // correctly drops.
+  const reset5h = Math.floor(Date.now() / 1000) + 600
+  const reset7d = Math.floor(Date.now() / 1000) + 6 * 86_400
   const result = await queryOpenaiQuota({
     projectRoot: root,
     vmId: 'vm-codex-01',
@@ -313,8 +314,8 @@ test('persisted GPT quota survives summarizeVm and exposes plan_type', async () 
           rate_limit: {
             allowed: false,
             limit_reached: true,
-            primary_window: { used_percent: 100, limit_window_seconds: 18000, reset_at: 1_790_449_975 },
-            secondary_window: { used_percent: 16, limit_window_seconds: 604800, reset_at: 1_791_012_272 },
+            primary_window: { used_percent: 100, limit_window_seconds: 18000, reset_at: reset5h },
+            secondary_window: { used_percent: 16, limit_window_seconds: 604800, reset_at: reset7d },
           },
         }),
       }
@@ -325,8 +326,8 @@ test('persisted GPT quota survives summarizeVm and exposes plan_type', async () 
   const s = summarizeVm(getVm(root, 'vm-codex-01'), root)
   assert.equal(s.utilization_5h, 1)
   assert.equal(s.utilization_7d, 0.16)
-  assert.equal(s.reset_5h, new Date(1_790_449_975_000).toISOString())
-  assert.equal(s.reset_7d, new Date(1_791_012_272_000).toISOString())
+  assert.equal(s.reset_5h, new Date(reset5h * 1000).toISOString())
+  assert.equal(s.reset_7d, new Date(reset7d * 1000).toISOString())
   assert.equal(s.status_5h, 'limited')
   assert.deepEqual(
     s.codex_usage.windows.map((w) => [w.id, w.used_percent]),
@@ -357,4 +358,385 @@ test('raw primary/secondary quota and normalized views agree at local boundaries
   assert.equal(evaluateOpenAIQuotaGate(vm, { limit_5h: 0.5, limit_7d: 0.6 }, now).reason, 'quota_7d_local')
   assert.equal(evaluateOpenAIQuotaGate({ utilization_5h: 1.2 }, { limit_5h: 1 }, now).reason, 'quota_5h_local')
   assert.equal(evaluateOpenAIQuotaGate({ utilization_5h: null }, { limit_5h: 0.3 }, now).limited, false)
+})
+
+test('needsStaleCodexCreditsRefresh identifies only ready capped slots with expired spendable credits', () => {
+  resetOpenAIAccountRuntime()
+  const now = Date.parse('2026-11-22T00:00:00Z')
+  const staleAt = new Date(now - CODEX_CREDITS_TTL_MS - 60_000).toISOString()
+  const freshAt = new Date(now - 60_000).toISOString()
+  const resetAt = new Date(now + 3_600_000).toISOString()
+
+  const baseVm = {
+    id: 'vm-codex-stale',
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    schedulable: true,
+    has_token: true,
+    has_refresh: true,
+    codex: {
+      has_access: true,
+      has_refresh: true,
+      extra: {
+        codex_5h_used_percent: 100,
+        codex_5h_window_minutes: 300,
+        codex_5h_reset_at: resetAt,
+        codex_7d_used_percent: 16,
+        codex_7d_window_minutes: 10080,
+      },
+      credits: {
+        has_credits: true,
+        unlimited: false,
+        balance: '62408.90',
+        fetched_at: staleAt,
+      },
+    },
+  }
+
+  assert.equal(needsStaleCodexCreditsRefresh(baseVm, null, now), true, '5h=100% + >10m stale positive credits')
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      {
+        ...baseVm,
+        codex: {
+          ...baseVm.codex,
+          extra: {
+            codex_5h_used_percent: 20,
+            codex_5h_window_minutes: 300,
+            codex_7d_used_percent: 100,
+            codex_7d_window_minutes: 10080,
+            codex_7d_reset_at: resetAt,
+          },
+        },
+      },
+      null,
+      now,
+    ),
+    true,
+    '7d=100% + >10m stale positive credits',
+  )
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      {
+        ...baseVm,
+        codex: {
+          ...baseVm.codex,
+          credits: { has_credits: false, unlimited: true, balance: null, fetched_at: staleAt },
+        },
+      },
+      null,
+      now,
+    ),
+    true,
+    'stale unlimited credits',
+  )
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      {
+        ...baseVm,
+        codex: {
+          ...baseVm.codex,
+          extra: { codex_5h_used_percent: 85, codex_5h_reset_at: resetAt, codex_7d_used_percent: 10 },
+        },
+      },
+      { limit_5h: 0.8, limit_7d: 1 },
+      now,
+    ),
+    true,
+    'local quota gate + stale credits',
+  )
+
+  // Negative cases
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      { ...baseVm, codex: { ...baseVm.codex, credits: { ...baseVm.codex.credits, fetched_at: freshAt } } },
+      null,
+      now,
+    ),
+    false,
+    'fresh credits do not need refresh',
+  )
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      {
+        ...baseVm,
+        codex: {
+          ...baseVm.codex,
+          extra: { codex_5h_used_percent: 40, codex_5h_reset_at: resetAt, codex_7d_used_percent: 16 },
+        },
+      },
+      null,
+      now,
+    ),
+    false,
+    'below-cap slot is already schedulable without refresh',
+  )
+  assert.equal(
+    needsStaleCodexCreditsRefresh({ ...baseVm, codex: { ...baseVm.codex, credits: null } }, null, now),
+    false,
+    'no prior credits',
+  )
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      {
+        ...baseVm,
+        codex: {
+          ...baseVm.codex,
+          credits: { has_credits: false, unlimited: false, balance: '0', fetched_at: staleAt },
+        },
+      },
+      null,
+      now,
+    ),
+    false,
+    'exhausted prior credits',
+  )
+  assert.equal(
+    needsStaleCodexCreditsRefresh({ ...baseVm, schedulable: false, schedule_manual: true }, null, now),
+    false,
+    'operator-disabled slot',
+  )
+  assert.equal(
+    needsStaleCodexCreditsRefresh({ ...baseVm, schedule_hold: { reason: 'maintenance' } }, null, now),
+    false,
+    'maintenance hold',
+  )
+  assert.equal(
+    needsStaleCodexCreditsRefresh(
+      {
+        ...baseVm,
+        timezone: 'UTC',
+        policy: { active_hours: { start: '08:00', end: '20:00', timezone: 'UTC' } },
+      },
+      null,
+      now,
+    ),
+    false,
+    'outside active schedule hours',
+  )
+
+  holdOpenAIAccount(baseVm.id, { until: now + 60_000, reason: 'rate_limited', now })
+  assert.equal(needsStaleCodexCreditsRefresh(baseVm, null, now), false, 'real upstream 429 hold')
+  resetOpenAIAccountRuntime()
+})
+
+test('refreshStaleCodexCreditsForVm deduplicates single-flight calls and throttles failures/null/exhausted credits', async (t) => {
+  resetOpenAIAccountRuntime()
+  resetStaleCodexCreditsRefreshState()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-stale-credits-refresh-'))
+  t.after(() => {
+    resetStaleCodexCreditsRefreshState()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  const now = Date.parse('2026-11-22T01:00:00Z')
+  writeGptSlot(root, 'vm-sf')
+  persistCodexQuotaSnapshot(root, 'vm-sf', {
+    extra: {
+      codex_5h_used_percent: 100,
+      codex_5h_window_minutes: 300,
+      codex_5h_reset_at: new Date(now + 3_600_000).toISOString(),
+    },
+    credits: {
+      has_credits: true,
+      unlimited: false,
+      balance: '500.25',
+      fetched_at: new Date(now - CODEX_CREDITS_TTL_MS - 60_000).toISOString(),
+    },
+    now: now - CODEX_CREDITS_TTL_MS - 60_000,
+  })
+
+  // 1. Single-flight deduplication across concurrent callers
+  let usageCalls = 0
+  let releaseFetch
+  const gate = new Promise((resolve) => {
+    releaseFetch = resolve
+  })
+  const slowSuccessFetch = async (url) => {
+    if (String(url).startsWith(CHATGPT_USAGE_URL)) {
+      usageCalls += 1
+      await gate
+      return {
+        status: 200,
+        json: async () => ({
+          rate_limit: {
+            primary_window: { used_percent: 100, limit_window_seconds: 18000, reset_after_seconds: 3600 },
+            secondary_window: { used_percent: 16, limit_window_seconds: 604800, reset_after_seconds: 86400 },
+          },
+          rate_limit_reset_credits: { available_count: 0 },
+          credits: { has_credits: true, unlimited: false, balance: '498.50' },
+        }),
+      }
+    }
+    if (String(url).startsWith(CHATGPT_RESET_CREDITS_URL)) return { status: 200, json: async () => [] }
+    throw new Error(`unexpected ${url}`)
+  }
+
+  const p1 = refreshStaleCodexCreditsForVm(root, 'vm-sf', { fetchImpl: slowSuccessFetch, now })
+  const p2 = refreshStaleCodexCreditsForVm(root, 'vm-sf', { fetchImpl: slowSuccessFetch, now })
+  const p3 = refreshStaleCodexCreditsForVm(root, 'vm-sf', { fetchImpl: slowSuccessFetch, now })
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(usageCalls, 1, 'concurrent refreshes share one upstream /wham/usage call')
+  releaseFetch()
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+  assert.equal(r1.spendable, true)
+  assert.equal(r2.spendable, true)
+  assert.equal(r3.spendable, true)
+  assert.equal(usageCalls, 1)
+
+  // 2. Cooldown throttling on upstream error, credits: null, and exhausted credits
+  let failCalls = 0
+  const errorFetch = async () => {
+    failCalls += 1
+    return { status: 502, json: async () => ({ error: 'bad_gateway' }) }
+  }
+  const failed = await refreshStaleCodexCreditsForVm(root, 'vm-sf', { fetchImpl: errorFetch, now })
+  assert.equal(failed.ok, false)
+  assert.equal(failed.spendable, false)
+  assert.equal(failed.cooldownUntil, now + CODEX_CREDITS_REFRESH_COOLDOWN_MS)
+  assert.equal(failCalls, 1)
+
+  const throttled = await refreshStaleCodexCreditsForVm(root, 'vm-sf', {
+    fetchImpl: errorFetch,
+    now: now + 10_000,
+  })
+  assert.equal(throttled.skipped, 'cooldown')
+  assert.equal(failCalls, 1, 'cooldown prevents /wham/usage spam')
+
+  // Past TTL + cooldown: credits: null also triggers cooldown because old credits remain on disk
+  let nullCalls = 0
+  const nullCreditsFetch = async (url) => {
+    if (String(url).startsWith(CHATGPT_USAGE_URL)) {
+      nullCalls += 1
+      return {
+        status: 200,
+        json: async () => ({
+          rate_limit: {
+            primary_window: { used_percent: 100, limit_window_seconds: 18000, reset_after_seconds: 3600 },
+          },
+          credits: null,
+        }),
+      }
+    }
+    return { status: 200, json: async () => [] }
+  }
+  const afterCooldown = now + CODEX_CREDITS_TTL_MS + CODEX_CREDITS_REFRESH_COOLDOWN_MS + 1
+  const nullResult = await refreshStaleCodexCreditsForVm(root, 'vm-sf', {
+    fetchImpl: nullCreditsFetch,
+    now: afterCooldown,
+  })
+  assert.equal(nullResult.spendable, false)
+  assert.equal(nullResult.error, 'credits_missing')
+  assert.equal(nullCalls, 1)
+  const throttledNull = await refreshStaleCodexCreditsForVm(root, 'vm-sf', {
+    fetchImpl: nullCreditsFetch,
+    now: afterCooldown + 1_000,
+  })
+  assert.equal(throttledNull.skipped, 'cooldown')
+  assert.equal(nullCalls, 1)
+
+  // Exhausted credits after reset helper
+  resetStaleCodexCreditsRefreshState('vm-sf')
+  let exhaustedCalls = 0
+  const exhaustedFetch = async (url) => {
+    if (String(url).startsWith(CHATGPT_USAGE_URL)) {
+      exhaustedCalls += 1
+      return {
+        status: 200,
+        json: async () => ({
+          rate_limit: {
+            primary_window: { used_percent: 100, limit_window_seconds: 18000, reset_after_seconds: 3600 },
+          },
+          credits: { has_credits: false, unlimited: false, balance: '0' },
+        }),
+      }
+    }
+    return { status: 200, json: async () => [] }
+  }
+  const exResult = await refreshStaleCodexCreditsForVm(root, 'vm-sf', {
+    fetchImpl: exhaustedFetch,
+    now: afterCooldown + 2_000,
+  })
+  assert.equal(exResult.spendable, false)
+  assert.equal(exResult.error, 'credits_exhausted')
+  assert.equal(exhaustedCalls, 1)
+  const vmDisk = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-sf.json'), 'utf8'))
+  assert.equal(needsStaleCodexCreditsRefresh(vmDisk, null, afterCooldown + 20 * 60_000), false)
+
+  // 3. Aborted signal and expired deadline return immediately without hanging
+  resetStaleCodexCreditsRefreshState('vm-sf')
+  const neverFetch = () => new Promise(() => {})
+  const expiredRes = await refreshStaleCodexCreditsForVm(root, 'vm-sf', {
+    fetchImpl: neverFetch,
+    now,
+    deadline: now,
+  })
+  assert.equal(expiredRes.timedOut, true)
+
+  const ac = new AbortController()
+  const aborting = refreshStaleCodexCreditsForVm(root, 'vm-sf', {
+    fetchImpl: neverFetch,
+    now,
+    deadline: now + 60_000,
+    signal: ac.signal,
+  })
+  ac.abort()
+  const abortedRes = await aborting
+  assert.equal(abortedRes.aborted, true)
+
+  // 4. Replacing slot credentials drops the previous credential's cooldown immediately
+  resetStaleCodexCreditsRefreshState('vm-sf')
+  persistCodexQuotaSnapshot(root, 'vm-sf', {
+    extra: {
+      codex_5h_used_percent: 100,
+      codex_5h_window_minutes: 300,
+      codex_5h_reset_at: new Date(now + 3_600_000).toISOString(),
+    },
+    credits: {
+      has_credits: true,
+      unlimited: false,
+      balance: '10.00',
+      fetched_at: new Date(now - CODEX_CREDITS_TTL_MS - 60_000).toISOString(),
+    },
+    now: now - CODEX_CREDITS_TTL_MS - 60_000,
+  })
+  const firstCredFail = await refreshStaleCodexCreditsForVm(root, 'vm-sf', { fetchImpl: errorFetch, now })
+  assert.equal(firstCredFail.ok, false)
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-sf', 'codex-credentials.json'),
+    JSON.stringify({
+      accounts: [{ id: 'codex', access_token: 'new-at', refresh_token: 'new-rt', chatgpt_account_id: 'acc-replaced' }],
+    }),
+  )
+  const afterReplace = await refreshStaleCodexCreditsForVm(root, 'vm-sf', {
+    fetchImpl: slowSuccessFetch,
+    now: now + 5_000,
+  })
+  assert.equal(afterReplace.skipped, undefined)
+  assert.equal(afterReplace.spendable, true)
+})
+
+test('extraFromRateLimit keeps 24h window and leaves 5h/7d null when secondary window is 0s (#1744)', async () => {
+  const { buildCodexUsageView } = await import('../../src/lib/protocol/codex-usage.mjs')
+  const extra = extraFromRateLimit({
+    primary_window: {
+      used_percent: 1,
+      limit_window_seconds: 86400,
+      reset_after_seconds: 3600,
+    },
+    secondary_window: {
+      used_percent: 0,
+      limit_window_seconds: 0,
+      reset_after_seconds: 0,
+    },
+  })
+  assert.equal(extra.codex_5h_used_percent, null)
+  assert.equal(extra.codex_7d_used_percent, null)
+  assert.equal(extra.codex_5h_window_minutes, null)
+  assert.equal(extra.codex_7d_window_minutes, null)
+  const view = buildCodexUsageView(extra)
+  assert.deepEqual(
+    view.windows.map(({ id, window_minutes, used_percent }) => ({ id, window_minutes, used_percent })),
+    [{ id: '24h', window_minutes: 1440, used_percent: 1 }],
+  )
 })

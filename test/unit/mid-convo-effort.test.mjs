@@ -54,7 +54,7 @@ test('issue 383: control after new user stays message-level and top-level effort
   assert.equal(reasoningEffortOf(inbound), 'max')
   const betas = withRequestProtocolBetas([], outbound)
   assert.ok(betas.includes(BETA_MID_CONVERSATION_OUTPUT_CONFIG))
-  assert.ok(betas.includes(BETA_MID_CONVERSATION_SYSTEM))
+  assert.ok(!betas.includes(BETA_MID_CONVERSATION_SYSTEM))
   assert.ok(betas.includes(BETA_EFFORT))
 })
 
@@ -267,11 +267,42 @@ test('withRequestProtocolBetas derives mid-conversation-output-config from messa
   assert.ok(derived.includes('caller-beta'))
   assert.ok(derived.includes(BETA_MID_CONVERSATION_OUTPUT_CONFIG))
   assert.ok(derived.includes(BETA_EFFORT))
-  assert.ok(derived.includes(BETA_MID_CONVERSATION_SYSTEM))
+  assert.ok(!derived.includes(BETA_MID_CONVERSATION_SYSTEM))
   assert.deepEqual(withRequestProtocolBetas(['caller-beta'], { model: 'claude-sonnet-4-6' }), ['caller-beta'])
 })
 
-test('thinking strip keeps empty system effort controls on Opus 5.5', () => {
+test('thread create and continue derive the same output-config beta without replayed effort controls', () => {
+  const create = {
+    model: 'claude-opus-5-5',
+    output_config: { effort: 'high' },
+    thread: { type: 'create' },
+    messages: [
+      { role: 'user', content: 'go' },
+      { role: 'system', content: [], output_config: { effort: 'max' } },
+    ],
+  }
+  const resume = {
+    model: 'claude-opus-5-5',
+    output_config: { effort: 'high' },
+    thread: { type: 'continue', previous_message_id: 'msg_create' },
+    messages: [{ role: 'user', content: 'next' }],
+  }
+  const created = withRequestProtocolBetas(['caller-beta'], create)
+  assert.ok(created.includes(BETA_MID_CONVERSATION_OUTPUT_CONFIG))
+  const continued = withRequestProtocolBetas(['caller-beta'], resume)
+  assert.ok(continued.includes(BETA_MID_CONVERSATION_OUTPUT_CONFIG))
+  assert.ok(!continued.includes(BETA_MID_CONVERSATION_SYSTEM))
+  assert.ok(!created.includes(BETA_MID_CONVERSATION_SYSTEM))
+  const { thread: _thread, ...plain } = resume
+  assert.ok(!withRequestProtocolBetas(['caller-beta'], plain).includes(BETA_MID_CONVERSATION_OUTPUT_CONFIG))
+  assert.ok(
+    !withRequestProtocolBetas([], { ...resume, model: 'claude-sonnet-5' }).includes(
+      BETA_MID_CONVERSATION_OUTPUT_CONFIG,
+    ),
+  )
+})
+
+test('thinking strip keeps empty system effort controls and a valid short signature on Opus 5.5', () => {
   const body = stripInvalidThinkingBlocks({
     model: 'claude-opus-5-5',
     thinking: { type: 'adaptive' },
@@ -287,7 +318,7 @@ test('thinking strip keeps empty system effort controls on Opus 5.5', () => {
   })
   assert.equal(
     body.messages.some((message) => message.role === 'assistant'),
-    false,
+    true,
   )
   assert.equal(
     body.messages.some((message) => message.content?.[0]?.text === 'reminder'),
@@ -324,7 +355,7 @@ test('prepareCliHopBody keeps trailing message-level max on Opus 5.5', () => {
   assert.equal(body.messages[1].content.length, 0)
 })
 
-test('prepareCliHopBody lifts last effort on Sonnet 5 and strips it on Haiku', () => {
+test('prepareCliHopBody lifts last effort on Sonnet 5 and Haiku and leaves effort policy to cli-node', () => {
   const sonnet = prepareCliHopBody({
     model: 'claude-sonnet-5',
     max_tokens: 256,
@@ -349,7 +380,8 @@ test('prepareCliHopBody lifts last effort on Sonnet 5 and strips it on Haiku', (
       { role: 'system', content: [], output_config: { effort: 'max' } },
     ],
   })
-  assert.equal(haiku.output_config, undefined)
+  // 5a4f2f1d: effort policy (including Haiku) belongs to cli-node; Node only lifts the control turn.
+  assert.deepEqual(haiku.output_config, { effort: 'max' })
   assert.equal(
     haiku.messages.some((message) => message.role === 'system' || message.output_config),
     false,

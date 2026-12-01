@@ -11,7 +11,12 @@ import {
   CRS_OFFICIAL_AGENT_PROMPT,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { classifyClient } from '../../src/lib/protocol/client-fingerprint.mjs'
-import { runVmTestChat, buildVmTestInbound, testChatCredentialMode } from '../../src/lib/admin/vm-test-chat.mjs'
+import {
+  runVmTestChat,
+  buildVmTestInbound,
+  testChatCredentialMode,
+  resolveSelfLoopbackBaseUrl,
+} from '../../src/lib/admin/vm-test-chat.mjs'
 
 function seedVm(root, id = 'vm-01') {
   const vms = path.join(root, 'vms')
@@ -115,6 +120,8 @@ test('runVmTestChat loopbacks /v1/messages with x-kin-vm pin and never calls a w
   assert.equal(calls[0].body.stream, true)
   assert.match(String(calls[0].body.messages[0].content || ''), /hello/)
   assert.equal(calls[0].body.system, undefined)
+  assert.deepEqual(calls[0].body.thinking, { type: 'disabled' })
+  assert.equal(calls[0].body.max_tokens, 64)
   assert.equal(result.official_cc_inference, 'cli-hop')
   assert.ok(result.log.some((l) => /\/v1\/messages/.test(l.message)))
   assert.ok(!result.log.some((l) => /Go slot worker|streamGoWorker|callGoWorker/i.test(l.message)))
@@ -179,6 +186,18 @@ test('buildVmTestInbound stays Claude Code shaped for /v1 loopback', () => {
   assert.equal(headers['anthropic-beta'], undefined)
   assert.equal(inbound.stream, true)
 })
+
+test('VM connectivity probes explicitly select disabled or model-required adaptive thinking', () => {
+  for (const [model, type] of [
+    ['claude-haiku-4-5', 'disabled'],
+    ['claude-sonnet-5-5', 'adaptive'],
+  ]) {
+    const { inbound } = buildVmTestInbound({ model, prompt: 'hello', maxTokens: 64 })
+    assert.deepEqual(inbound.thinking, { type })
+    assert.equal(inbound.max_tokens, 64)
+  }
+})
+
 test('health probe mode uses the full official Claude Code prompt', () => {
   const { inbound, headers } = buildVmTestInbound({
     model: 'claude-haiku-4-5',
@@ -189,11 +208,36 @@ test('health probe mode uses the full official Claude Code prompt', () => {
     rewrite: true,
   })
   assert.equal(inbound.system.length, 4)
-  assert.equal(inbound.system[1].text, CRS_OFFICIAL_SYSTEM)
-  assert.equal(inbound.system[2].text, CRS_OFFICIAL_AGENT_PROMPT)
+  assert.equal(inbound.system[0].text, CRS_OFFICIAL_SYSTEM)
+  assert.equal(inbound.system[1].text, CRS_OFFICIAL_AGENT_PROMPT)
+  assert.deepEqual(inbound.system[1].cache_control, { type: 'ephemeral', ttl: '1h' })
+  assert.match(inbound.system[2].text, /# Environment/)
   assert.deepEqual(inbound.system[2].cache_control, { type: 'ephemeral', ttl: '1h' })
-  assert.match(inbound.system[3].text, /# Environment/)
-  assert.equal(isOfficialClaudeCodeTraffic(headers, inbound), true)
+  // Incomplete synthetic probe stub (non-UUIDv4 sessionId, no anthropic-beta / Stainless retry+timeout)
+  // must fail closed under strict official Claude Code verification.
+  assert.equal(isOfficialClaudeCodeTraffic(headers, inbound), false)
+
+  // A full realistic official Claude Code header bundle + UUIDv4 session passes strict verification.
+  const fullSessionId = '11111111-2222-4333-8444-555555555555'
+  const fullHeaders = {
+    ...headers,
+    'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
+    'anthropic-dangerous-direct-browser-access': 'true',
+    'x-stainless-retry-count': '0',
+    'x-stainless-timeout': '600',
+    'x-claude-code-session-id': fullSessionId,
+  }
+  const fullInbound = {
+    ...inbound,
+    metadata: {
+      user_id: JSON.stringify({
+        device_id: 'a'.repeat(64),
+        account_uuid: '',
+        session_id: fullSessionId,
+      }),
+    },
+  }
+  assert.equal(isOfficialClaudeCodeTraffic(fullHeaders, fullInbound), true)
 })
 
 test('runVmTestChat reports cli-hop when slot engine is rust', async (t) => {
@@ -232,8 +276,8 @@ test('runVmTestChat reports cli-hop when slot engine is rust', async (t) => {
   assert.equal(result.debug.inbound_class, 'cli_hop_passthrough')
   assert.equal(calls[0].headers['user-agent'], 'kin-console-test/1.0')
   assert.equal(calls[0].body.system, undefined)
-  assert.ok(result.log.some((l) => /cli-hop wrap/.test(l.message)))
-  assert.ok(result.log.some((l) => /cli-hop CLI 官方提示词/.test(l.message)))
+  assert.ok(result.log.some((l) => /cli-node \+ wrap kernel/.test(l.message)))
+  assert.ok(result.log.some((l) => /cli-hop · CLI 官方提示词/.test(l.message)))
 })
 
 test('runVmTestChat reports crag dataplane when routing says crag', async (t) => {
@@ -243,7 +287,9 @@ test('runVmTestChat reports crag dataplane when routing says crag', async (t) =>
   fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
   fs.writeFileSync(
     path.join(root, 'src/config/routing.json'),
-    JSON.stringify({ inference: { engine: 'rust', dataplane: 'crag', fallback_to_go: false, strict: true } }),
+    JSON.stringify({
+      inference: { engine: 'rust', dataplane: 'crag', crag_kernel_version: 'v2', fallback_to_go: false, strict: true },
+    }),
   )
   const { baseUrl } = await startLoopbackServer(t, () => ({
     status: 200,
@@ -267,9 +313,22 @@ test('runVmTestChat reports crag dataplane when routing says crag', async (t) =>
   })
   assert.equal(result.ok, true)
   assert.equal(result.dataplane, 'crag')
-  assert.ok(result.log.some((l) => /cli-hop crag/.test(l.message)))
+  assert.ok(result.log.some((l) => /CRAG v2 原生 worker/.test(l.message)))
   assert.equal(
-    result.log.some((l) => /cli-hop wrap/.test(l.message)),
+    result.log.some((l) => /cli-hop/.test(l.message)),
     false,
   )
+})
+
+test('resolveSelfLoopbackBaseUrl respects non-wildcard bind HOST and maps wildcards to 127.0.0.1', () => {
+  assert.equal(resolveSelfLoopbackBaseUrl({ port: 8787 }, {}), 'http://127.0.0.1:8787')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '0.0.0.0', port: 8789 }, {}), 'http://127.0.0.1:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '::', port: 8789 }, {}), 'http://127.0.0.1:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '[::]', port: 8789 }, {}), 'http://127.0.0.1:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '198.51.100.2', port: 8789 }, {}), 'http://198.51.100.2:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '2001:db8::2', port: 8789 }, {}), 'http://[2001:db8::2]:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '[2001:db8::2]', port: 8789 }, {}), 'http://[2001:db8::2]:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '::1', port: 8787 }, {}), 'http://[::1]:8787')
+  assert.equal(resolveSelfLoopbackBaseUrl({}, { HOST: '198.51.100.2', PORT: '8789' }), 'http://198.51.100.2:8789')
+  assert.equal(resolveSelfLoopbackBaseUrl({ host: '', port: 8789 }, { HOST: '198.51.100.2' }), 'http://127.0.0.1:8789')
 })

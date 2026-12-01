@@ -70,6 +70,16 @@ export function kindFromModel(
   return 'claude'
 }
 
+/** Account line on rack cards: credential presence is independent of the email. */
+export function slotCredentialLabel(
+  vm?: Pick<Vm, 'email' | 'has_token' | 'has_refresh'>,
+  compact = false
+): string {
+  const email = String(vm?.email || '').trim()
+  if (email) return compact ? email.split('@')[0] : email
+  return vm?.has_token || vm?.has_refresh ? '已导入账号 · 邮箱未知' : '空槽'
+}
+
 export function slotAccountLabel(
   vm?: Vm,
   fallback?: {
@@ -85,17 +95,77 @@ export function slotAccountLabel(
   return id || fallback?.emptyLabel || '未绑定账号'
 }
 
-/** `vm-01` without an email is unbound. A custom slot id is the name and stays visible. */
+/** `vm-01` with only its creation number is unbound. A distinct display name stays visible. */
 export function slotNameLabel(vm?: {
   id?: string | null
   name?: string | null
   email?: string | null
 }): string {
-  const name = String(vm?.name || vm?.id || '').trim()
+  const id = String(vm?.id || '').trim()
+  const rawName = String(vm?.name || '').trim()
   const email = String(vm?.email || '').trim()
-  if (email || (name && !/^vm-\d+$/i.test(String(vm?.id || '').trim())))
-    return name || '未绑定账号'
+  const nameNum = slotNumber(rawName)
+  const idNum = slotNumber(id)
+  const sameNumber = nameNum != null && idNum != null && nameNum === idNum
+  if (rawName && rawName !== id && !sameNumber) return rawName
+  const name = rawName || id
+  if (email || (name && !/^vm-\d+$/i.test(id))) return name || '未绑定账号'
   return '未绑定账号'
+}
+
+function slotNumber(value: string): number | null {
+  const matched = value.match(/^vm-(\d+)$/i) || value.match(/^0*(\d+)$/)
+  return matched ? Number(matched[1]) : null
+}
+
+/**
+ * 槽位邮箱脱敏展示（全槽位 SSOT）：
+ * 前缀保留 5 个字符（超出补 `...`），`@` 后保留 5 个字符。
+ * 例如：`12345678@gmail21321.com` → `12345...@gmail`。
+ */
+export function formatSlotEmail(
+  email: string,
+  prefixLen = 5,
+  domainLen = 5
+): string {
+  const value = String(email || '').trim()
+  if (!value) return ''
+  const at = value.lastIndexOf('@')
+  if (at <= 0 || at === value.length - 1) return clipLabel(value)
+  const localChars = Array.from(value.slice(0, at))
+  const domainChars = Array.from(value.slice(at + 1))
+  const localShown =
+    localChars.length > prefixLen
+      ? `${localChars.slice(0, prefixLen).join('')}...`
+      : localChars.join('')
+  const domainShown = domainChars.slice(0, domainLen).join('')
+  return `${localShown}@${domainShown}`
+}
+
+/** 读取任意槽位（Claude / Codex / Gemini）探测到的原始邮箱。 */
+export function slotRawEmail(
+  vm?: Pick<Vm, 'email' | 'gemini'> | null,
+  fallbackEmail?: string | null
+): string {
+  return String(
+    vm?.email || vm?.gemini?.account?.email || fallbackEmail || ''
+  ).trim()
+}
+
+/**
+ * 槽位展示名（详情/弹窗面）：自定义名称优先（识别靠名称体系）；
+ * 无名称时展示完整邮箱供管理员审阅；最后回退 ID。
+ * 列表/网格等紧凑面勿用此函数，改用 formatSlotEmail 脱敏。
+ */
+export function slotDisplayTitle(
+  vm?: Pick<Vm, 'id' | 'name' | 'email' | 'gemini'> | null,
+  fallbackEmail?: string | null
+): string {
+  const name = String(vm?.name || '').trim()
+  if (name) return name
+  const raw = slotRawEmail(vm, fallbackEmail)
+  if (raw) return raw
+  return String(vm?.id || '').trim() || '未绑定账号'
 }
 
 /** 卡片 / 表格用：本地段优先，域名过长只留尾标。完整地址走 title。 */
@@ -112,6 +182,16 @@ export function compactEmail(email: string, max = 22): string {
   }
   const localKeep = Math.max(3, max - keepDomain.length - 2)
   return `${local.slice(0, localKeep)}…@${keepDomain}`
+}
+
+/** 左侧名称：固定字符数，超出用省略号。完整原文放 title。 */
+export const SLOT_LABEL_MAX = 10
+
+export function clipLabel(value: string, max = SLOT_LABEL_MAX): string {
+  const text = String(value || '')
+  const chars = Array.from(text)
+  if (chars.length <= max) return text
+  return `${chars.slice(0, max).join('')}…`
 }
 
 function domainTail(domain: string, max: number): string {

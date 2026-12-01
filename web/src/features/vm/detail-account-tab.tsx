@@ -9,7 +9,8 @@ import {
 } from '@/lib/cred-type'
 import { extraUsageText } from '@/lib/fable-status'
 import { fmtExpiresAt, fmtNum, pct } from '@/lib/format'
-import { isCodexVm } from '@/lib/vm-kind'
+import { cn } from '@/lib/utils'
+import { isCodexVm, slotRawEmail } from '@/lib/vm-kind'
 import { claudeTier, credExpiry } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -27,6 +28,7 @@ import { ConvertOauthToSetupButton } from '@/features/vm/convert-oauth-button'
 import { CredentialEditorButton } from '@/features/vm/credential-editor'
 import { CredentialPanel } from '@/features/vm/credential-panel'
 import { Field, Meter } from '@/features/vm/detail-section-primitives'
+import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { OfficialCcCard } from '@/features/vm/official-cc-card'
 import { OpenaiPlanBadge } from '@/features/vm/openai-plan-badge'
 import { isRemoteVm, REMOTE_UNSUPPORTED_TEXT } from '@/features/vm/placement'
@@ -37,6 +39,7 @@ import {
   type ProbeCheck,
 } from '@/features/vm/probe-status'
 import { VmPackageButton } from '@/features/vm/vm-package-dialog'
+import { useVmPerms } from '@/features/vm/vm-perms'
 
 type VmAccountTabProps = {
   id: string
@@ -51,9 +54,10 @@ type VmAccountTabProps = {
   todayReadCache: number
   todayWriteCache: number
   todayHit: number | null
+  today: VmTodayCounts
   canRefresh: boolean
   refreshBlocked: string
-  busyPath?: string | null
+  busy: (path: string) => boolean
   onNeedProxy: () => void
   onAction: (path: string, body?: unknown) => void
   onCredentialCommitted: NonNullable<
@@ -71,13 +75,15 @@ export function VmAccountTab(props: VmAccountTabProps) {
     todayReadCache,
     todayWriteCache,
     todayHit,
+    today,
     canRefresh,
     refreshBlocked,
-    busyPath,
+    busy,
     onNeedProxy,
     onAction,
     onCredentialCommitted,
   } = props
+  const perms = useVmPerms()
   const blocked = vm.can_import_credential === false
   const gpt = isCodexVm(vm)
   const remote = isRemoteVm(vm)
@@ -89,36 +95,52 @@ export function VmAccountTab(props: VmAccountTabProps) {
   )
 
   return (
-    <TabsContent value='account' className='space-y-3 pt-3'>
-      <div className='grid gap-3 xl:grid-cols-[minmax(0,1.15fr)_minmax(20rem,0.85fr)]'>
-        <Card>
-          <CardHeader className='pb-2'>
-            <CardTitle className='text-sm'>导入凭证</CardTitle>
-          </CardHeader>
-          <CardContent className='pt-0'>
-            {blocked ? (
-              <div className='space-y-3'>
-                <p className='text-sm text-muted-foreground'>
-                  该槽需要已绑定且健康的 SOCKS5 才能换票。
-                </p>
-                <Button size='sm' onClick={onNeedProxy}>
-                  去绑定代理
-                </Button>
-              </div>
-            ) : gpt ? (
-              <CodexCredentialPanel
-                vm={vm}
-                onCommitted={onCredentialCommitted}
-              />
-            ) : (
-              <CredentialPanel
-                vm={vm}
-                onCommitted={onCredentialCommitted}
-                showConvert={false}
-              />
-            )}
-          </CardContent>
-        </Card>
+    // forceMount：授权链接等面板状态跨 tab 保活——生成授权链接后可自由切到
+    // 「桌面」tab 完成浏览器登录，切回来链接与回调输入不丢
+    <TabsContent
+      value='account'
+      forceMount
+      className='space-y-3 pt-3 data-[state=inactive]:hidden'
+    >
+      <div
+        className={cn(
+          'grid gap-3',
+          perms.credential &&
+            'xl:grid-cols-[minmax(0,1.15fr)_minmax(20rem,0.85fr)]'
+        )}
+      >
+        {perms.credential ? (
+          <Card>
+            <CardHeader className='pb-2'>
+              <CardTitle className='text-sm'>导入凭证</CardTitle>
+            </CardHeader>
+            <CardContent className='pt-0'>
+              {blocked ? (
+                <div className='space-y-3'>
+                  <p className='text-sm text-muted-foreground'>
+                    该槽需要已绑定且健康的 SOCKS5 才能换票。
+                  </p>
+                  {perms.admin ? (
+                    <Button size='sm' onClick={onNeedProxy}>
+                      去绑定代理
+                    </Button>
+                  ) : null}
+                </div>
+              ) : gpt ? (
+                <CodexCredentialPanel
+                  vm={vm}
+                  onCommitted={onCredentialCommitted}
+                />
+              ) : (
+                <CredentialPanel
+                  vm={vm}
+                  onCommitted={onCredentialCommitted}
+                  showConvert={false}
+                />
+              )}
+            </CardContent>
+          </Card>
+        ) : null}
 
         <div className='space-y-3'>
           <Card>
@@ -139,6 +161,11 @@ export function VmAccountTab(props: VmAccountTabProps) {
                   ) : (
                     <StatusMark tone={claudeTier(vm)} variant='pill' />
                   )}
+                </Field>
+              ) : null}
+              {gpt ? (
+                <Field label='订阅到期（以凭证为准）' compact>
+                  {fmtExpiresAt(vm.chatgpt_subscription_active_until)}
                 </Field>
               ) : null}
               {credType === 'apikey' ? (
@@ -173,10 +200,10 @@ export function VmAccountTab(props: VmAccountTabProps) {
               )}
               <Field label={gpt ? 'ChatGPT 账号' : 'UUID'} compact>
                 {gpt ? (
-                  <span className='text-sm'>
-                    {String(
-                      vm.email || vm.account_uuid || acc.account_id || '—'
-                    )}
+                  // 详情面管理员审阅用：完整邮箱，不做脱敏
+                  <span className='text-sm break-all'>
+                    {slotRawEmail(vm) ||
+                      String(vm.account_uuid || acc.account_id || '—')}
                   </span>
                 ) : (
                   <span className='font-mono text-xs'>
@@ -203,24 +230,26 @@ export function VmAccountTab(props: VmAccountTabProps) {
                 )}
                 {gpt ? null : <CredentialEditorButton vmId={id} />}
                 <VmPackageButton vmId={id} />
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span>
-                      <Button
-                        size='sm'
-                        variant='outline'
-                        disabled={!canRefresh}
-                        loading={busyPath === '/oauth/refresh'}
-                        onClick={() => onAction('/oauth/refresh', {})}
-                      >
-                        刷新凭证
-                      </Button>
-                    </span>
-                  </TooltipTrigger>
-                  {refreshBlocked ? (
-                    <TooltipContent>{refreshBlocked}</TooltipContent>
-                  ) : null}
-                </Tooltip>
+                {perms.credential ? (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <span>
+                        <Button
+                          size='sm'
+                          variant='outline'
+                          disabled={!canRefresh}
+                          loading={busy('/oauth/refresh')}
+                          onClick={() => onAction('/oauth/refresh', {})}
+                        >
+                          刷新凭证
+                        </Button>
+                      </span>
+                    </TooltipTrigger>
+                    {refreshBlocked ? (
+                      <TooltipContent>{refreshBlocked}</TooltipContent>
+                    ) : null}
+                  </Tooltip>
+                ) : null}
               </div>
             </CardContent>
           </Card>
@@ -270,19 +299,19 @@ export function VmAccountTab(props: VmAccountTabProps) {
                       请求
                     </div>
                     <div className='text-sm font-semibold tabular-nums'>
-                      {fmtNum(acc.requests ?? vm.requests)}
+                      {fmtNum(today.requests)}
                     </div>
                   </div>
                   <div>
                     <div className='text-[11px] text-muted-foreground'>入</div>
                     <div className='text-sm font-semibold tabular-nums'>
-                      {fmtNum(acc.tokens_in ?? vm.tokens_in)}
+                      {fmtNum(today.input)}
                     </div>
                   </div>
                   <div>
                     <div className='text-[11px] text-muted-foreground'>出</div>
                     <div className='text-sm font-semibold tabular-nums'>
-                      {fmtNum(acc.tokens_out ?? vm.tokens_out)}
+                      {fmtNum(today.output)}
                     </div>
                   </div>
                 </div>
@@ -306,7 +335,7 @@ export function VmAccountTab(props: VmAccountTabProps) {
         </div>
       </div>
 
-      {gpt ? null : officialCc ? (
+      {gpt || !perms.admin ? null : officialCc ? (
         <OfficialCcCard
           vmId={id}
           blockedReason={remote ? REMOTE_UNSUPPORTED_TEXT : ''}

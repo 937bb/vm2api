@@ -14,14 +14,18 @@ const serverSrc = [
   fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src/server.mjs'), 'utf8'),
 ].join('\n')
 
-test('user sees vm / proxies / keys / billing / logs / statistics', () => {
-  assert.deepEqual(viewsForRole('user'), ['vm', 'proxies', 'keys', 'billing', 'logs', 'statistics'])
-  assert.deepEqual(viewsForRole('super'), ['overview', 'cluster', 'logs', 'statistics', 'vm'])
+test('signed-in buyers of every panel role can open CRAG subscriptions', () => {
+  for (const role of ['user', 'super', 'admin']) assert.equal(canViewPage(role, 'crag-subscription'), true)
+  assert.deepEqual(viewsForRole('user'), ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'])
+  assert.deepEqual(viewsForRole('super'), ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'])
   assert.equal(canViewPage('admin', 'statistics'), true)
   assert.equal(canViewPage('user', 'vm'), true)
   assert.equal(canViewPage('user', 'overview'), false)
   assert.equal(canViewPage('super', 'vm'), true)
   assert.equal(canViewPage('admin', 'users'), true)
+  assert.equal(canViewPage('admin', 'pools'), true)
+  assert.equal(canViewPage('super', 'pools'), false)
+  assert.equal(canViewPage('user', 'pools'), false)
   assert.equal(canViewPage('admin', 'api'), true)
   assert.equal(canViewPage('admin', 'system'), true)
   assert.equal(canViewPage('user', 'api'), false)
@@ -32,18 +36,29 @@ test('user sees vm / proxies / keys / billing / logs / statistics', () => {
   assert.equal(hasCapability('user', 'vm.schedule'), true)
 })
 
-test('user can manage owned vm/proxy/key surfaces and nothing else', () => {
+test('user can view owned vms and manage keys, not proxies or reauth', () => {
   assert.equal(authorizePanelRoute('GET', '/api/panel/vms', 'user').ok, true)
   assert.equal(authorizePanelRoute('GET', '/api/panel/vms/vm-01', 'user').ok, true)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/create', 'user').ok, true)
   assert.equal(authorizePanelRoute('GET', '/api/panel/vms/create-options', 'user').ok, true)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/schedulable', 'user').ok, true)
-  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/import', 'user').ok, true)
-  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/package', 'user').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/import', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/package', 'user').ok, false)
   assert.equal(authorizePanelRoute('GET', '/api/panel/vms/vm-01/package', 'user').ok, false)
   assert.equal(authorizePanelRoute('PUT', '/api/panel/vms/vm-01/package', 'user').ok, false)
-  assert.equal(authorizePanelRoute('DELETE', '/api/panel/vms/vm-01', 'user').ok, true)
-  assert.equal(authorizePanelRoute('GET', '/api/panel/proxies', 'user').ok, true)
+  assert.equal(authorizePanelRoute('DELETE', '/api/panel/vms/vm-01', 'user').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/proxies', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/proxies/import', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/generate-auth-url', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/exchange-code', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/credentials/sync', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/credentials/sync', 'super').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/credentials/sync', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/shell-ticket', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/shell-ticket', 'super').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/shell-ticket', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/refresh', 'user').ok, false)
+  assert.equal(authorizePanelRoute('PUT', '/api/panel/vms/vm-01/oauth/credential', 'user').ok, false)
   assert.equal(authorizePanelRoute('GET', '/api/panel/api-keys', 'user').ok, true)
   assert.equal(authorizePanelRoute('GET', '/api/panel/api-keys/key_a/stats', 'user').ok, true)
   assert.equal(authorizePanelRoute('GET', '/api/panel/request-logs', 'user').ok, true)
@@ -55,10 +70,15 @@ test('user can manage owned vm/proxy/key surfaces and nothing else', () => {
   assert.equal(authorizePanelRoute('GET', '/api/panel/database/metrics', 'user').ok, false)
   assert.equal(authorizePanelRoute('GET', '/api/panel/version', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/update', 'user').ok, false)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/vms/vm-01/diagnose', 'user').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/recover', 'user').ok, true)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/vms/vm-01/recover', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/recover', 'super').ok, false)
 })
 
 test('user can query quota and redeem reset credits on owned vms and keys', () => {
   const allowed = [
+    '/api/panel/vms/vm-01/usage/query',
     '/api/panel/vms/vm-01/openai-quota/refresh',
     '/api/panel/vms/vm-01/openai-quota/reset',
     '/api/panel/vms/vm-01/claude-reset/query',
@@ -116,7 +136,7 @@ test('super can schedule VMs but cannot touch credentials or delete', () => {
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/to-setup-token', 'super').ok, false)
   assert.equal(authorizePanelRoute('GET', '/api/panel/vms/vm-01/oauth/credential', 'super').ok, false)
   assert.equal(authorizePanelRoute('PUT', '/api/panel/vms/vm-01/oauth/credential', 'super').ok, false)
-  assert.equal(authorizePanelRoute('GET', '/api/panel/vms/vm-01/oauth/credential', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/vms/vm-01/oauth/refresh', 'user').ok, false)
   assert.equal(authorizePanelRoute('DELETE', '/api/panel/vms/vm-01', 'super').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/vms/create', 'super').ok, false)
   assert.equal(authorizePanelRoute('GET', '/api/panel/vms/create-options', 'super').ok, false)
@@ -124,6 +144,16 @@ test('super can schedule VMs but cannot touch credentials or delete', () => {
   assert.equal(authorizePanelRoute('GET', '/api/panel/database/metrics', 'super').ok, false)
   assert.equal(authorizePanelRoute('GET', '/api/panel/version', 'super').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/update', 'super').ok, false)
+})
+
+test('user can manage owned vm test schedules; default template write is admin-only', () => {
+  assert.equal(authorizePanelRoute('GET', '/api/panel/vms/vm-01/test-schedule', 'user').ok, true)
+  assert.equal(authorizePanelRoute('PUT', '/api/panel/vms/vm-01/test-schedule', 'user').ok, true)
+  assert.equal(authorizePanelRoute('DELETE', '/api/panel/vms/vm-01/test-schedule', 'user').ok, true)
+  assert.equal(authorizePanelRoute('GET', '/api/panel/test-schedule/default', 'user').ok, true)
+  assert.equal(authorizePanelRoute('PUT', '/api/panel/test-schedule/default', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/test-schedule/sync', 'user').ok, true)
+  assert.equal(authorizePanelRoute('PUT', '/api/panel/test-schedule/default', 'admin').ok, true)
 })
 
 test('admin is unrestricted', () => {
@@ -143,6 +173,38 @@ test('user and super can GET/PUT onboarding; POST is admin-only', () => {
   assert.equal(authorizePanelRoute('POST', '/api/panel/onboarding', 'user').ok, false)
   assert.equal(authorizePanelRoute('POST', '/api/panel/onboarding', 'super').ok, false)
   assert.equal(authorizePanelRoute('DELETE', '/api/panel/onboarding', 'user').ok, false)
+})
+
+test('onboarding profile writes are admin-only', async () => {
+  const { Readable } = await import('node:stream')
+  const { readBody } = await import('../../src/lib/http/respond.mjs')
+  for (const role of ['user', 'super']) {
+    let routingWrites = 0
+    const response = {}
+    const handlePanel = createPanelHandler({
+      cfg: { paths: {} },
+      readBody,
+      persistRoutingPatch() {
+        routingWrites += 1
+        return {}
+      },
+      requireAuth(req) {
+        req.panelUser = 'alice'
+        req.panelRole = role
+        return true
+      },
+      json(_res, status, body) {
+        response.status = status
+        response.body = body
+      },
+    })
+    const req = Readable.from([Buffer.from(JSON.stringify({ action: 'profile', mode: 'personal' }))])
+    req.method = 'PUT'
+    await handlePanel(req, {}, new URL('http://localhost/api/panel/onboarding'))
+    assert.equal(response.status, 403, role)
+    assert.equal(response.body.error.code, 'forbidden', role)
+    assert.equal(routingWrites, 0, role)
+  }
 })
 
 test('managed keys cannot bypass admin role checks through models refresh', async () => {
@@ -192,4 +254,15 @@ test('ACL schedule POSTs have matching server handlers', () => {
   assert.match(serverSrc, /clearVmCooldown/)
   assert.match(serverSrc, /cooldown\\\/clear/)
   assert.match(serverSrc, /\/schedulable\$/)
+})
+
+test('resetting another account 2FA is admin-only', () => {
+  // Self-service /api/panel/2fa runs before this gate (every role manages its
+  // own); clearing someone else's second factor is user administration.
+  assert.equal(authorizePanelRoute('DELETE', '/api/panel/users/u-1/2fa', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('DELETE', '/api/panel/users/u-1/2fa', 'super').ok, false)
+  assert.equal(authorizePanelRoute('DELETE', '/api/panel/users/u-1/2fa', 'user').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/fleet/reconcile', 'admin').ok, true)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/fleet/reconcile', 'super').ok, false)
+  assert.equal(authorizePanelRoute('POST', '/api/panel/fleet/reconcile', 'user').ok, false)
 })

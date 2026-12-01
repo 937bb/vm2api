@@ -170,6 +170,60 @@ test('credential refresh failure is 无效凭证 even if usage snapshot exists',
   assert.equal(av.reason, 'credential_refresh_failed')
 })
 
+test('expired access with worker_output_invalid is 无效凭证', () => {
+  const now = Date.now()
+  const av = evaluateAccount({
+    vm: {
+      has_token: true,
+      has_refresh: true,
+      expires_at: Math.floor((now - 6 * 3600_000) / 1000),
+      refresh_error: 'worker_output_invalid',
+    },
+    hasToken: true,
+    hasRefresh: true,
+    schedulable: true,
+    expiresAt: now - 6 * 3600_000,
+    workerCredential: {
+      has_access: true,
+      has_refresh: true,
+      needs_refresh: true,
+      expires_at: now - 6 * 3600_000,
+    },
+    quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+    now,
+  })
+  assert.equal(av.key, 'bad')
+  assert.equal(av.text, '无效凭证')
+  assert.equal(av.reason, 'credential_refresh_failed')
+  assert.equal(av.accept, false)
+})
+
+test('live access is kept despite a transient refresh error', () => {
+  const now = Date.now()
+  const av = evaluateAccount({
+    vm: {
+      has_token: true,
+      has_refresh: true,
+      expires_at: Math.floor((now + 3600_000) / 1000),
+      refresh_error: 'worker_output_invalid',
+    },
+    hasToken: true,
+    hasRefresh: true,
+    schedulable: true,
+    expiresAt: now + 3600_000,
+    workerCredential: {
+      has_access: true,
+      has_refresh: true,
+      needs_refresh: false,
+      expires_at: now + 3600_000,
+    },
+    quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+    now,
+  })
+  assert.notEqual(av.key, 'bad')
+  assert.equal(av.accept, true)
+})
+
 test('leftover invalid_grant after a live refresh does not block the pool', () => {
   const now = Date.now()
   const av = evaluateAccount({
@@ -199,6 +253,60 @@ test('leftover invalid_grant after a live refresh does not block the pool', () =
   assert.equal(av.text, '可用')
   assert.equal(av.accept, true)
   assert.equal(av.in_pool, true)
+})
+
+test('a scheduled slot with a live access token is not pinned by leftover oauth_revoked', () => {
+  const now = Date.now()
+  const av = evaluateAccount({
+    vm: {
+      has_token: true,
+      has_refresh: true,
+      expires_at: Math.floor((now + 8 * 3600_000) / 1000),
+      refreshed_at: new Date(now - 60_000).toISOString(),
+      refresh_error: 'oauth_revoked',
+      schedulable: true,
+      schedule_disabled_reason: null,
+    },
+    hasToken: true,
+    hasRefresh: true,
+    schedulable: true,
+    refreshError: 'oauth_revoked',
+    expiresAt: now + 8 * 3600_000,
+    refreshedAt: new Date(now - 60_000).toISOString(),
+    workerCredential: {
+      has_access: true,
+      has_refresh: true,
+      needs_refresh: false,
+      expires_at: now + 8 * 3600_000,
+    },
+    quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+    now,
+  })
+  assert.equal(av.key, 'ok')
+  assert.equal(av.text, '可用')
+  assert.equal(av.accept, true)
+})
+
+test('a parked oauth_revoked schedule stays invalid even when the old expiry has not elapsed', () => {
+  const now = Date.now()
+  const av = evaluateAccount({
+    vm: {
+      has_token: true,
+      expires_at: Math.floor((now + 8 * 3600_000) / 1000),
+      refresh_error: 'oauth_revoked',
+      schedule_disabled_reason: 'oauth_revoked',
+    },
+    hasToken: true,
+    hasRefresh: true,
+    schedulable: false,
+    scheduleDisabledReason: 'oauth_revoked',
+    refreshError: 'oauth_revoked',
+    expiresAt: now + 8 * 3600_000,
+    quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+    now,
+  })
+  assert.equal(av.key, 'bad')
+  assert.equal(av.usable, false)
 })
 
 test('vm-05 style official-cc-usage in pool is available', () => {
@@ -488,4 +596,151 @@ test('availabilityFromQuotaRefresh still aliases evaluateAccount', () => {
     quota: { utilization_5h: 0.2, status_5h: 'allowed' },
   })
   assert.equal(av.key, 'ok')
+})
+
+test('rest stays restricted even with a stale cooldown left on the slot', () => {
+  const now = Date.parse('2026-09-17T12:00:00.000Z')
+  const until = Date.parse('2026-09-17T20:00:00.000Z')
+  const triad = resolveScheduleState({
+    schedulable: true,
+    availability: { key: 'rest', reason: 'rest_period', until },
+    restrictionUntil: now - 60_000,
+    restrictionReason: 'rate_limited',
+    now,
+  })
+  assert.equal(triad.schedule_state, 'restricted')
+  assert.equal(triad.restriction_reason, 'rest_period')
+  assert.equal(triad.restriction_until, until)
+  assert.equal(triad.restriction_text, '休息时段')
+})
+
+test('expired access with a bare worker refresh_failed is 无效凭证', () => {
+  // Production shape: token expired days ago, the worker reports a generic
+  // `refresh_failed`, the panel probe says "OAuth refresh failed". The slot only
+  // timed out and the circuit called it a kernel fault, while it stayed 可用.
+  const now = Date.now()
+  const expired = now - 3 * 86400_000
+  const av = evaluateAccount({
+    vm: {
+      claude: {
+        has_access: true,
+        has_refresh: true,
+        expires_at: Math.floor(expired / 1000),
+        refresh_error: 'refresh_failed',
+      },
+    },
+    schedulable: true,
+    lastProbe: { ok: false, source: 'official-cc-usage', error: 'OAuth refresh failed', transport: true },
+    workerCredential: { has_access: true, has_refresh: true, needs_refresh: true, expires_at: expired },
+    quota: { utilization_5h: 0, status_5h: 'allowed' },
+    now,
+  })
+  assert.equal(av.key, 'bad')
+  assert.equal(av.text, '无效凭证')
+  assert.equal(av.reason, 'credential_refresh_failed')
+  assert.equal(av.accept, false)
+})
+
+test('a bare refresh_failed does not eject a ticket that is still live', () => {
+  const now = Date.now()
+  const live = now + 3600_000
+  const av = evaluateAccount({
+    vm: {
+      claude: {
+        has_access: true,
+        has_refresh: true,
+        expires_at: Math.floor(live / 1000),
+        refresh_error: 'refresh_failed',
+      },
+    },
+    schedulable: true,
+    lastProbe: usageOk,
+    workerCredential: { has_access: true, has_refresh: true, needs_refresh: false, expires_at: live },
+    quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+    now,
+  })
+  assert.notEqual(av.key, 'bad')
+  assert.equal(av.accept, true)
+})
+
+test('expired access without a recorded refresh error stays schedulable', () => {
+  const now = Date.now()
+  const expired = now - 60_000
+  const av = evaluateAccount({
+    vm: { claude: { has_access: true, has_refresh: true, expires_at: Math.floor(expired / 1000) } },
+    schedulable: true,
+    lastProbe: usageOk,
+    workerCredential: { has_access: true, has_refresh: true, needs_refresh: true, expires_at: expired },
+    quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+    now,
+  })
+  assert.notEqual(av.reason, 'credential_refresh_failed')
+})
+
+test('a fresher worker expiry outvotes a stale record with refresh_failed', () => {
+  const now = Date.now()
+  const av = evaluateAccount({
+    vm: {
+      claude: {
+        has_access: true,
+        has_refresh: true,
+        expires_at: Math.floor((now - 86400_000) / 1000),
+        refresh_error: 'refresh_failed',
+      },
+    },
+    schedulable: true,
+    lastProbe: usageOk,
+    workerCredential: { has_access: true, has_refresh: true, needs_refresh: false, expires_at: now + 3600_000 },
+    quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+    now,
+  })
+  assert.notEqual(av.reason, 'credential_refresh_failed')
+})
+
+test('expired access with pre-exchange setup errors (proxy_required / config_failed / worker_upgrade_required) stays recoverable', () => {
+  const now = Date.now()
+  const expired = now - 86400_000
+  for (const code of ['proxy_required', 'config_failed', 'worker_upgrade_required', 'upstream_transport_error']) {
+    const av = evaluateAccount({
+      vm: {
+        claude: {
+          has_access: true,
+          has_refresh: true,
+          expires_at: Math.floor(expired / 1000),
+          refresh_error: code,
+        },
+      },
+      schedulable: true,
+      lastProbe: usageOk,
+      workerCredential: { has_access: true, has_refresh: true, needs_refresh: true, expires_at: expired },
+      quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+      now,
+    })
+    assert.notEqual(av.reason, 'credential_refresh_failed', code)
+    assert.equal(av.accept, true, code)
+  }
+})
+
+test('expired access with oauth_refresh_failed or refresh_outcome_unknown is 无效凭证', () => {
+  const now = Date.now()
+  const expired = now - 86400_000
+  for (const code of ['oauth_refresh_failed', 'refresh_outcome_unknown']) {
+    const av = evaluateAccount({
+      vm: {
+        claude: {
+          has_access: true,
+          has_refresh: true,
+          expires_at: Math.floor(expired / 1000),
+          refresh_error: code,
+        },
+      },
+      schedulable: true,
+      workerCredential: { has_access: true, has_refresh: true, needs_refresh: true, expires_at: expired },
+      quota: { utilization_5h: 0.1, status_5h: 'allowed' },
+      now,
+    })
+    assert.equal(av.key, 'bad', code)
+    assert.equal(av.reason, 'credential_refresh_failed', code)
+    assert.equal(av.accept, false, code)
+  }
 })

@@ -1,9 +1,11 @@
+import { cragShopRoute, geminiCragShopRoute } from './crag-shop.mjs'
+
 /**
  * Panel RBAC.
  *
  *   admin  — full console + user management
  *   super  — overview / cluster / logs / statistics + VM page (schedule only)
- *   user   — tenant: vm / proxies / keys / billing / logs / statistics (owner-scoped)
+ *   user   — tenant: vm (view, no reauth) / keys / billing / logs / statistics
  */
 
 export const PANEL_VIEWS = [
@@ -11,6 +13,7 @@ export const PANEL_VIEWS = [
   'cluster',
   'vm',
   'import',
+  'pools',
   'specs',
   'proxies',
   'models',
@@ -18,6 +21,7 @@ export const PANEL_VIEWS = [
   'system',
   'keys',
   'api',
+  'anthropic',
   'logs',
   'statistics',
   'database',
@@ -25,26 +29,17 @@ export const PANEL_VIEWS = [
   'users',
   'wrap',
   'billing',
+  'crag-subscription',
 ]
 
 const ROLE_VIEWS = {
-  user: ['vm', 'proxies', 'keys', 'billing', 'logs', 'statistics'],
-  super: ['overview', 'cluster', 'logs', 'statistics', 'vm'],
+  user: ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'],
+  super: ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'],
   admin: PANEL_VIEWS.slice(),
 }
 
 const ROLE_CAPS = {
-  user: [
-    'panel.read',
-    'vm.read',
-    'vm.schedule',
-    'vm.credential_write',
-    'vm.create',
-    'vm.delete_owned',
-    'proxy.write',
-    'keys.write',
-    'billing.read',
-  ],
+  user: ['panel.read', 'vm.read', 'vm.schedule', 'vm.create', 'keys.write', 'billing.read'],
   super: ['panel.read', 'vm.read', 'vm.schedule'],
   admin: ['*'],
 }
@@ -91,16 +86,16 @@ const USER_EXACT_GET = new Set([
   '/api/panel/vms',
   '/api/panel/vms/create-options',
   '/api/panel/pool/stream',
-  '/api/panel/proxies',
-  '/api/panel/proxies/config',
   '/api/panel/api-keys',
   '/api/panel/request-logs',
   '/api/panel/request-logs/export',
   '/api/panel/request-logs/stats',
   '/api/panel/billing',
+  '/api/panel/test-schedule/default',
+  '/api/panel/test-models',
 ])
 
-const USER_EXACT_POST = new Set(['/api/panel/vms/create', '/api/panel/vms/import', '/api/panel/proxies/import'])
+const USER_EXACT_POST = new Set(['/api/panel/vms/create', '/api/panel/test-schedule/sync'])
 
 const USER_VM_DENIED = new Set([
   'fleet-status',
@@ -162,15 +157,16 @@ function userVmPathAllowed(method, path) {
     if (!rest) return true
     if (rest === 'oauth/credential' || rest === 'package') return false
     return (
-      rest.startsWith('oauth/') ||
+      rest === 'test-schedule' ||
       rest === 'probe' ||
       rest === 'count-tokens' ||
       rest === 'test-chat' ||
+      rest === 'diagnose' ||
       rest === 'official-cc-bootstrap'
     )
   }
   if (method === 'POST') {
-    if (id === 'create' || id === 'import' || id === 'package') return true
+    if (id === 'create') return true
     if (!rest) return false
     if (head === 'official-cc-bootstrap' || head === 'wrap-cli' || head === 'reset-fingerprint') return false
     if (head === 'owner') return false
@@ -178,31 +174,25 @@ function userVmPathAllowed(method, path) {
       rest === 'schedulable' ||
       rest === 'cooldown/clear' ||
       rest === 'circuit/reset' ||
+      rest === 'usage/query' ||
       rest === 'probe' ||
       rest === 'test-chat' ||
       rest === 'count-tokens' ||
       rest === 'start' ||
       rest === 'stop' ||
+      rest === 'recover' ||
       rest === 'openai-quota/refresh' ||
       rest === 'openai-quota/reset' ||
       rest === 'claude-reset/query' ||
-      rest === 'claude-reset/redeem' ||
-      rest.startsWith('oauth/')
+      rest === 'claude-reset/redeem'
     )
   }
-  if (method === 'DELETE') return !rest
-  if (method === 'PUT' && rest === 'oauth/credential') return true
+  if (method === 'PUT') return rest === 'test-schedule'
+  if (method === 'DELETE') return rest === 'test-schedule'
   return false
 }
 
-function userProxyPathAllowed(method, path) {
-  if (path === '/api/panel/proxies' && (method === 'GET' || method === 'POST')) return true
-  if (path === '/api/panel/proxies/import' && method === 'POST') return true
-  if (path === '/api/panel/proxies/config') return method === 'GET'
-  if (path === '/api/panel/proxies/probe') return false
-  if (/^\/api\/panel\/proxies\/[^/]+$/.test(path))
-    return method === 'GET' || method === 'PATCH' || method === 'PUT' || method === 'DELETE'
-  if (/^\/api\/panel\/proxies\/[^/]+\/reveal$/.test(path) && method === 'POST') return true
+function userProxyPathAllowed() {
   return false
 }
 
@@ -235,6 +225,22 @@ export function authorizePanelRoute(method, path, role) {
   const m = String(method || 'GET').toUpperCase()
   const p = String(path || '')
 
+  const shopRoute = cragShopRoute(m, p) ?? geminiCragShopRoute(m, p)
+  if (shopRoute === 'apply-renewal') return { ok: false, role: r, code: 'forbidden', message: 'Forbidden' }
+  if (shopRoute) return { ok: true, role: r }
+
+  if (/^\/api\/panel\/vms\/[^/]+\/migration(?:\/|$)/.test(p)) {
+    return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以迁移槽位' }
+  }
+
+  // Kernel cache, license inventory and installation are operator-only, like /wrap-cli.
+  if (p === '/api/panel/kernels' || p.startsWith('/api/panel/kernels/')) {
+    return { ok: false, role: r, code: 'forbidden', message: '只有管理员可以管理内核' }
+  }
+  if (p === '/api/panel/test-schedule/default' && m === 'PUT') {
+    return { ok: false, role: r, code: 'forbidden', message: '当前权限无法执行此操作' }
+  }
+
   if (r === 'user' && isUserAllowed(m, p)) return { ok: true, role: r }
   if (p === '/api/panel/onboarding' && (m === 'GET' || m === 'PUT')) return { ok: true, role: r }
   if (
@@ -246,6 +252,7 @@ export function authorizePanelRoute(method, path, role) {
       p === '/api/panel/pool/stream' ||
       p === '/api/panel/cluster/nodes' ||
       p === '/api/panel/cluster/local' ||
+      p === '/api/panel/test-models' ||
       isRequestLogPath(p) ||
       LOG_STATS_GET.has(p))
   ) {

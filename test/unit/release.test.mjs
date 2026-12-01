@@ -130,6 +130,16 @@ test('readLocalVersion prefers VERSION file over package.json', () => {
   }
 })
 
+test('readLocalVersion keeps a dev VERSION string intact', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-release-'))
+  try {
+    fs.writeFileSync(path.join(tmp, 'VERSION'), '1.3.228-dev.703-cache\n')
+    assert.equal(readLocalVersion(tmp), '1.3.228-dev.703-cache')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('loadChangelog reads the warehouse CHANGELOG.md', () => {
   const entries = loadChangelog(path.resolve(import.meta.dirname, '../..'))
   assert.ok(entries.length >= 3)
@@ -175,7 +185,7 @@ test('buildUpdateStatus reports an available GitHub release and the one-click co
   }
 })
 
-test('buildUpdateStatus stays on current when GitHub is unreachable', async () => {
+test('buildUpdateStatus reports unknown latest when GitHub is unreachable', async () => {
   clearReleaseCache()
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-release-'))
   try {
@@ -189,8 +199,10 @@ test('buildUpdateStatus stays on current when GitHub is unreachable', async () =
       },
     })
     assert.equal(status.current, '1.2.6')
-    assert.equal(status.latest, '1.2.6')
-    assert.equal(status.update_available, false)
+    assert.equal(status.latest, null)
+    assert.equal(status.latest_tag, null)
+    assert.equal(status.update_available, null)
+    assert.equal(status.check_status, 'failed')
     assert.equal(status.source_error, 'network down')
     assert.equal(status.changelog[0].version, '1.2.7')
   } finally {

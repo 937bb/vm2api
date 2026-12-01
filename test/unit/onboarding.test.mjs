@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createDatabase } from '../../src/lib/db/database.mjs'
+import { hashPassword } from '../../src/lib/admin/panel-users.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { filterVmsForPanel } from '../../src/lib/admin/resource-owner.mjs'
@@ -33,16 +34,21 @@ function payload(role, facts = {}, extra = {}) {
   return buildOnboardingPayload({ user: extra.user || role, role, facts, ...extra })
 }
 
-test('default password is undone only when env is 123456 and admin is absent', () => {
-  assert.equal(adminPasswordDone({ envPassword: DEFAULT_ADMIN_PASSWORD, envAdminExists: false }), false)
-  assert.equal(adminPasswordDone({ envPassword: '123456', envAdminExists: true }), true)
-  assert.equal(adminPasswordDone({ envPassword: 'custom-pass', envAdminExists: false }), true)
-  const undone = payload('admin', { envPassword: '123456', envAdminExists: false })
-  assert.equal(undone.steps.find((s) => s.id === 'admin_password').done, false)
-  const seeded = payload('admin', { envPassword: '123456', envAdminExists: true })
-  assert.equal(seeded.steps.find((s) => s.id === 'admin_password').done, true)
-  const custom = payload('admin', { envPassword: 'not-default', envAdminExists: false })
-  assert.equal(custom.steps.find((s) => s.id === 'admin_password').done, true)
+test('default password remains pending until the effective admin password changes', () => {
+  const defaultAdmin = { password_hash: hashPassword(DEFAULT_ADMIN_PASSWORD) }
+  const changedAdmin = { password_hash: hashPassword('changed-admin-pass') }
+  const cases = [
+    [{ envPassword: DEFAULT_ADMIN_PASSWORD, envAdmin: null }, false],
+    [{ envPassword: DEFAULT_ADMIN_PASSWORD, envAdmin: defaultAdmin }, false],
+    [{ envPassword: DEFAULT_ADMIN_PASSWORD, envAdmin: changedAdmin }, true],
+    [{ envPassword: 'custom-pass', envAdmin: null }, true],
+    [{ envPassword: 'custom-pass', envAdmin: defaultAdmin }, false],
+    [{ envPassword: 'custom-pass', envAdmin: changedAdmin }, true],
+  ]
+  for (const [facts, done] of cases) {
+    assert.equal(adminPasswordDone(facts), done)
+    assert.equal(payload('admin', facts).steps.find((s) => s.id === 'admin_password').done, done)
+  }
 })
 
 test('step sets follow role: admin 6, user 5, super schedulable+first_request', () => {
@@ -69,28 +75,31 @@ test('step sets follow role: admin 6, user 5, super schedulable+first_request', 
   )
 })
 
-test('needs_welcome is pending and (total=0 or incomplete); all-done skips welcome', () => {
-  assert.equal(needsWelcome('pending', 0, 0), true)
-  assert.equal(needsWelcome('pending', 0, 6), true)
-  assert.equal(needsWelcome('pending', 5, 6), true)
-  assert.equal(needsWelcome('pending', 6, 6), false)
-  assert.equal(needsWelcome('completed', 0, 6), false)
-  assert.equal(needsWelcome('dismissed', 1, 6), false)
-  const empty = { ...payload('admin'), steps: [], done_count: 0, total: 0 }
-  assert.equal(needsWelcome(empty.status, empty.done_count, empty.total), true)
-  const allDone = payload('admin', {
-    envPassword: 'custom',
-    envAdminExists: false,
-    proxyCount: 1,
-    vmWithTokenCount: 1,
-    schedulableCount: 1,
-    activeKeyCount: 1,
-    hasFirstRequest: true,
+test('guide pops until skip or finish, even when setup steps are already done', () => {
+  assert.equal(needsWelcome(false), true)
+  assert.equal(needsWelcome(undefined), true)
+  assert.equal(needsWelcome(true), false)
+  const fresh = payload('admin')
+  assert.equal(fresh.guide_used, false)
+  assert.equal(fresh.needs_welcome, true)
+  const legacy = buildOnboardingPayload({
+    user: 'admin',
+    role: 'admin',
+    status: 'dismissed',
+    guide_used: false,
+    facts: {
+      envPassword: 'custom',
+      envAdmin: { password_hash: hashPassword('custom-pass') },
+      proxyCount: 1,
+      vmWithTokenCount: 1,
+      schedulableCount: 1,
+      activeKeyCount: 1,
+      hasFirstRequest: true,
+    },
   })
-  assert.equal(allDone.done_count, 6)
-  assert.equal(allDone.total, 6)
-  assert.equal(allDone.needs_welcome, false)
-  assert.equal(allDone.status, 'pending')
+  assert.equal(legacy.done_count, 6)
+  assert.equal(legacy.needs_welcome, true)
+  assert.equal(legacy.guide_used, false)
 })
 
 test('PUT complete / dismiss / reset round-trip through settings; invalid action rejected', () => {
@@ -102,17 +111,22 @@ test('PUT complete / dismiss / reset round-trip through settings; invalid action
   saveOnboardingState(settings, applyOnboardingAction(loadOnboardingState(settings), 'admin', 'complete'))
   const completed = recordOf(loadOnboardingState(settings), 'admin')
   assert.equal(completed.status, 'completed')
+  assert.equal(completed.guide_used, true)
   assert.ok(completed.updated_at)
   const afterComplete = buildOnboardingPayload({
     user: 'admin',
     role: 'admin',
     ...completed,
-    facts: { envPassword: '123456', envAdminExists: false },
+    facts: { envPassword: '123456', envAdmin: null },
   })
   assert.equal(afterComplete.needs_welcome, false)
 
   saveOnboardingState(settings, applyOnboardingAction(loadOnboardingState(settings), 'admin', 'dismiss'))
   assert.equal(recordOf(loadOnboardingState(settings), 'admin').status, 'dismissed')
+  assert.equal(recordOf(loadOnboardingState(settings), 'admin').guide_used, true)
+  const legacy = recordOf({ admin: { status: 'completed', updated_at: '2026-01-01T00:00:00.000Z' } }, 'admin')
+  assert.equal(legacy.guide_used, false)
+  assert.equal(buildOnboardingPayload({ user: 'admin', role: 'admin', ...legacy }).needs_welcome, true)
   assert.equal(recordOf(loadOnboardingState(settings), 'bob').status, 'pending')
 
   saveOnboardingState(settings, applyOnboardingAction(loadOnboardingState(settings), 'admin', 'reset'))

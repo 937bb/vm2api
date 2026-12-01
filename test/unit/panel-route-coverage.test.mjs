@@ -46,10 +46,18 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/vms/vm-01/schedulable'],
   ['POST', '/api/panel/vms/vm-01/cooldown/clear'],
   ['POST', '/api/panel/vms/vm-01/circuit/reset'],
+  ['GET', '/api/panel/vms/vm-01/diagnose'],
+  ['POST', '/api/panel/vms/vm-01/recover'],
   ['POST', '/api/panel/vms/vm-01/reload'],
   ['POST', '/api/panel/vms/vm-01/collect-identity'],
   ['POST', '/api/panel/vms/vm-01/probe'],
   ['POST', '/api/panel/vms/vm-01/test-chat'],
+  ['GET', '/api/panel/vms/vm-01/test-schedule'],
+  ['PUT', '/api/panel/vms/vm-01/test-schedule'],
+  ['DELETE', '/api/panel/vms/vm-01/test-schedule'],
+  ['GET', '/api/panel/test-schedule/default'],
+  ['PUT', '/api/panel/test-schedule/default'],
+  ['POST', '/api/panel/test-schedule/sync'],
   ['GET', '/api/panel/vms/vm-01/seed-settings'],
   ['PUT', '/api/panel/vms/vm-01/seed-settings'],
   ['GET', '/api/panel/vms/vm-01/official-cc-bootstrap'],
@@ -64,6 +72,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/vms/vm-01/start'],
   ['POST', '/api/panel/vms/vm-01/stop'],
   ['POST', '/api/panel/vms/vm-01/activate'],
+  ['POST', '/api/panel/vms/vm-01/deactivate'],
   ['POST', '/api/panel/vms/vm-01/reset'],
   ['POST', '/api/panel/vms/vm-01/reset-fingerprint'],
   ['POST', '/api/panel/vms/vm-01/allocate-proxy'],
@@ -97,6 +106,10 @@ const PANEL_ROUTE_SAMPLES = [
   ['PUT', '/api/panel/model-policy'],
   ['POST', '/api/panel/model-policy/reset'],
   ['POST', '/api/panel/model-policy/sync-worker'],
+  ['GET', '/api/panel/pricing'],
+  ['PUT', '/api/panel/pricing/overrides'],
+  ['POST', '/api/panel/pricing/sync'],
+  ['POST', '/api/panel/pricing/reprice'],
   ['GET', '/api/panel/notify'],
   ['POST', '/api/panel/notify/check'],
   ['POST', '/api/panel/notify/test'],
@@ -119,6 +132,8 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/api-endpoints/e1/fetch-models'],
   ['POST', '/api/panel/api-endpoints/e1/keys'],
   ['DELETE', '/api/panel/api-endpoints/e1/keys/k1'],
+  ['POST', '/api/panel/anthropic/messages'],
+  ['POST', '/api/panel/api/messages'],
   ['GET', '/api/panel/proxies'],
   ['POST', '/api/panel/proxies/import'],
   ['POST', '/api/panel/proxies/probe'],
@@ -172,5 +187,8 @@ test('settings save imports public routing notify helpers', () => {
 
 test('PUT proxy restarts kin-egress when connection or domain_forward changes', () => {
   const routes = fs.readFileSync(path.join(root, 'src/lib/admin/panel-routes.mjs'), 'utf8')
-  assert.match(routes, /result\.domain_forward_changed \|\| result\.connection_changed/)
+  // Both flags have to reach the same restart guard. Other change flags may sit
+  // between them -- `dns_disable_svcb_https_changed` already does -- so match the
+  // disjunction rather than pinning the two to be neighbours.
+  assert.match(routes, /result\.domain_forward_changed(?:\s*\|\|\s*result\.\w+)*\s*\|\|\s*result\.connection_changed/)
 })

@@ -2,6 +2,7 @@ import type { Dashboard } from '@/types/panel-overview'
 import type {
   Vm,
   VmBillingModelRow,
+  VmDetailPayload,
   VmKernelSnapshot,
   VmProxySnap,
 } from '@/types/panel-vm'
@@ -17,7 +18,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TabsContent } from '@/components/ui/tabs'
 import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
 import { VmStatusBoard } from '@/features/vm/detail-status-board'
-import { VmEngineEditor } from '@/features/vm/engine-editor'
+import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { VmPersonaEditor } from '@/features/vm/persona-editor'
 
 type VmOverviewTabProps = {
@@ -28,14 +29,14 @@ type VmOverviewTabProps = {
   dash: { data: Dashboard | undefined }
   u5: number
   u7: number
-  tierKey: string
   now: number
   cost: VmCostSummary
   split: WeeklySplitSummary | null
   conc: ConcurrencyInfo
   rpm: RpmInfo | null
+  today: VmTodayCounts
   costByModel?: VmBillingModelRow[]
-  billing?: Record<string, unknown> | null
+  billing?: VmDetailPayload['billing']
 }
 
 export function periodOf(
@@ -100,15 +101,10 @@ export function VmOverviewTab(props: VmOverviewTabProps) {
   const { vm, kernel, costByModel, billing, ...board } = props
   return (
     <TabsContent value='overview' className='space-y-3 pt-3'>
-      <VmStatusBoard vm={vm} kernel={kernel} {...board} />
+      <VmStatusBoard vm={vm} kernel={kernel} billing={billing} {...board} />
       {isCodexVm(vm) ? <OpenaiWindowStats billing={billing} /> : null}
       <VmCostByModel rows={costByModel} />
-      {isCodexVm(vm) ? null : (
-        <div className='grid gap-3 lg:grid-cols-2'>
-          <VmEngineEditor id={vm.id} vm={vm} kernel={kernel} />
-          <VmPersonaEditor id={vm.id} vm={vm} />
-        </div>
-      )}
+      {isCodexVm(vm) ? null : <VmPersonaEditor id={vm.id} vm={vm} />}
     </TabsContent>
   )
 }

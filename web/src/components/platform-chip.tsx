@@ -6,10 +6,11 @@ import {
 } from '@/lib/cred-type'
 import { cn } from '@/lib/utils'
 import {
-  compactEmail,
+  formatSlotEmail,
   kindFromModel,
   platformLabelOf,
   slotAccountLabel,
+  slotRawEmail,
   type VmKind,
   vmKindOf,
 } from '@/lib/vm-kind'
@@ -20,27 +21,30 @@ export function PlatformChip({
   className,
 }: {
   vm?: Vm
-  kind?: VmKind
+  kind?: VmKind | 'gemini'
   className?: string
 }) {
-  const resolved = kind ?? (vm ? vmKindOf(vm) : 'claude')
+  const resolved = kind ?? (vm?.gemini ? 'gemini' : vmKindOf(vm))
   const gpt = resolved === 'codex'
+  const gemini = resolved === 'gemini'
   return (
     <span
       className={cn(
         'inline-flex shrink-0 items-center rounded-[5px] border px-1.5 py-0.5 text-[10px] leading-none font-semibold tracking-[0.03em]',
-        gpt
-          ? 'border-[color:var(--tier-codex-border)] text-[color:var(--tier-codex-fg)]'
-          : 'border-[color:var(--tier-pro-border)] text-[color:var(--tier-pro-fg)]',
+        gemini
+          ? 'border-[color:var(--tier-gemini-border)] text-[color:var(--tier-gemini-fg)]'
+          : gpt
+            ? 'border-[color:var(--tier-codex-border)] text-[color:var(--tier-codex-fg)]'
+            : 'border-[color:var(--tier-pro-border)] text-[color:var(--tier-pro-fg)]',
         className
       )}
     >
-      {platformLabelOf(resolved)}
+      {gemini ? 'Gemini' : platformLabelOf(resolved)}
     </span>
   )
 }
 
-/** `[Claude|GPT] 邮箱`。`compact` 给卡片 / 表格：字号下调并缩短本地段。 */
+/** `[Claude|GPT|Gemini] 邮箱`。`compact` 给卡片 / 表格：字号下调并缩短本地段。 */
 export function SlotIdentity({
   vm,
   vmId,
@@ -60,9 +64,27 @@ export function SlotIdentity({
   compact?: boolean
   className?: string
 }) {
-  const kind = vm ? vmKindOf(vm) : kindFromModel(model, protocol)
-  const full = slotAccountLabel(vm, { email, vmId, emptyLabel })
-  const shown = compact && full.includes('@') ? compactEmail(full) : full
+  const kind: VmKind | 'gemini' = vm?.gemini
+    ? 'gemini'
+    : vm
+      ? vmKindOf(vm)
+      : kindFromModel(model, protocol)
+  const rawEmail = slotRawEmail(vm, email)
+  const full = slotAccountLabel(vm, {
+    email: rawEmail || email,
+    vmId,
+    emptyLabel,
+  })
+  const name = String(vm?.name || '').trim()
+  // 名称优先（识别靠名称体系）；无名称时列表面脱敏展示，完整地址放悬停 title
+  const shown = name || (rawEmail ? formatSlotEmail(rawEmail) : full)
+  const tip = rawEmail
+    ? name && name !== rawEmail
+      ? `${name} · ${rawEmail}`
+      : rawEmail
+    : name && full !== name
+      ? `${name} · ${full}`
+      : undefined
   return (
     <span
       className={cn(
@@ -70,7 +92,7 @@ export function SlotIdentity({
         compact && 'text-[12px] leading-[1.3] tracking-[-0.01em]',
         className
       )}
-      title={full.includes('@') ? full : undefined}
+      title={tip}
     >
       <PlatformChip kind={kind} />
       <span className='min-w-0 flex-1 truncate'>{shown}</span>

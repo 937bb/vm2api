@@ -70,7 +70,8 @@ export type Placement = {
  */
 export function usePlacement(
   kernel: string,
-  runtimeType: RuntimeType = 'docker'
+  runtimeType: RuntimeType = 'docker',
+  initialNodeId = ''
 ): Placement {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
@@ -79,7 +80,7 @@ export function usePlacement(
     enabled: isAdmin,
   })
   const items = isAdmin ? nodes.data || [] : []
-  const [picked, setPicked] = useState('')
+  const [picked, setPicked] = useState(initialNodeId)
   // 选中的节点被移除后退回本机，避免发一个已不存在的 node_id。
   const nodeId = items.some((n) => n.id === picked) ? picked : ''
   const preflight = useQuery(
@@ -140,13 +141,10 @@ function NodeOption({ node }: { node: ClusterApiNode }) {
 export function PlacementField({
   placement,
   kernel,
-  gptBlocked,
   runtimeType = 'docker',
 }: {
   placement: Placement
   kernel: string
-  /** GPT 槽只能建在本机：选了远端时直接提示，不等后端 400。 */
-  gptBlocked: boolean
   runtimeType?: RuntimeType
 }) {
   const { visible, nodes, nodeId, setNodeId, preflight } = placement
@@ -172,11 +170,6 @@ export function PlacementField({
       </Select>
       {nodeId ? (
         <div className='space-y-2 rounded-md border p-2'>
-          {gptBlocked ? (
-            <p className='text-xs text-[color:var(--status-bad)]'>
-              远端节点暂不支持 GPT 槽，请改选本机。
-            </p>
-          ) : null}
           <div className='flex items-center justify-between gap-2'>
             <span className='text-xs text-muted-foreground'>
               {preflight.isFetching

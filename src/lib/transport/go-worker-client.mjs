@@ -2,63 +2,87 @@ import http from 'node:http'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import { resolveStreamIdleTimeoutMs } from '../core/config.mjs'
 import { prepareOutboundHeaders } from '../protocol/outbound-attempt.mjs'
-import { sanitizeAnthropicBodyForBetaTokens } from '../protocol/anthropic-policy.mjs'
+import { alignSamplingWithThinking, sanitizeAnthropicBodyForBetaTokens } from '../protocol/anthropic-policy.mjs'
+import { prepareCliNodeRequest, prepareCragRequest } from '../protocol/kernel-request.mjs'
+import { rectifyCrag321Request } from '../protocol/crag-321-rectifier.mjs'
 import { withRequestProtocolBetas } from '../protocol/claude-code-betas.mjs'
+import { CLAUDE_CODE_SPEC_VERSION, enforceSpecAtomicBetaPairing } from '../protocol/claude-code-spec.mjs'
+import { pinThreadBetas, rememberThreadTurn } from '../protocol/thread-betas.mjs'
+import { applyThinkingDisplay, ensureOfficialPrintThinking, thinkingDisplayMode } from '../protocol/thinking.mjs'
+import { modelDirectiveForCrag } from '../protocol/model-policy.mjs'
+import { capOutboundBody } from '../protocol/outbound-snapshot.mjs'
+import { cacheTtlFromRouting } from '../protocol/cache-ttl.mjs'
+import { ccEntrypointFromRouting, stripSubagentBilling } from '../identity/crs-persona.mjs'
+import { isPromptSpecV1Caps, sanitizePromptSpec } from '../identity/system-prompt-spec.mjs'
 import { sealClaudeCodeCch } from '../identity/cch.mjs'
-import { credentialModeFromOauth } from '../oauth/credential-mode.mjs'
+import { canRefreshCredential, credentialModeFromOauth, isApiKeyMode } from '../oauth/credential-mode.mjs'
 import { isCrsMock, writeCrsTrace, mockCrsPayload, emitMockSse } from './crs-mock.mjs'
 import {
   classifyCredentialRefresh,
+  expiresAtToMs,
   hasAccessPresence,
   hasCredentialPresence,
   hasRefreshPresence,
   needsRefresh,
   readWorkerCredentialFile,
+  refreshErrorCodeOf,
   REFRESH_SKEW_MS,
+  stripWorkerCredentialEmail,
+  withCredentialRefreshLock,
   writeWorkerCredentialFile,
+  ensureOfficialCredentialLink,
+  slotUidGidFromHomeDir,
 } from '../oauth/oauth-credentials.mjs'
-import { isApiKeyMode } from '../oauth/credential-mode.mjs'
-import { runSlotOauth } from './slot-oauth.mjs'
+export { withCredentialRefreshLock }
+import { probeAttemptGuard, runSlotOauth } from './slot-oauth.mjs'
 import { slotHost } from '../vm/slot-host.mjs'
+import { ensureRemoteOfficialCredentialLink } from '../cluster/remote-slot-files.mjs'
+import { isHeadlessBridgeCaps, isNativeCragV3Plus, normalizeSessionIdleTtlSeconds } from '../vm/slot-engine.mjs'
+export { isNativeCragV3Plus }
+import {
+  cragConsumesModelDirective,
+  cragV2KernelActive,
+  readSlotKernelConfig,
+  validateCallerCwd,
+} from '../protocol/crag-print-prompt.mjs'
 import { applyClaudeSSELineToMessage, createClaudeMessageAssembler } from '../protocol/convert.mjs'
 import {
   clientCancelledResult,
+  ErrorCode,
+  isClaudeSlotOAuthError,
   isClientCancelledResult,
   isCompleteAssistantMessage,
   isWrapConnectionError,
+  mapUpstreamError,
 } from '../core/errors.mjs'
-import { isContentPolicyErrorCode } from '../core/refusal-guard.mjs'
-import { extraHeadersFromLimitError, isPlanLimitMessage } from '../pool/quota-window.mjs'
+import { extraHeadersFromLimitError } from '../pool/quota-window.mjs'
+import { createStreamTiming } from '../protocol/stream-timing.mjs'
+import { correlationIdForLog } from '../protocol/log-fields.mjs'
+import { mergeUsage } from '../protocol/openai-usage.mjs'
+import { ensureRedaction, maskJson, restoreJsonValue, createSseRestorer } from '../redaction/runtime.mjs'
+import { inferenceCodec } from './inference-codec.mjs'
+import { parseWorkerJson as parseJson } from './inference-codec-json.mjs'
+import { vmNodeId } from '../cluster/placement.mjs'
+import {
+  createNativeHandoffState,
+  consumeNativeHandoffStream,
+  negotiateNativeHandoff,
+  negotiateProviderResult,
+} from '../protocol/native-handoff.mjs'
 
 const MAX_BODY = 64 * 1024 * 1024
-const credentialRefreshTail = new Map()
-const internalTokenCache = new Map()
-const INTERNAL_TOKEN_CACHE_MS = 1000
-
-function withCredentialRefreshLock(key, fn) {
-  const prev = credentialRefreshTail.get(key) || Promise.resolve()
-  let release
-  const gate = new Promise((resolve) => {
-    release = resolve
-  })
-  const tail = prev.catch(() => {}).then(() => gate)
-  credentialRefreshTail.set(key, tail)
-  return prev
-    .catch(() => {})
-    .then(async () => {
-      try {
-        return await fn()
-      } finally {
-        release()
-        if (credentialRefreshTail.get(key) === tail) credentialRefreshTail.delete(key)
-      }
-    })
-}
+const MAX_GATEWAY_CLOCK_MS = 86_400_000
+const CRAG_HEADER_ALLOWANCE_MS = 5_000
 
 export function workerPaths(exec = {}) {
   const slotRoot = exec.homeDir ? path.dirname(exec.homeDir) : null
-  const runDir = exec.vm?.runtime?.worker_run_dir || (slotRoot ? path.join(slotRoot, 'run') : null)
+  const runDir =
+    exec.runRoot && exec.vm?.id
+      ? path.join(exec.runRoot, exec.vm.id)
+      : exec.vm?.runtime?.worker_run_dir || (slotRoot ? path.join(slotRoot, 'run') : null)
   return {
     runDir,
     socketPath: exec.vm?.runtime?.worker_socket || (runDir ? path.join(runDir, 'worker.sock') : null),
@@ -69,20 +93,26 @@ export function workerPaths(exec = {}) {
 function readInternalToken(exec) {
   const { tokenPath } = workerPaths(exec)
   if (!tokenPath) return ''
-  const now = Date.now()
-  const cached = internalTokenCache.get(tokenPath)
-  if (cached && now - cached.at < INTERNAL_TOKEN_CACHE_MS) return cached.value
   try {
-    const value = fs.readFileSync(tokenPath, 'utf8').trim()
-    internalTokenCache.set(tokenPath, { at: now, value })
-    return value
+    return fs.readFileSync(tokenPath, 'utf8').trim()
   } catch {
-    internalTokenCache.delete(tokenPath)
     return ''
   }
 }
 
-function workerRequest(
+class InferencePostDenied extends Error {
+  constructor(result) {
+    super('inference admission denied')
+    this.result = result
+  }
+}
+
+async function checkInferencePost(beforeInferencePost) {
+  const rejection = await beforeInferencePost()
+  if (rejection) throw new InferencePostDenied(rejection)
+}
+
+async function workerRequest(
   exec,
   {
     method = 'GET',
@@ -92,21 +122,51 @@ function workerRequest(
     timeoutMs = 180000,
     timeoutMode = 'overall',
     headers = {},
-    onPayloadBytes,
+    maxRequestBytes = 0,
+    logicalSize = 0,
+    inference = false,
+    onRequestStarted,
+    beforeInferencePost,
+    requireInternalToken = false,
   } = {},
 ) {
+  if (signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR' })
+  const { socketPath } = workerPaths(exec)
+  if (!socketPath) {
+    throw Object.assign(new Error('slot worker socket is not configured'), { code: 'worker_socket_missing' })
+  }
+  const payload =
+    body == null
+      ? null
+      : Buffer.isBuffer(body)
+        ? body
+        : inference
+          ? await inferenceCodec.encode(body, { signal })
+          : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))
+  // Non-managed inference may serialize on an async codec. Authorize after it, before opening HTTP.
+  if (beforeInferencePost && !signal?.aborted) await checkInferencePost(beforeInferencePost)
+  if (signal?.aborted) throw Object.assign(new Error('The operation was aborted'), { code: 'ABORT_ERR' })
   return new Promise((resolve, reject) => {
-    const { socketPath } = workerPaths(exec)
-    if (!socketPath) {
-      reject(Object.assign(new Error('slot worker socket is not configured'), { code: 'worker_socket_missing' }))
+    const checkedBytes = logicalSize > 0 ? logicalSize : payload?.length || 0
+    // Include the headers, session metadata and request_id added around the caller's body.
+    if (maxRequestBytes > 0 && checkedBytes > maxRequestBytes) {
+      reject(
+        Object.assign(new Error(`Request envelope exceeds ${maxRequestBytes} bytes`), {
+          status: 413,
+          code: 'body_too_large',
+        }),
+      )
       return
     }
-    const payload = body == null ? null : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))
-    if (typeof onPayloadBytes === 'function') onPayloadBytes(payload?.length || 0)
     const internalToken = readInternalToken(exec)
+    if (requireInternalToken && !internalToken) {
+      reject(Object.assign(new Error('slot worker internal token is not configured'), { code: 'worker_token_missing' }))
+      return
+    }
     const requestHeaders = { ...headers }
     if (payload) {
-      requestHeaders['content-type'] = 'application/json'
+      const hasContentType = Object.keys(requestHeaders).some((key) => key.toLowerCase() === 'content-type')
+      if (!hasContentType) requestHeaders['content-type'] = 'application/json'
       requestHeaders['content-length'] = String(payload.length)
     }
     if (internalToken) {
@@ -142,12 +202,264 @@ function workerRequest(
         resolve(res)
       },
     )
-    arm(timeoutMs, `slot worker timeout after ${timeoutMs}ms`)
+    if (timeoutMs != null) arm(timeoutMs, `slot worker timeout after ${timeoutMs}ms`)
     req.once('close', clearTimer)
     req.once('error', reject)
     if (payload) req.write(payload)
     req.end()
+    // Once handed to HTTP, the kernel may see the request before 'finish'.
+    onRequestStarted?.()
   })
+}
+
+function clockMs(value, fallback) {
+  const ms = Number(value)
+  return Number.isFinite(ms) && ms > 0 ? Math.min(MAX_GATEWAY_CLOCK_MS, Math.max(1, Math.round(ms))) : fallback
+}
+
+function nativeCragRequest(exec, cragPrint) {
+  return (
+    cragPrint !== false &&
+    cragV2KernelActive({
+      vm: exec?.vm,
+      health: exec?.workerStatus,
+      kernelConfig: readSlotKernelConfig(exec?.homeDir),
+    })
+  )
+}
+
+async function inferenceRequest(
+  exec,
+  {
+    envelope,
+    requestId,
+    gatewayRequestId = null,
+    stream,
+    deliveryMode,
+    managedCrag,
+    nativeHandoff = false,
+    tenantId,
+    slotWaitDeadlineMs,
+    timeoutMs,
+    idleTimeoutMs,
+    routing,
+    requestPath,
+    beforeInferencePost,
+    ...options
+  },
+) {
+  const headers = stream ? { te: 'trailers' } : {}
+  const safeGatewayRequestId = correlationIdForLog(gatewayRequestId)
+  if (safeGatewayRequestId) headers['x-gateway-request-id'] = safeGatewayRequestId
+  const body = { ...envelope, request_id: requestId }
+  const authenticatedPolicy = managedCrag && requestPath === '/internal/v1/messages'
+  // Managed CRAG serializes synchronously. Check first so the worker receives only the remaining queue budget.
+  if (authenticatedPolicy && beforeInferencePost && !options.signal?.aborted)
+    await checkInferencePost(beforeInferencePost)
+  if (authenticatedPolicy) {
+    body.stream = stream
+    body.delivery_mode = deliveryMode === 'verified' ? 'verified' : 'realtime'
+    if (tenantId) headers['x-tenant-id'] = tenantId
+    const firstByteMs = clockMs(timeoutMs, 600_000)
+    const idleMs = clockMs(idleTimeoutMs, clockMs(resolveStreamIdleTimeoutMs(routing), 180_000))
+    const queueWaitMs = Number.isFinite(slotWaitDeadlineMs)
+      ? Math.min(MAX_GATEWAY_CLOCK_MS, Math.max(0, Math.floor(slotWaitDeadlineMs - Date.now())))
+      : 0
+    body.gateway_policy = {
+      queue_wait_ms: queueWaitMs,
+      first_byte_timeout_ms: firstByteMs,
+      stream_idle_timeout_ms: idleMs,
+      session_idle_ttl_seconds: normalizeSessionIdleTtlSeconds(routing?.inference?.session_idle_ttl_seconds),
+    }
+    if (nativeHandoff) body.gateway_policy.native_handoff_v1 = true
+    if (negotiateProviderResult(exec, { managedCrag, requestPath })) body.gateway_policy.provider_result_v2 = true
+    // Only realtime exposes headers before completion. The native worker owns
+    // activity deadlines while verified and JSON responses are held back.
+    timeoutMs =
+      stream && body.delivery_mode === 'realtime' ? queueWaitMs + firstByteMs + CRAG_HEADER_ALLOWANCE_MS : null
+  }
+  return workerRequest(exec, {
+    ...options,
+    beforeInferencePost: authenticatedPolicy ? undefined : beforeInferencePost,
+    requestPath,
+    // Do not let async codec queue time be added back to the worker's budget.
+    inference: options.inference && !authenticatedPolicy,
+    requireInternalToken: authenticatedPolicy,
+    method: 'POST',
+    body,
+    headers,
+    timeoutMs,
+    timeoutMode: stream ? 'first-byte' : 'overall',
+  })
+}
+
+export async function interruptWorker(exec, { requestId, responseId, timeoutMs = 3000 } = {}) {
+  if (!requestId || !responseId) return { ok: false, status: 400 }
+  try {
+    const res = await workerRequest(exec, {
+      method: 'POST',
+      requestPath: '/internal/v1/interrupt',
+      body: { request_id: requestId, response_id: responseId },
+      requireInternalToken: true,
+      timeoutMs,
+    })
+    await readAll(res, 64 * 1024).catch(() => Buffer.alloc(0))
+    const status = res.statusCode || 0
+    return { ok: status === 204, status }
+  } catch (error) {
+    return { ok: false, status: 0, code: error?.code || 'interrupt_failed' }
+  }
+}
+
+function codexReceiptFromHeaders(headers = {}, trailers = {}) {
+  const pick = (name) => {
+    const raw = trailers?.[name] ?? headers?.[name]
+    if (raw == null) return null
+    const text = String(Array.isArray(raw) ? raw[0] : raw).trim()
+    return text || null
+  }
+  const jsonObj = (raw) => {
+    const parsed = raw ? parseJson(raw) : null
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  }
+  const sentRaw = pick('x-kin-upstream-sent')
+  const interruptRaw = pick('x-tap-interrupt')
+  const udsRecvRaw = pick('x-kin-uds-received')
+  return {
+    turnTiming: jsonObj(pick('x-tap-turn-timing')),
+    interruptTransport: interruptRaw ? interruptRaw.toLowerCase() : null,
+    upstreamSent: sentRaw ? sentRaw.toLowerCase() : null,
+    upstreamError: jsonObj(pick('x-kin-upstream-error')),
+    modelsEtag: pick('x-models-etag'),
+    udsBase: pick('x-kin-uds-base'),
+    udsMiss: pick('x-kin-uds-miss') === '1',
+    udsReceived: udsRecvRaw != null && Number.isFinite(Number(udsRecvRaw)) ? Number(udsRecvRaw) : null,
+  }
+}
+
+async function sendPreparedInference(
+  exec,
+  {
+    envelope,
+    requestId,
+    gatewayRequestId = null,
+    stream,
+    deliveryMode,
+    managedCrag,
+    nativeHandoff = false,
+    tenantId,
+    slotWaitDeadlineMs,
+    timeoutMs,
+    idleTimeoutMs,
+    routing,
+    requestPath,
+    maxRequestBytes = 0,
+    beforeInferencePost,
+    packedCodec = null,
+    signal,
+    armAttemptCancel,
+    disarmAttemptCancel,
+  },
+) {
+  if (!packedCodec || typeof packedCodec.prepare !== 'function') {
+    const response = await inferenceRequest(exec, {
+      stream,
+      managedCrag,
+      nativeHandoff,
+      tenantId,
+      slotWaitDeadlineMs,
+      idleTimeoutMs,
+      routing,
+      requestPath,
+      envelope,
+      requestId,
+      gatewayRequestId,
+      maxRequestBytes,
+      inference: true,
+      beforeInferencePost,
+      onRequestStarted: armAttemptCancel,
+      signal,
+      timeoutMs,
+    })
+    return { response, packedMeta: null }
+  }
+  const rawBuf = await inferenceCodec.encode({ ...envelope, request_id: requestId }, { signal })
+  if (maxRequestBytes > 0 && rawBuf.length > maxRequestBytes) {
+    throw Object.assign(new Error(`Request envelope exceeds ${maxRequestBytes} bytes`), {
+      status: 413,
+      code: 'body_too_large',
+    })
+  }
+  const sessionId = envelope?.session?.session_id || envelope?.headers?.['session-id'] || ''
+  const baseHeaders = stream ? { te: 'trailers' } : {}
+  const safeGatewayRequestId = correlationIdForLog(gatewayRequestId)
+  if (safeGatewayRequestId) baseHeaders['x-gateway-request-id'] = safeGatewayRequestId
+  const sendPacked = (packed, gate) =>
+    workerRequest(exec, {
+      method: 'POST',
+      requestPath: '/internal/v1/codex/responses/packed',
+      body: packed.wireBody,
+      headers: { ...baseHeaders, ...packed.headers },
+      maxRequestBytes,
+      logicalSize: packed.rawBytes,
+      timeoutMs,
+      timeoutMode: stream ? 'first-byte' : 'overall',
+      signal,
+      beforeInferencePost: gate,
+      onRequestStarted: armAttemptCancel,
+    })
+  const first = packedCodec.prepare({ exec, rawBuf, sessionId })
+  let attempt = first
+  let response = await sendPacked(first, beforeInferencePost)
+  let cacheMissRetried = false
+  if (
+    first.baseSent &&
+    response.statusCode === 409 &&
+    String(response.headers?.['x-kin-uds-miss'] || '') === '1' &&
+    String(response.headers?.['x-kin-upstream-sent'] || '') === '0'
+  ) {
+    await readAll(response, 64 * 1024).catch(() => {})
+    disarmAttemptCancel?.()
+    packedCodec.evict?.(exec, first.baseSent)
+    attempt = packedCodec.prepareFull({ exec, rawBuf })
+    cacheMissRetried = true
+    response = await sendPacked(attempt, undefined)
+  }
+  const returnedBase = String(response.headers?.['x-kin-uds-base'] || '').trim()
+  if ((response.statusCode || 0) >= 200 && (response.statusCode || 0) < 300 && /^[0-9a-f]{64}$/.test(returnedBase)) {
+    packedCodec.remember?.(exec, { sessionId, baseSha: returnedBase, rawBuf })
+  }
+  const recv = response.headers?.['x-kin-uds-received']
+  return {
+    response,
+    packedMeta: {
+      endpoint: '/internal/v1/codex/responses/packed',
+      stored: attempt.stored === true,
+      delta: Boolean(attempt.baseSent),
+      cacheMissRetried,
+      baseSha: attempt.baseSent || returnedBase || null,
+      rawBytes: attempt.rawBytes,
+      wireBytes: attempt.wireBytes,
+      receivedBytes: recv != null && Number.isFinite(Number(recv)) ? Number(recv) : null,
+    },
+  }
+}
+
+function classifyManagedQueueRejection(result, managedCrag) {
+  const error = result.body?.error
+  if (!managedCrag || result.ok || result.body?.type !== 'error') return result
+  if (
+    !(result.status === 503 && error?.type === 'overloaded_error' && error.message === 'runtime queue is full') &&
+    !(result.status === 504 && error?.type === 'timeout_error' && error.message === 'runtime queue timeout')
+  ) {
+    return result
+  }
+  return {
+    ...result,
+    body: { ...result.body, error: { ...error, code: 'slot_busy' } },
+    upstreamExecutions: 0,
+    terminalState: 'rejected',
+  }
 }
 
 /**
@@ -156,23 +468,134 @@ function workerRequest(
  * the CLI still owned the job. Best effort: the kernel also sees the drop,
  * and an old worker without the route just answers 404.
  */
-function requestKernelCancel(exec, requestId) {
-  workerRequest(exec, {
-    method: 'POST',
-    requestPath: '/internal/v1/cancel',
-    body: { request_id: requestId },
-    timeoutMs: 3000,
-  })
-    .then((res) => res.resume())
-    .catch((error) => {
-      console.warn(`[kernel-cancel] ${exec?.vmId || 'slot'} ${requestId}: ${error?.code || error?.message || error}`)
-    })
+function createHopAbortScope(signal) {
+  if (!signal) return { signal: undefined, disarm: () => {} }
+  const controller = new AbortController()
+  let disarmed = false
+  const onAbort = () => {
+    if (disarmed) return
+    controller.abort(signal.reason)
+  }
+  if (signal.aborted) {
+    controller.abort(signal.reason)
+    return { signal: controller.signal, disarm: () => {} }
+  }
+  signal.addEventListener('abort', onAbort, { once: true })
+  return {
+    signal: controller.signal,
+    disarm: () => {
+      if (disarmed) return
+      disarmed = true
+      signal.removeEventListener('abort', onAbort)
+    },
+  }
 }
 
-function cancelOnAbort(exec, signal, requestId) {
-  if (!signal || signal.aborted) return () => {}
-  const onAbort = () => requestKernelCancel(exec, requestId)
+const OFFICIAL_CALLER_UA_RE =
+  /^claude-cli\/(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)(?:\s*\(([A-Za-z0-9., _/+:-]{1,128})\))?$/i
+const SAFE_X_APP_RE = /^[A-Za-z0-9._-]{1,64}$/
+const SAFE_CLAUDE_CODE_HEADER_RE = /^x-claude-code-[a-z0-9-]+$/
+const MAX_CALLER_CLAUDE_CODE_HEADERS = 32
+
+function sanitizeCallerHeaderValue(raw, maxLen = 512) {
+  const first = Array.isArray(raw) ? raw[0] : raw
+  if (typeof first !== 'string') return null
+  const trimmed = first.trim()
+  if (!trimmed || trimmed.length > maxLen || /[\x00-\x1f\x7f]/.test(trimmed)) return null
+  return trimmed
+}
+
+/**
+ * Sanitize an official Claude CLI `User-Agent` entrypoint hint (`cli`, `cli-bg`,
+ * `sdk-cli`, etc.) for CRAG bridge detection while rejecting non-official UAs.
+ */
+export function sanitizeCallerUserAgentHint(rawUa) {
+  const clean = sanitizeCallerHeaderValue(rawUa, 256)
+  if (!clean) return null
+  return OFFICIAL_CALLER_UA_RE.test(clean) ? clean : null
+}
+
+/**
+ * Extract allowlisted, non-secret caller identity & trace headers to forward
+ * inside the internal CRAG `kernel.sock` envelope `headers`.
+ * Credentials (`authorization`, `x-api-key`, `cookie`) and hop-by-hop headers
+ * are never accepted here.
+ */
+export function extractCragCallerHeaders(reqHeaders, { includeUserAgent = true } = {}) {
+  if (!reqHeaders || typeof reqHeaders !== 'object') return undefined
+  const out = {}
+  let ccCount = 0
+  for (const [key, raw] of Object.entries(reqHeaders)) {
+    const lower = String(key || '')
+      .trim()
+      .toLowerCase()
+    if (!lower) continue
+    if (lower === 'x-app') {
+      const value = sanitizeCallerHeaderValue(raw, 64)
+      if (value && SAFE_X_APP_RE.test(value)) out[lower] = value
+      continue
+    }
+    if (lower === 'x-client-request-id') {
+      const value = sanitizeCallerHeaderValue(raw, 256)
+      if (value) out[lower] = value
+      continue
+    }
+    if (includeUserAgent && lower === 'user-agent') {
+      const value = sanitizeCallerUserAgentHint(raw)
+      if (value) out[lower] = value
+      continue
+    }
+    if (lower.startsWith('x-claude-code-') && lower.length <= 96 && SAFE_CLAUDE_CODE_HEADER_RE.test(lower)) {
+      const value = sanitizeCallerHeaderValue(raw, 512)
+      if (!value) continue
+      if (!Object.hasOwn(out, lower)) {
+        if (ccCount >= MAX_CALLER_CLAUDE_CODE_HEADERS) continue
+        ccCount++
+      }
+      out[lower] = value
+    }
+  }
+  return Object.keys(out).length ? out : undefined
+}
+
+function headerValueCaseInsensitive(headers, targetLower) {
+  if (!headers || typeof headers !== 'object') return null
+  if (Object.hasOwn(headers, targetLower)) return headers[targetLower]
+  for (const [key, value] of Object.entries(headers)) {
+    if (String(key).toLowerCase() === targetLower) return value
+  }
+  return null
+}
+
+function resolveCancelSessionId(cancelSessionId, reqHeaders, envelopeHeaders) {
+  for (const candidate of [
+    cancelSessionId,
+    headerValueCaseInsensitive(reqHeaders, 'x-claude-code-session-id'),
+    headerValueCaseInsensitive(envelopeHeaders, 'x-claude-code-session-id'),
+  ]) {
+    const clean = sanitizeCallerHeaderValue(candidate, 256)
+    if (clean) return clean
+  }
+  return ''
+}
+
+function cancelOnAbort(exec, signal, requestId, sessionId = '') {
+  if (!signal) return () => {}
+  const onAbort = () => {
+    const body = sessionId ? { request_id: requestId, session_id: sessionId } : { request_id: requestId }
+    workerRequest(exec, {
+      method: 'POST',
+      requestPath: '/internal/v1/cancel',
+      body,
+      timeoutMs: 3000,
+    })
+      .then((res) => res.resume())
+      .catch((error) => {
+        console.warn(`[kernel-cancel] ${exec?.vmId || 'slot'} ${requestId}: ${error?.code || error?.message || error}`)
+      })
+  }
   signal.addEventListener('abort', onAbort, { once: true })
+  if (signal.aborted) onAbort()
   return () => signal.removeEventListener('abort', onAbort)
 }
 
@@ -191,16 +614,17 @@ async function readAll(stream, limit = MAX_BODY) {
   return Buffer.concat(chunks)
 }
 
-function parseJson(buffer) {
-  try {
-    return JSON.parse(String(buffer || ''))
-  } catch {
-    return {
-      type: 'error',
-      error: { type: 'worker_error', code: 'worker_invalid_json', message: String(buffer || '').slice(0, 400) },
-    }
-  }
-}
+const INTERNAL_CODEX_HEADERS = new Set([
+  'x-tap-turn-timing',
+  'x-tap-interrupt',
+  'x-kin-upstream-error',
+  'x-kin-upstream-sent',
+  'x-kin-uds-base',
+  'x-kin-uds-miss',
+  'x-kin-uds-received',
+  'x-kin-uds-store',
+  'x-kin-uds-copy',
+])
 
 function publicHeaders(headers = {}) {
   const result = {}
@@ -208,6 +632,18 @@ function publicHeaders(headers = {}) {
     if (value == null) continue
     const lower = String(key).toLowerCase()
     if (lower === 'set-cookie' || lower === 'authorization' || lower === 'x-api-key') continue
+    if (lower === 'x-kin-provider-result' || INTERNAL_CODEX_HEADERS.has(lower)) continue
+    if (lower === 'trailer') {
+      const visible = String(value)
+        .split(',')
+        .map((name) => name.trim())
+        .filter((name) => {
+          const item = name.toLowerCase()
+          return item !== 'x-kin-provider-result' && !INTERNAL_CODEX_HEADERS.has(item)
+        })
+      if (visible.length) result[lower] = visible.join(', ')
+      continue
+    }
     result[lower] = Array.isArray(value) ? value.join(',') : String(value)
   }
   return result
@@ -224,12 +660,31 @@ function mergeRateLimitHeaders(headers = {}) {
     for (const [key, value] of Object.entries(parsed)) {
       if (value == null || value === '') continue
       const lower = String(key).toLowerCase()
-      if (lower.startsWith('anthropic-ratelimit-') || lower === 'retry-after' || lower === 'request-id') {
+      if (
+        lower.startsWith('anthropic-ratelimit-') ||
+        lower === 'retry-after' ||
+        lower === 'request-id' ||
+        lower === 'x-should-retry' ||
+        lower === 'anthropic-organization-id' ||
+        lower === 'anthropic-should-fallback' ||
+        lower === 'cf-ray'
+      ) {
         out[lower] = String(value)
       }
     }
   } catch {}
   return out
+}
+
+/** Merge `providerResult.response_headers` into hop headers without overwriting hop's own headers. */
+function mergeProviderHeaders(baseHeaders = {}, providerHeaders = null) {
+  if (!providerHeaders || typeof providerHeaders !== 'object' || Array.isArray(providerHeaders)) return baseHeaders
+  const ownKeys = new Set(Object.keys(baseHeaders || {}).map((key) => String(key).toLowerCase()))
+  const merged = { ...baseHeaders }
+  for (const [key, value] of Object.entries(publicHeaders(providerHeaders))) {
+    if (!ownKeys.has(key)) merged[key] = value
+  }
+  return merged
 }
 
 /** Parse the X-Usage / X-Model / X-Stop-Reason worker metadata. */
@@ -247,51 +702,6 @@ function streamMetaFromHeaders(headers = {}) {
   }
 }
 
-function mergeUsage(current, next) {
-  if (!next || typeof next !== 'object') return current
-  const out = { ...(current || {}) }
-  for (const [key, value] of Object.entries(next)) {
-    if (value && typeof value === 'object' && !Array.isArray(value)) {
-      out[key] = { ...(typeof out[key] === 'object' && out[key] ? out[key] : {}), ...value }
-    } else {
-      out[key] = value
-    }
-  }
-  return out
-}
-
-function responsesEventType(raw) {
-  const text = String(raw || '').trim()
-  if (!text.startsWith('{') || !text.endsWith('}')) return ''
-  const match = text.match(/^\s*\{\s*"type"\s*:\s*"([^"\\]+)"/) || text.match(/"type"\s*:\s*"([^"\\]+)"/)
-  return match?.[1] || ''
-}
-
-function responsesEventNeedsFullParse(type, raw) {
-  if (!type) return true
-  if (raw.includes('"usage"') || raw.includes('"service_tier"')) return true
-  return (
-    type === 'error' ||
-    type === 'response.created' ||
-    type === 'response.failed' ||
-    type === 'response.incomplete' ||
-    type === 'response.completed' ||
-    type === 'response.done' ||
-    type === 'response_headers' ||
-    type === 'response.output_item.added' ||
-    type === 'response.output_item.done' ||
-    type === 'response.content_part.added' ||
-    type === 'response.content_part.done'
-  )
-}
-
-function parseWorkerSseEvent(raw, mode) {
-  if (mode !== 'responses-passthrough') return JSON.parse(raw)
-  const type = responsesEventType(raw)
-  if (responsesEventNeedsFullParse(type, raw)) return JSON.parse(raw)
-  return type.endsWith('.delta') ? { type, delta: '1' } : { type }
-}
-
 /** First user-visible assistant output — never transport/terminal metadata alone. */
 export function isDownstreamCommitEvent(event) {
   if (!event || typeof event !== 'object') return false
@@ -301,110 +711,28 @@ export function isDownstreamCommitEvent(event) {
 
   if (t === 'content_block_delta') {
     const d = event.delta || {}
-    return !!(d.text || d.thinking || d.partial_json || d.refusal || d.signature)
+    return !!(
+      d.text ||
+      d.thinking ||
+      d.partial_json ||
+      d.refusal ||
+      d.signature ||
+      (d.type === 'thinking_delta' && Number.isFinite(d.estimated_tokens) && d.estimated_tokens > 0)
+    )
   }
   if (t === 'content_block_start') {
     const b = event.content_block || {}
     const kind = String(b.type || '')
     return (
-      kind === 'text' ||
-      kind === 'thinking' ||
-      kind === 'redacted_thinking' ||
-      kind === 'refusal' ||
+      (kind === 'redacted_thinking' && !!b.data) ||
       kind === 'tool_use' ||
       kind === 'server_tool_use' ||
       kind === 'mcp_tool_use' ||
       kind.endsWith('_tool_use') ||
-      !!(b.text || b.thinking)
+      !!(b.text || b.thinking || b.refusal)
     )
   }
   return t.startsWith('response.output_')
-}
-
-/**
- * Timing starts at generated content, independently of downstream commitment.
- * A generated tool name is first output: name-only tools often never send a
- * parameter delta. Connection metadata, empty blocks, and trailers are not TTFT.
- * Shared Claude/Codex kernel stream path only; API transport still stamps the
- * first `data:` line in api-protocol.mjs.
- */
-function hasGeneratedContent(block) {
-  if (!block || typeof block !== 'object') return false
-  const nonempty = (value) => typeof value === 'string' && value.length > 0
-  if ([block.text, block.thinking, block.refusal].some(nonempty)) return true
-  if (block.type === 'redacted_thinking') return nonempty(block.data)
-  return (
-    (block.type === 'function_call' ||
-      block.type === 'custom_tool_call' ||
-      String(block.type || '').endsWith('tool_use')) &&
-    (nonempty(block.name) || nonempty(block.arguments) || nonempty(block.input))
-  )
-}
-
-function isFirstTokenEvent(event) {
-  if (!event || typeof event !== 'object') return false
-  const type = String(event.type || '')
-  if (type === 'content_block_delta') {
-    const delta = event.delta || {}
-    return [delta.text, delta.thinking, delta.partial_json, delta.refusal].some(
-      (value) => typeof value === 'string' && value.length > 0,
-    )
-  }
-  if (type === 'content_block_start') return hasGeneratedContent(event.content_block)
-  if (type.startsWith('response.') && type.endsWith('.delta')) {
-    return typeof event.delta === 'string' && event.delta.length > 0
-  }
-  if (type === 'response.content_part.added' || type === 'response.content_part.done')
-    return hasGeneratedContent(event.part)
-  if (type === 'response.output_item.added' || type === 'response.output_item.done') {
-    return (
-      hasGeneratedContent(event.item) ||
-      (Array.isArray(event.item?.content) && event.item.content.some(hasGeneratedContent))
-    )
-  }
-  return false
-}
-
-/**
- * The upstream entered a real response lifecycle. This switches the worker
- * watchdog from the first-event deadline to the stream-idle deadline, but it
- * does not mean downstream HTTP 200 is safe to commit: Responses can still
- * send a structured error immediately after response.created/in_progress.
- */
-export function isUpstreamAcceptedEvent(event) {
-  if (!event || typeof event !== 'object') return false
-  const type = String(event.type || '')
-  if (type === 'error' || type === 'response_headers') return false
-  return type === 'response.created' || type === 'response.in_progress' || isDownstreamCommitEvent(event)
-}
-
-/** Frames that prove the model/tool turn advanced, excluding transport/control chatter. */
-export function isStreamBusinessProgressEvent(event) {
-  if (!event || typeof event !== 'object') return false
-  const type = String(event.type || '')
-  if (
-    type === 'error' ||
-    type === 'message_stop' ||
-    type === 'response.completed' ||
-    type === 'response.done' ||
-    type === 'response.failed' ||
-    type === 'response.incomplete'
-  ) {
-    return true
-  }
-  if (type === 'content_block_start' || type === 'content_block_stop' || type === 'message_delta') return true
-  if (type === 'content_block_delta') return isDownstreamCommitEvent(event)
-  if (type.startsWith('response.output_') || type.startsWith('response.content_part.')) return true
-  if (
-    type.startsWith('response.reasoning_') ||
-    type.startsWith('response.function_call_arguments.') ||
-    type.startsWith('response.custom_tool_call_input.')
-  ) {
-    return true
-  }
-  return /^response\.(?:web_search_call|file_search_call|computer_tool_call|code_interpreter_call|mcp_call)\./.test(
-    type,
-  )
 }
 
 /** Anthropic SSE: message_start.message.usage + message_delta.usage. OpenAI Responses: response.usage. */
@@ -416,33 +744,21 @@ export function usageFromSseEvent(event) {
   return null
 }
 
-const AUTH_ERROR_TEXT =
-  /authentication_error|token has been revoked|oauth_revoked|invalid_grant|invalid (?:bearer|x-api-key)|OAuth token has expired/i
-// cli-hop can flatten an organization permission denial into generic api_error.
-// Preserve the denial instead of replacing it with an empty-hop error.
-const PERMISSION_ERROR_TEXT = /organization does not have access to claude/i
+import { semanticStatusForStreamError } from '../protocol/stream-error-status.mjs'
 
-/**
- * The kernel cli-hop answers 200 and then streams `event: error` (sub2api
- * sseStreamErrorEventError). Before any downstream byte, restore the HTTP
- * status the upstream meant so the pool classifies it like a real response.
- */
-export function semanticStatusForStreamError(errorBody) {
-  const type = String(errorBody?.error?.type || errorBody?.type || '')
-  const code = String(errorBody?.error?.code || errorBody?.code || '')
-  const message = String(errorBody?.error?.message || errorBody?.message || '')
-  if (isPlanLimitMessage(message)) return 429
-  if (isContentPolicyErrorCode(code)) return 403
-  // The kernel names the status the job failed with; older kernels did not.
-  // Codex Responses Lite error events put it on the outer object (`{type,status,error}`).
-  const explicit = Number(errorBody?.error?.status ?? errorBody?.status)
-  if (explicit >= 400 && explicit < 600) return explicit
-  if (type === 'rate_limit_error') return 429
-  if (type === 'overloaded_error') return 529
-  if (type === 'authentication_error' || AUTH_ERROR_TEXT.test(message)) return 401
-  if (type === 'permission_error' || PERMISSION_ERROR_TEXT.test(message)) return 403
-  if (type === 'invalid_request_error') return 400
-  return 502
+export { semanticStatusForStreamError } from '../protocol/stream-error-status.mjs'
+
+function nativeErrorStatus(handoff, body, { strictPassthrough = false } = {}) {
+  const facts = handoff?.providerResult
+  for (const status of [facts?.public_status, facts?.http_status]) {
+    if (Number.isInteger(status) && status >= 400 && status < 600) return status
+  }
+  // A real HTTP 200 on an SSE error is an observation, never an error status.
+  // V3's structured facts must not be reinterpreted from error prose, except
+  // under strict passthrough where official Anthropic SSE error types map
+  // directly to their canonical HTTP status.
+  if (strictPassthrough) return semanticStatusForStreamError(body)
+  return facts?.schema_version === 2 ? 502 : semanticStatusForStreamError(body)
 }
 
 /**
@@ -451,10 +767,12 @@ export function semanticStatusForStreamError(errorBody) {
  */
 export function restoreKernelErrorStatus(result = {}, { now = Date.now() } = {}) {
   if (!result || result.ok || Number(result.status) !== 502) return result
+  if (result.providerResult?.schema_version === 2) return result
+  if (String(result.upstreamSent ?? result.headers?.['x-kin-upstream-sent'] ?? '') === 'unknown') return result
   const body = result.body
   if (!(body?.type === 'error' || body?.error)) return result
   const status = semanticStatusForStreamError(body)
-  if (status !== 403 && status !== 429 && status !== 529) return result
+  if (status !== 403 && status !== 429 && status !== 503 && status !== 529) return result
   const headers =
     status === 429
       ? extraHeadersFromLimitError(String(body?.error?.message || ''), result.headers || {}, now)
@@ -528,7 +846,7 @@ function dumpSessionEnvelope(envelope) {
     const rec = {
       ts: new Date().toISOString(),
       hop: 'go-worker-envelope',
-      note: 'This is the JSON body+headers the slot worker POSTs to api.anthropic.com/v1/messages. Authorization is attached by the worker from OAuth and is not in this envelope.',
+      note: 'Panel-to-kernel body and protocol headers, not the final Anthropic wire request. The selected CLI owns outbound authentication and wire assembly.',
       stream: envelope.stream,
       delivery_mode: envelope.delivery_mode,
       headers,
@@ -539,52 +857,403 @@ function dumpSessionEnvelope(envelope) {
   } catch {}
 }
 
+function gateCragBody(body, print, health, isolated = false, dropSampling = false, strictPassthrough = false) {
+  if (!body || typeof body !== 'object') return body
+  if (print && !strictPassthrough) alignSamplingWithThinking(body, { drop: dropSampling })
+  const caps = print && Array.isArray(health?.capabilities) ? health.capabilities : []
+  const headlessBridge = print && isHeadlessBridgeCaps(caps)
+  const promptSpecV1 = print && isPromptSpecV1Caps(caps, health)
+  const prompt = body.crag_prompt
+  const model =
+    print && !isolated && body.thread == null && cragConsumesModelDirective(health)
+      ? modelDirectiveForCrag(body.model)
+      : null
+  const hasAlias = body.crag_options != null && Object.hasOwn(body.crag_options, 'prompt')
+  const stripHeadlessFields =
+    !headlessBridge &&
+    (Object.hasOwn(body, 'crag_persona_preset') ||
+      Object.hasOwn(body, 'crag_prompt_version') ||
+      Object.hasOwn(body, 'crag_env'))
+  const stripPromptSpec = !promptSpecV1 && Object.hasOwn(body, 'crag_prompt_spec')
+  const stripNonLegacyPreset =
+    headlessBridge &&
+    !promptSpecV1 &&
+    (body.crag_persona_preset === 'official' || body.crag_persona_preset === 'custom')
+  if (
+    !model &&
+    !Object.hasOwn(body, 'crag_prompt') &&
+    !Object.hasOwn(body, 'crag_model') &&
+    !hasAlias &&
+    !stripHeadlessFields &&
+    !stripPromptSpec &&
+    !stripNonLegacyPreset
+  ) {
+    return body
+  }
+  const out = { ...body }
+  if (!['append', 'replace'].includes(prompt?.mode) || (!headlessBridge && !caps.includes(`prompt_${prompt.mode}`))) {
+    delete out.crag_prompt
+  }
+  if (stripHeadlessFields) {
+    delete out.crag_persona_preset
+    delete out.crag_prompt_version
+    delete out.crag_env
+  }
+  if (stripPromptSpec) {
+    delete out.crag_prompt_spec
+  }
+  if (stripNonLegacyPreset) {
+    delete out.crag_persona_preset
+  }
+  if (model) out.crag_model = model
+  else delete out.crag_model
+  if (out.crag_options && typeof out.crag_options === 'object' && !Array.isArray(out.crag_options)) {
+    const { prompt: _prompt, ...rest } = out.crag_options
+    if (Object.keys(rest).length) out.crag_options = rest
+    else delete out.crag_options
+  }
+  return out
+}
+
+function stripClientNonCcHeaders(reqHeaders) {
+  if (!reqHeaders || typeof reqHeaders !== 'object') return reqHeaders
+  const out = {}
+  for (const [key, value] of Object.entries(reqHeaders)) {
+    const lower = String(key || '').toLowerCase()
+    if (
+      lower === 'anthropic-beta' ||
+      lower === 'user-agent' ||
+      lower === 'x-app' ||
+      lower === 'x-client-request-id' ||
+      lower.startsWith('x-claude-code-')
+    )
+      continue
+    out[key] = value
+  }
+  return out
+}
+
 /**
  * `cliHop`: the slot cli-node builds the wire and always sends
  * mid-conversation-system; the kernel drops these envelope headers. Gating the
  * body on the VM's HTTP betas would lift every role=system turn into system[],
  * so system grows each turn and no cached prefix is ever read.
+ * `cragPrint`: explicit hop decision. Null derives it from the VM's own kernel,
+ * never from routing.inference.
  */
-export function finalizeWorkerPayload({ body, reqHeaders, exec, identity, want1m = false, cliHop = false }) {
-  const model = body?.model || ''
-  const credMode = credentialModeFromOauth(exec?.vm?.claude || {})
-  const headers = prepareOutboundHeaders(reqHeaders, exec?.homeDir, identity, model, {
-    credentialMode: credMode,
-    want1m: want1m === true,
-  })
-  const betas = withRequestProtocolBetas(String(headers?.['anthropic-beta'] || '').split(','), body)
-  headers['anthropic-beta'] = betas.join(',')
-  // Envelope headers are discarded; the existing MessageRequest.betas channel
-  // carries request gates to the native CLI, which builds the actual HTTP wire.
-  const gated = cliHop ? { ...body, betas } : sanitizeAnthropicBodyForBetaTokens(body, headers['anthropic-beta'])
-  return { headers, body: sealClaudeCodeCch(gated) }
+export function prepareWorkerPayload({
+  body,
+  reqHeaders,
+  exec,
+  identity,
+  routing,
+  want1m = false,
+  cliHop = false,
+  cragPrint = null,
+  requestContext = null,
+  repaired = false,
+  dropSampling = false,
+  strictPassthrough = false,
+  officialPassthrough = null,
+  officialTraffic = null,
+  safeguardsSanitized = false,
+} = {}) {
+  const health = exec?.workerStatus
+  const print = nativeCragRequest(exec, cragPrint)
+  const strictCrag = strictPassthrough === true && print
+  const specStrippedFields = []
+  const noteSpecStripped = (fields) => {
+    for (const f of fields || []) {
+      if (f && !specStrippedFields.includes(f)) specStrippedFields.push(f)
+    }
+  }
+  const canonicalBody = print
+    ? prepareCragRequest(body, health, {
+        requestContext,
+        strictPassthrough: strictCrag,
+        safeguardsSanitized,
+        onSpecStripped: noteSpecStripped,
+      })
+    : prepareCliNodeRequest(body, { requestContext })
+  const displayed =
+    strictCrag || requestContext?.purpose === 'auto_mode_classifier' || repaired
+      ? canonicalBody
+      : ensureOfficialPrintThinking(
+          applyThinkingDisplay(canonicalBody, thinkingDisplayMode(routing)),
+          ccEntrypointFromRouting(routing),
+        )
+  const main = strictCrag ? displayed : stripSubagentBilling(displayed)
+  // V3's official CC owns beta selection. Its strict request contract does not
+  // accept the panel's legacy cli-node beta body extension.
+  const officialBetas = print && health?.capabilities?.includes('generation_controls_v3')
+  const headlessBridge = print && isHeadlessBridgeCaps(health?.capabilities)
+  const verifiedOfficial = officialTraffic === true || officialPassthrough === true || strictCrag
+  const callerHeaders =
+    print && verifiedOfficial ? extractCragCallerHeaders(reqHeaders, { includeUserAgent: headlessBridge }) : undefined
+  const nativeOwnsHeaders =
+    cliHop &&
+    cragPrint === true &&
+    print &&
+    isNativeCragV3Plus(health?.capabilities) &&
+    (strictCrag || (!requestContext && !repaired && main.thread == null))
+  let headers
+  let turn = null
+  let gated = main
+  if (nativeOwnsHeaders) {
+    if (callerHeaders) headers = callerHeaders
+  } else {
+    const nonPassthroughHeadless =
+      headlessBridge &&
+      !strictCrag &&
+      (!verifiedOfficial ||
+        officialPassthrough === false ||
+        body?.crag_persona_preset != null ||
+        body?.crag_prompt != null ||
+        body?.crag_env != null ||
+        (body?.crag_prompt_spec != null && body.crag_prompt_spec?.passthrough !== true))
+    const headerReq = !verifiedOfficial || nonPassthroughHeadless ? stripClientNonCcHeaders(reqHeaders) : reqHeaders
+    headers = prepareOutboundHeaders(headerReq, exec?.homeDir, identity, canonicalBody?.model || '', {
+      credentialMode: credentialModeFromOauth(exec?.vm?.claude || {}),
+      routing,
+      want1m: want1m === true,
+      officialTraffic: verifiedOfficial && !nonPassthroughHeadless,
+    })
+    if (callerHeaders) {
+      for (const [k, v] of Object.entries(callerHeaders)) {
+        if (nonPassthroughHeadless && k === 'user-agent') continue
+        headers[k] = v
+      }
+    }
+    const thread = pinThreadBetas(
+      main,
+      withRequestProtocolBetas(String(headers['anthropic-beta'] || '').split(','), main),
+    )
+    turn = thread.turn
+    headers['anthropic-beta'] = thread.betas.join(',')
+    if (!cliHop) gated = sanitizeAnthropicBodyForBetaTokens(main, headers['anthropic-beta'])
+    else if (!officialBetas) gated = { ...main, betas: thread.betas }
+    if (print) {
+      const paired = enforceSpecAtomicBetaPairing(gated, thread.betas, { model: canonicalBody?.model })
+      gated = paired.body
+      noteSpecStripped(paired.strippedFields)
+    }
+  }
+  const directed = gateCragBody(
+    gated,
+    print,
+    health,
+    requestContext?.purpose === 'auto_mode_classifier',
+    dropSampling,
+    strictCrag,
+  )
+  return {
+    headers,
+    gated: directed,
+    cliHop,
+    routing,
+    strictPassthrough: strictCrag,
+    acceptsCallerCwd: print && Array.isArray(health?.capabilities) && health.capabilities.includes('caller_cwd'),
+    thread: turn,
+    specStrippedFields,
+    specVersion: CLAUDE_CODE_SPEC_VERSION,
+  }
 }
 
-function workerEnvelope({
+function sealPreparedPayload(prepared, gated) {
+  if (prepared.strictPassthrough && prepared.cliHop) {
+    return {
+      headers: prepared.headers,
+      body: gated,
+      thread: prepared.thread,
+      specStrippedFields: prepared.specStrippedFields || [],
+      specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
+    }
+  }
+  return {
+    headers: prepared.headers,
+    body: sealClaudeCodeCch(gated, {
+      enabled: prepared.routing?.compatibility?.cch_enabled !== false,
+      seal: !prepared.cliHop,
+    }),
+    thread: prepared.thread,
+    specStrippedFields: prepared.specStrippedFields || [],
+    specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
+  }
+}
+
+export function finalizeWorkerPayload(args = {}) {
+  const prepared = prepareWorkerPayload(args)
+  return sealPreparedPayload(prepared, prepared.gated)
+}
+
+export async function workerEnvelope({
   requestContext = null,
   body,
   reqHeaders,
   exec,
   identity,
+  routing,
   stream,
   deliveryMode,
   want1m = false,
   cacheTtl = null,
   preserveCacheBreakpoints = null,
   cliHop = false,
+  cragPrint = null,
+  promptSpec = null,
+  callerCwd = null,
+  repaired = false,
+  dropSampling = false,
+  strictPassthrough = false,
+  officialPassthrough = null,
+  officialTraffic = null,
+  safeguardsSanitized = false,
+  redactionPrincipal = '',
+  redactionSession = '',
 } = {}) {
-  const finalized = finalizeWorkerPayload({ body, reqHeaders, exec, identity, want1m, cliHop })
+  const prepared = prepareWorkerPayload({
+    body,
+    reqHeaders,
+    exec,
+    identity,
+    routing,
+    want1m,
+    cliHop,
+    cragPrint,
+    requestContext,
+    repaired,
+    dropSampling,
+    strictPassthrough,
+    officialPassthrough,
+    officialTraffic,
+    safeguardsSanitized,
+  })
+  const redaction = await redactionContext({ routing, exec, redactionPrincipal, redactionSession })
+  // Mask the separated path with the same policy as the original system text.
+  const cwd = (prepared.acceptsCallerCwd && validateCallerCwd(callerCwd)) || undefined
+  const masked = redaction ? await maskJson({ body: prepared.gated, caller_cwd: cwd }, redaction) : null
+  const gated = redaction ? masked.body : prepared.gated
+  const outgoingCwd = redaction ? validateCallerCwd(masked.caller_cwd) : cwd
+  const finalized = sealPreparedPayload(prepared, gated)
+  const print = nativeCragRequest(exec, cragPrint)
+  const nativeV3 = print && exec?.workerStatus?.capabilities?.includes('generation_controls_v3')
+  // Top-level `prompt_spec` rides on the worker envelope for cli-node (never inside `envelope.body`).
+  const cleanPromptSpec = !print && promptSpec ? sanitizePromptSpec(promptSpec) : null
+  // Resolve execution defaults even when cacheTtl is null for mixed-TTL accounting.
+  const defaultCacheTtl = prepared.strictPassthrough
+    ? (cacheTtl ?? null)
+    : (cacheTtl ??
+      finalized.body?.cache_ttl ??
+      finalized.body?.crag_options?.cache_ttl ??
+      (nativeV3 && routing != null ? cacheTtlFromRouting(routing) : null))
   const envelope = {
     ...(requestContext ? { request_context: requestContext } : {}),
+    ...(typeof outgoingCwd === 'string' ? { caller_cwd: outgoingCwd } : {}),
+    ...(cleanPromptSpec ? { prompt_spec: cleanPromptSpec } : {}),
     body: finalized.body,
-    headers: finalized.headers,
+    ...(finalized.headers ? { headers: finalized.headers } : {}),
     stream: !!stream,
     delivery_mode: deliveryMode || 'realtime',
-    preserve_cache_breakpoints: preserveCacheBreakpoints == null ? cacheTtl == null : preserveCacheBreakpoints === true,
-    cache_ttl: cacheTtl == null ? null : String(cacheTtl),
+    preserve_cache_breakpoints: prepared.strictPassthrough
+      ? true
+      : preserveCacheBreakpoints == null
+        ? cacheTtl == null
+        : preserveCacheBreakpoints === true,
+    cache_ttl: defaultCacheTtl == null ? null : String(defaultCacheTtl),
   }
   dumpSessionEnvelope(envelope)
-  return envelope
+  return {
+    envelope,
+    thread: finalized.thread,
+    redaction,
+    specStrippedFields: finalized.specStrippedFields || [],
+    specVersion: finalized.specVersion || CLAUDE_CODE_SPEC_VERSION,
+  }
+}
+
+async function redactionContext({ routing, exec, redactionPrincipal, redactionSession }) {
+  const projectRoot = exec?.projectRoot || process.env.KIN_PROJECT_ROOT || ''
+  const state = await ensureRedaction(routing, { projectRoot })
+  if (!state.enabled) return null
+  return { principal: redactionPrincipal, session: redactionSession || '', maxBodyBytes: state.maxBodyBytes }
+}
+
+async function preparePrebuiltEnvelope(envelope, redaction, messages, exec, cragPrint) {
+  // A prebuilt (e.g. Codex) envelope has no trusted Messages-side cwd source.
+  const { caller_cwd: _callerCwd, ...out } = envelope
+  if (messages) {
+    delete out.gateway_policy
+    const print = nativeCragRequest(exec, cragPrint)
+    out.body = gateCragBody(
+      print
+        ? prepareCragRequest(out.body, exec?.workerStatus, { requestContext: out.request_context || null })
+        : prepareCliNodeRequest(out.body, { requestContext: out.request_context || null }),
+      print,
+      exec?.workerStatus,
+      out.request_context?.purpose === 'auto_mode_classifier',
+    )
+    if (out.headers && typeof out.headers === 'object') {
+      out.headers = Object.fromEntries(
+        Object.entries(out.headers).filter(
+          ([name]) => name.toLowerCase() !== 'x-tenant-id' && name.toLowerCase() !== 'x-gateway-request-id',
+        ),
+      )
+    }
+  }
+  if (out.body && (Object.hasOwn(out.body, 'caller_cwd') || Object.hasOwn(out.body, 'prompt_spec'))) {
+    const { caller_cwd: _bodyCwd, prompt_spec: _bodyPromptSpec, ...body } = out.body
+    out.body = body
+  }
+  if (redaction && out.body) out.body = await maskJson(out.body, redaction)
+  return out
+}
+
+function invalidKernelResult(error) {
+  return {
+    ok: false,
+    status: 400,
+    via: 'kernel-preflight',
+    body: error.body,
+    headers: {},
+    terminalState: 'rejected',
+    transportError: false,
+    committed: false,
+    upstreamExecutions: 0,
+  }
+}
+
+function redactionResult(error) {
+  if (!String(error?.code || '').startsWith('redaction_')) return null
+  return {
+    ok: false,
+    status: error.status || 503,
+    via: 'redaction',
+    body: {
+      type: 'error',
+      error: {
+        type: error.status === 413 ? 'invalid_request_error' : 'api_error',
+        code: error.code,
+        message: String(error.message || error).slice(0, 300),
+        ...(error.status === 413 ? { details: { retryable: false } } : {}),
+      },
+    },
+    headers: {},
+    terminalState: 'rejected',
+    transportError: false,
+    committed: false,
+    upstreamExecutions: 0,
+  }
+}
+
+/**
+ * 把这一跳真正 POST 给槽位 worker 的 envelope 交给调用方（请求日志据此记录出站 body / headers）。
+ * 只是旁路观察：回调抛错也不能影响这一跳。
+ */
+function reportEnvelope(onEnvelope, envelope, meta = null) {
+  if (typeof onEnvelope !== 'function') return
+  try {
+    onEnvelope(envelope, meta)
+  } catch {}
 }
 
 function mockScenario(exec) {
@@ -596,23 +1265,128 @@ function mockScenario(exec) {
   }
 }
 
-export async function callGoWorker({
+function restoreInferenceFailure(result, requestPath = '/internal/v1/messages', { strictPassthrough = false } = {}) {
+  if (requestPath === '/internal/v1/messages' && isClaudeSlotOAuthError(result?.body)) {
+    return slotOAuthUnavailable(result)
+  }
+  if (strictPassthrough) return result
+  if (!result || result.ok || result.committed || isClientCancelledResult(result)) return result
+  const facts = result.providerResult
+  if (
+    facts?.schema_version !== 2 ||
+    facts.source !== 'crag' ||
+    facts.provider_complete !== false ||
+    facts.observation?.policy_blocked !== true ||
+    facts.observation?.exception?.code !== 'CRAG_CACHE_CONTROL'
+  )
+    return result
+  return {
+    ...result,
+    status: 502,
+    terminalState: 'rejected',
+    cragPolicyBlock: true,
+    cragCacheControlBlocked: true,
+    body: {
+      type: 'error',
+      error: {
+        type: 'api_error',
+        code: 'crag_policy_blocked',
+        message: 'Gateway kernel rejected the request cache controls before dispatch (CRAG_CACHE_CONTROL)',
+        details: { retryable: false },
+      },
+    },
+  }
+}
+
+export function slotOAuthUnavailable(result = {}) {
+  return {
+    ...result,
+    ok: false,
+    status: 503,
+    transportError: false,
+    terminalState: result.committed ? 'incomplete' : 'rejected',
+    body: {
+      type: 'error',
+      error: {
+        type: 'worker_error',
+        code: ErrorCode.SLOT_OAUTH_UNAVAILABLE,
+        message: 'The VM slot could not load its Claude OAuth credential',
+      },
+    },
+  }
+}
+
+async function callGoWorkerRaw({
   requestContext = null,
   exec,
   body,
   reqHeaders = {},
-  timeoutMs = 180000,
+  timeoutMs,
+  idleTimeoutMs,
+  managedCrag = false,
+  tenantId = '',
+  slotWaitDeadlineMs,
+  maxRequestBytes = 0,
   identity = null,
+  routing,
   signal,
   want1m = false,
   cacheTtl = null,
   preserveCacheBreakpoints = null,
   requestPath = '/internal/v1/messages',
   envelope = null,
+  packedCodec = null,
   cliHop = false,
+  cragPrint = null,
+  promptSpec = null,
+  callerCwd = null,
+  repaired = false,
+  strictPassthrough = false,
+  officialPassthrough = null,
+  officialTraffic = null,
+  safeguardsSanitized = false,
+  onEnvelope = null,
+  redactionPrincipal = '',
+  redactionSession = '',
+  cancelSessionId = '',
+  gatewayRequestId = null,
+  beforeInferencePost,
 } = {}) {
+  const requestId = randomUUID()
   if (isCrsMock()) {
-    const { body: outboundBody, headers } = finalizeWorkerPayload({ body, reqHeaders, exec, identity, want1m, cliHop })
+    const {
+      body: outboundBody,
+      headers,
+      specStrippedFields,
+      specVersion,
+    } = finalizeWorkerPayload({
+      body,
+      reqHeaders,
+      exec,
+      identity,
+      routing,
+      want1m,
+      cliHop,
+      cragPrint,
+      requestContext,
+      repaired,
+      strictPassthrough,
+      officialPassthrough,
+      officialTraffic,
+      safeguardsSanitized,
+    })
+    const cleanPromptSpec = !nativeCragRequest(exec, cragPrint) && promptSpec ? sanitizePromptSpec(promptSpec) : null
+    reportEnvelope(
+      onEnvelope,
+      {
+        ...(cleanPromptSpec ? { prompt_spec: cleanPromptSpec } : {}),
+        body: outboundBody,
+        headers,
+      },
+      { specStrippedFields, specVersion },
+    )
+    const rejection = await beforeInferencePost?.()
+    if (rejection) return rejection
     writeCrsTrace({ body: outboundBody, headers, stream: false })
     const mock = mockCrsPayload({ scenario: mockScenario(exec) })
     return {
@@ -622,39 +1396,139 @@ export async function callGoWorker({
       usage: mock.body?.usage || null,
       model: mock.body?.model || null,
       stopReason: mock.body?.stop_reason || null,
+      hopRequestId: requestId,
     }
   }
-  const requestId = randomUUID()
-  const stopCancel = cancelOnAbort(exec, signal, requestId)
+  const hopSignal = createHopAbortScope(signal)
+  let stopAttemptCancel = () => {}
+  const disarmAttemptCancel = () => {
+    stopAttemptCancel()
+    stopAttemptCancel = () => {}
+  }
+  let stopCancel = disarmAttemptCancel
+  const clusterSlot = requestPath === '/internal/v1/messages' && !!vmNodeId(exec?.vm)
+  let requestStarted = false
+  let nativeHandoff = false
+  let handoff = null
+  let observedHeaders = {}
+  let observedReceipt = codexReceiptFromHeaders()
+  let packedMeta = null
+  const nativeMetadata = () =>
+    handoff ? { ...handoff.metadata, nativeHandoff } : { nativeHandoff: false, providerResult: null }
   try {
-    const response = await workerRequest(exec, {
-      method: 'POST',
-      requestPath,
-      body: {
-        ...(envelope ||
-          workerEnvelope({
-            body,
-            reqHeaders,
+    const redaction = await redactionContext({ routing, exec, redactionPrincipal, redactionSession })
+    const prepared = envelope
+      ? {
+          envelope: await preparePrebuiltEnvelope(
+            envelope,
+            redaction,
+            requestPath === '/internal/v1/messages',
             exec,
-            identity,
-            stream: false,
-            want1m,
-            cacheTtl,
-            preserveCacheBreakpoints,
-            cliHop,
-            requestContext,
-          })),
-        request_id: requestId,
-      },
-      signal,
+            cragPrint,
+          ),
+          thread: null,
+          redaction,
+        }
+      : await workerEnvelope({
+          body,
+          reqHeaders,
+          exec,
+          identity,
+          routing,
+          stream: false,
+          want1m,
+          cacheTtl,
+          preserveCacheBreakpoints,
+          cliHop,
+          cragPrint,
+          promptSpec,
+          callerCwd,
+          requestContext,
+          repaired,
+          strictPassthrough,
+          officialPassthrough,
+          officialTraffic,
+          safeguardsSanitized,
+          redactionPrincipal,
+          redactionSession,
+        })
+    reportEnvelope(onEnvelope, prepared.envelope, {
+      specStrippedFields: prepared.specStrippedFields || [],
+      specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
+    })
+    const useNativeHandoff = negotiateNativeHandoff(exec, {
+      managedCrag,
+      requestPath,
+      requestContext,
+      envelope: prepared.envelope,
+    })
+    if (useNativeHandoff || negotiateProviderResult(exec, { managedCrag, requestPath }))
+      handoff = createNativeHandoffState({ nativeHandoff: useNativeHandoff, strictPassthrough })
+    const resolvedCancelSessionId = resolveCancelSessionId(cancelSessionId, reqHeaders, prepared.envelope?.headers)
+    const armAttemptCancel = () => {
+      requestStarted = true
+      nativeHandoff = useNativeHandoff
+      const stopRemoteCancel = cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
+      stopAttemptCancel = () => {
+        hopSignal.disarm()
+        stopRemoteCancel()
+      }
+    }
+    const sent = await sendPreparedInference(exec, {
+      stream: false,
+      managedCrag,
+      nativeHandoff: useNativeHandoff,
+      tenantId,
+      slotWaitDeadlineMs,
+      idleTimeoutMs,
+      routing,
+      requestPath,
+      envelope: prepared.envelope,
+      requestId,
+      gatewayRequestId,
+      maxRequestBytes,
+      beforeInferencePost,
+      packedCodec,
+      armAttemptCancel,
+      disarmAttemptCancel,
+      signal: hopSignal.signal,
       timeoutMs,
     })
+    const response = sent.response
+    packedMeta = sent.packedMeta
+    observedReceipt = codexReceiptFromHeaders(response.headers)
+    observedHeaders = mergeRateLimitHeaders(publicHeaders(response.headers))
+    handoff?.observeHeaders(response.headers)
     const data = await readAll(response)
-    const parsed = parseJson(data)
-    const headers = mergeRateLimitHeaders(publicHeaders(response.headers))
-    return restoreKernelErrorStatus({
-      ok: response.statusCode >= 200 && response.statusCode < 300 && parsed?.type !== 'error',
-      status: response.statusCode || 0,
+    stopCancel()
+    const receipt = codexReceiptFromHeaders(response.headers, response.trailers)
+    observedReceipt = receipt
+    const parsedRaw = await inferenceCodec.decode(data, { status: response.statusCode, signal: hopSignal.signal })
+    let parsed = handoff ? handoff.consumeBody(parsedRaw) : parsedRaw
+    if (prepared.redaction) parsed = await restoreJsonValue(parsed, prepared.redaction)
+    if (handoff) {
+      handoff.observeHeaders(response.trailers)
+      handoff.observeMessage(parsed?.type === 'error' ? null : parsed)
+      parsed = handoff.finish(parsed)
+    }
+    const headers = mergeProviderHeaders(
+      mergeRateLimitHeaders(
+        publicHeaders(nativeHandoff ? { ...response.headers, ...response.trailers } : response.headers),
+      ),
+      handoff?.providerResult?.response_headers,
+    )
+    const ok =
+      response.statusCode >= 200 &&
+      response.statusCode < 300 &&
+      parsed?.type !== 'error' &&
+      (!nativeHandoff || !parsed?.error)
+    const result = restoreKernelErrorStatus({
+      ok,
+      status:
+        nativeHandoff && parsed?.type === 'error' && response.statusCode < 400
+          ? nativeErrorStatus(handoff, parsed, { strictPassthrough })
+          : response.statusCode || 0,
+      upstreamStatus: response.statusCode ?? null,
       via: 'go-worker',
       body: parsed,
       headers,
@@ -662,56 +1536,157 @@ export async function callGoWorker({
       model: parsed?.model || null,
       stopReason: parsed?.stop_reason || null,
       terminalState: headers['x-terminal-state'] || null,
+      clusterDeliveryUnconfirmed: clusterSlot && !handoff && ok && !isCompleteAssistantMessage({ body: parsed }),
       transportError: false,
+      threadBetas: prepared.thread,
+      hopRequestId: requestId,
+      ...(receipt.turnTiming ? { turnTiming: receipt.turnTiming } : {}),
+      ...(receipt.interruptTransport ? { interruptTransport: receipt.interruptTransport } : {}),
+      ...(receipt.upstreamSent ? { upstreamSent: receipt.upstreamSent } : {}),
+      ...(receipt.upstreamError ? { upstreamError: receipt.upstreamError } : {}),
+      ...(receipt.modelsEtag ? { modelsEtag: receipt.modelsEtag } : {}),
+      ...(packedMeta ? { udsPacked: packedMeta } : {}),
+      ...nativeMetadata(),
     })
+    return classifyManagedQueueRejection(result, managedCrag)
   } catch (error) {
+    const blocked = redactionResult(error)
+    if (blocked) return { ...blocked, hopRequestId: requestId, ...nativeMetadata() }
+    if (error.code === 'invalid_kernel_request' || error.code === 'unsupported_capability')
+      return { ...invalidKernelResult(error), hopRequestId: requestId, ...nativeMetadata() }
+    if (hopSignal.signal?.aborted)
+      return clientCancelledResult({
+        via: 'go-worker',
+        hopRequestId: requestId,
+        ...(observedReceipt.turnTiming ? { turnTiming: observedReceipt.turnTiming } : {}),
+        ...(observedReceipt.upstreamSent ? { upstreamSent: observedReceipt.upstreamSent } : {}),
+        ...(observedReceipt.upstreamError ? { upstreamError: observedReceipt.upstreamError } : {}),
+        ...(packedMeta ? { udsPacked: packedMeta } : {}),
+        ...nativeMetadata(),
+      })
+    if (error instanceof InferencePostDenied) return error.result
     return {
       ok: false,
-      status: 0,
+      status:
+        nativeHandoff && handoff?.errorBody
+          ? nativeErrorStatus(handoff, handoff.errorBody)
+          : nativeHandoff
+            ? error.status || 0
+            : error.status === 413
+              ? 413
+              : 0,
       via: 'go-worker',
-      body: {
+      body: handoff?.errorBody || {
         type: 'error',
         error: {
-          type: 'worker_error',
+          type: error.status === 413 ? 'invalid_request_error' : 'worker_error',
+          ...(error.status === 413 ? { details: { retryable: false } } : {}),
           code: error.code || 'worker_transport_error',
           message: String(error.message || error).slice(0, 300),
         },
       },
-      headers: {},
-      terminalState: 'transport_error',
-      transportError: true,
+      headers: observedHeaders,
+      clusterDeliveryUnconfirmed: clusterSlot && requestStarted,
+      hopRequestId: requestId,
+      ...(observedReceipt.turnTiming ? { turnTiming: observedReceipt.turnTiming } : {}),
+      ...(observedReceipt.upstreamSent ? { upstreamSent: observedReceipt.upstreamSent } : {}),
+      ...(observedReceipt.upstreamError ? { upstreamError: observedReceipt.upstreamError } : {}),
+      ...(packedMeta ? { udsPacked: packedMeta } : {}),
+      ...nativeMetadata(),
+      terminalState:
+        nativeHandoff && String(error.code).startsWith('native_handoff_')
+          ? 'incomplete'
+          : error.status === 413
+            ? 'rejected'
+            : 'transport_error',
+      transportError:
+        observedReceipt.upstreamSent !== 'unknown' &&
+        error.status !== 413 &&
+        !(nativeHandoff && String(error.code).startsWith('native_handoff_')),
     }
   } finally {
     stopCancel()
   }
 }
 
-export async function streamGoWorker({
+async function streamGoWorkerRaw({
   requestContext = null,
   exec,
   body,
   reqHeaders = {},
-  timeoutMs = 180000,
+  timeoutMs,
   idleTimeoutMs = 0,
-  overallTimeoutMs = 0,
+  managedCrag = false,
+  tenantId = '',
+  slotWaitDeadlineMs,
+  maxRequestBytes = 0,
   identity = null,
+  routing,
   signal,
   deliveryMode = 'realtime',
   onEvent,
-  onEventBatch,
   onCommit,
-  onResponse,
-  onAccepted,
   want1m = false,
   cacheTtl = null,
   preserveCacheBreakpoints = null,
   requestPath = '/internal/v1/messages',
   envelope = null,
+  packedCodec = null,
+  onInterruptReady = null,
   cliHop = false,
-  sseEventMode = null,
+  cragPrint = null,
+  promptSpec = null,
+  callerCwd = null,
+  repaired = false,
+  dropSampling = false,
+  strictPassthrough = false,
+  officialPassthrough = null,
+  officialTraffic = null,
+  safeguardsSanitized = false,
+  onEnvelope = null,
+  onOutboundHeaders = null,
+  redactionPrincipal = '',
+  redactionSession = '',
+  cancelSessionId = '',
+  gatewayRequestId = null,
+  beforeInferencePost,
 } = {}) {
+  const requestId = randomUUID()
   if (isCrsMock()) {
-    const { body: outboundBody, headers } = finalizeWorkerPayload({ body, reqHeaders, exec, identity, want1m, cliHop })
+    const {
+      body: outboundBody,
+      headers,
+      specStrippedFields,
+      specVersion,
+    } = finalizeWorkerPayload({
+      body,
+      reqHeaders,
+      exec,
+      identity,
+      routing,
+      want1m,
+      cliHop,
+      cragPrint,
+      requestContext,
+      repaired,
+      dropSampling,
+      strictPassthrough,
+      officialPassthrough,
+      officialTraffic,
+      safeguardsSanitized,
+    })
+    const cleanPromptSpec = !nativeCragRequest(exec, cragPrint) && promptSpec ? sanitizePromptSpec(promptSpec) : null
+    reportEnvelope(
+      onEnvelope,
+      {
+        ...(cleanPromptSpec ? { prompt_spec: cleanPromptSpec } : {}),
+        body: outboundBody,
+        headers,
+      },
+      { specStrippedFields, specVersion },
+    )
+    const rejection = await beforeInferencePost?.()
+    if (rejection) return rejection
     writeCrsTrace({ body: outboundBody, headers, stream: true })
     const scenario = mockScenario(exec)
     const mockStartedAt = Date.now()
@@ -725,6 +1700,7 @@ export async function streamGoWorker({
           headers: {},
           terminalState: 'incomplete',
           committed: false,
+          hopRequestId: requestId,
         }
       }
       if (typeof onCommit === 'function') onCommit()
@@ -747,6 +1723,7 @@ export async function streamGoWorker({
         headers: {},
         terminalState: 'incomplete',
         committed: true,
+        hopRequestId: requestId,
       }
     }
     const payload = mockCrsPayload({ scenario })
@@ -756,14 +1733,14 @@ export async function streamGoWorker({
         via: 'go-worker-mock-stream',
         terminalState: 'rejected',
         committed: false,
+        hopRequestId: requestId,
       }
     }
-    let mockTtftMs = null
+    const mockTiming = createStreamTiming(mockStartedAt)
     await emitMockSse(async (line) => {
       if (line.startsWith('data:')) {
         try {
-          if (mockTtftMs == null && isFirstTokenEvent(JSON.parse(line.slice(5))))
-            mockTtftMs = Date.now() - mockStartedAt
+          mockTiming.observe(JSON.parse(line.slice(5)))
         } catch {}
         if (typeof onCommit === 'function') onCommit()
       }
@@ -777,207 +1754,338 @@ export async function streamGoWorker({
       usage: payload.body?.usage || null,
       model: payload.body?.model || null,
       stopReason: payload.body?.stop_reason || null,
-      ttftMs: mockTtftMs,
-      firstTokenAt: mockTtftMs == null ? null : mockStartedAt + mockTtftMs,
+      hopRequestId: requestId,
+      ...mockTiming.snapshot(),
     }
   }
   let committed = false
-  // Hop-relative TTFT. firstTokenAt is epoch ms so request logs subtract ingress t0.
-  const startedAt = Date.now()
-  let ttftMs = null
-  const requestId = randomUUID()
-  const outbound = {
-    ...(envelope ||
-      workerEnvelope({
-        body,
-        reqHeaders,
-        exec,
-        identity,
-        stream: true,
-        deliveryMode,
-        want1m,
-        cacheTtl,
-        preserveCacheBreakpoints,
-        cliHop,
-        requestContext,
-      })),
-    request_id: requestId,
+  const timing = createStreamTiming()
+  const hopSignal = createHopAbortScope(signal)
+  let stopAttemptCancel = () => {}
+  const disarmAttemptCancel = () => {
+    stopAttemptCancel()
+    stopAttemptCancel = () => {}
   }
-  const outboundBody = outbound?.body
-  const diagnostic = {
-    request_body_bytes: 0,
-    input_items: Array.isArray(outboundBody?.input)
-      ? outboundBody.input.length
-      : Array.isArray(outboundBody?.messages)
-        ? outboundBody.messages.length
-        : outboundBody?.input == null
-          ? 0
-          : 1,
-    tool_count: Array.isArray(outboundBody?.tools) ? outboundBody.tools.length : 0,
-    requested_transport: typeof outbound?.transport === 'string' ? outbound.transport : null,
-    chunk_count: 0,
-    bytes_read: 0,
-    event_count: 0,
-    event_types: Object.create(null),
-    parse_errors: 0,
-    first_event: null,
-    last_event: null,
-    first_event_ms: null,
-    last_event_ms: null,
-    accepted_ms: null,
-    first_business_progress_ms: null,
-    last_business_progress_ms: null,
-  }
-  let lastBusinessProgressAt = startedAt
-  const markBusinessProgress = (now = Date.now()) => {
-    const elapsed = Math.max(0, now - startedAt)
-    if (diagnostic.first_business_progress_ms == null) diagnostic.first_business_progress_ms = elapsed
-    diagnostic.last_business_progress_ms = elapsed
-    lastBusinessProgressAt = now
-  }
-  const streamDiagnostic = (terminalState, termination, extra = {}) => ({
-    ...diagnostic,
-    event_types: { ...diagnostic.event_types },
-    elapsed_ms: Math.max(0, Date.now() - startedAt),
-    idle_for_ms: Math.max(0, Date.now() - lastBusinessProgressAt),
-    terminal_state: terminalState,
-    termination,
-    ...extra,
+  let stopCancel = disarmAttemptCancel
+  const clusterSlot = requestPath === '/internal/v1/messages' && !!vmNodeId(exec?.vm)
+  let requestStarted = false
+  let nativeHandoff = false
+  let handoff = null
+  let observedHeaders = {}
+  let observedReceipt = codexReceiptFromHeaders()
+  let packedMeta = null
+  let firstGeneratedEventType = null
+  let firstReleaseType = null
+  let clientFirstWriteSourceType = null
+  const nodeTimingMeta = () => ({
+    firstGeneratedEventType,
+    firstReleaseType,
+    clientFirstWriteSourceType,
   })
-  let upstreamAccepted = false
-  let watchdogExpired = false
-  const overallMs = Math.max(0, Number(overallTimeoutMs) || 0)
-  const deadlineController = overallMs > 0 ? new AbortController() : null
-  const workerSignal = deadlineController
-    ? signal
-      ? AbortSignal.any([signal, deadlineController.signal])
-      : deadlineController.signal
-    : signal
-  let deadlineExpired = false
-  let deadlineTimer = null
-  if (deadlineController) {
-    deadlineTimer = setTimeout(() => {
-      deadlineExpired = true
-      requestKernelCancel(exec, requestId)
-      deadlineController.abort()
-    }, overallMs)
-    deadlineTimer.unref?.()
-  }
-  const stopCancel = cancelOnAbort(exec, signal, requestId)
+  const nativeMetadata = () =>
+    handoff ? { ...handoff.metadata, nativeHandoff } : { nativeHandoff: false, providerResult: null }
   try {
-    const response = await workerRequest(exec, {
-      method: 'POST',
-      requestPath,
-      body: outbound,
-      signal: workerSignal,
-      timeoutMs,
-      timeoutMode: 'first-byte',
-      headers: { te: 'trailers' },
-      onPayloadBytes: (bytes) => {
-        diagnostic.request_body_bytes = bytes
-      },
+    const redaction = await redactionContext({ routing, exec, redactionPrincipal, redactionSession })
+    const prepared = envelope
+      ? {
+          envelope: await preparePrebuiltEnvelope(
+            envelope,
+            redaction,
+            requestPath === '/internal/v1/messages',
+            exec,
+            cragPrint,
+          ),
+          thread: null,
+          redaction,
+        }
+      : await workerEnvelope({
+          body,
+          reqHeaders,
+          exec,
+          identity,
+          routing,
+          stream: true,
+          deliveryMode,
+          want1m,
+          cacheTtl,
+          preserveCacheBreakpoints,
+          cliHop,
+          cragPrint,
+          promptSpec,
+          callerCwd,
+          requestContext,
+          repaired,
+          dropSampling,
+          strictPassthrough,
+          officialPassthrough,
+          officialTraffic,
+          safeguardsSanitized,
+          redactionPrincipal,
+          redactionSession,
+        })
+    reportEnvelope(onEnvelope, prepared.envelope, {
+      specStrippedFields: prepared.specStrippedFields || [],
+      specVersion: prepared.specVersion || CLAUDE_CODE_SPEC_VERSION,
     })
-    const headers = mergeRateLimitHeaders(publicHeaders(response.headers))
-    if (typeof onResponse === 'function') {
-      await onResponse({ status: response.statusCode || 0, headers })
+    const useNativeHandoff = negotiateNativeHandoff(exec, {
+      managedCrag,
+      requestPath,
+      requestContext,
+      envelope: prepared.envelope,
+    })
+    if (useNativeHandoff || negotiateProviderResult(exec, { managedCrag, requestPath }))
+      handoff = createNativeHandoffState({ nativeHandoff: useNativeHandoff, strictPassthrough })
+    const resolvedCancelSessionId = resolveCancelSessionId(cancelSessionId, reqHeaders, prepared.envelope?.headers)
+    const armAttemptCancel = () => {
+      requestStarted = true
+      nativeHandoff = useNativeHandoff
+      const stopRemoteCancel = cancelOnAbort(exec, hopSignal.signal, requestId, resolvedCancelSessionId)
+      stopAttemptCancel = () => {
+        hopSignal.disarm()
+        stopRemoteCancel()
+      }
     }
-    if ((response.statusCode || 0) < 200 || (response.statusCode || 0) >= 300) {
-      const data = await readAll(response, 1024 * 1024)
-      const terminalState = headers['x-terminal-state'] || 'error'
-      return restoreKernelErrorStatus({
+    const sent = await sendPreparedInference(exec, {
+      stream: true,
+      deliveryMode,
+      managedCrag,
+      nativeHandoff: useNativeHandoff,
+      tenantId,
+      slotWaitDeadlineMs,
+      idleTimeoutMs,
+      routing,
+      requestPath,
+      envelope: prepared.envelope,
+      requestId,
+      gatewayRequestId,
+      maxRequestBytes,
+      beforeInferencePost,
+      packedCodec,
+      armAttemptCancel,
+      disarmAttemptCancel,
+      signal: hopSignal.signal,
+      timeoutMs,
+    })
+    const response = sent.response
+    packedMeta = sent.packedMeta
+    observedReceipt = codexReceiptFromHeaders(response.headers)
+    const headers = mergeRateLimitHeaders(publicHeaders(response.headers))
+    observedHeaders = headers
+    handoff?.observeHeaders(response.headers)
+    const codexResponses =
+      requestPath === '/internal/v1/codex/responses' || requestPath === '/internal/v1/codex/responses/packed'
+    if (
+      codexResponses &&
+      response.statusCode === 200 &&
+      observedReceipt.interruptTransport === 'websocket' &&
+      typeof onInterruptReady === 'function'
+    ) {
+      try {
+        onInterruptReady({
+          requestId,
+          interruptMode: 'websocket',
+          interrupt: (responseId) => interruptWorker(exec, { requestId, responseId }),
+        })
+      } catch {}
+    }
+    const claudeMessages = requestPath === '/internal/v1/messages'
+    const jsonReply = claudeMessages && /^application\/json\b/i.test(response.headers['content-type'] || '')
+    if (jsonReply || (response.statusCode || 0) < 200 || (response.statusCode || 0) >= 300) {
+      const data = await readAll(response, handoff ? MAX_BODY : 1024 * 1024)
+      stopCancel()
+      const receipt = codexReceiptFromHeaders(response.headers, response.trailers)
+      observedReceipt = receipt
+      let decoded = await inferenceCodec.decode(data, { status: response.statusCode, signal: hopSignal.signal })
+      if (handoff) decoded = handoff.consumeBody(decoded)
+      if (prepared.redaction) decoded = await restoreJsonValue(decoded, prepared.redaction)
+      handoff?.observeHeaders(response.trailers)
+      if (handoff) decoded = handoff.finish(decoded)
+      const mergedHeaders = mergeProviderHeaders(headers, handoff?.providerResult?.response_headers)
+      // A real HTTP error remains the failure, even if handoff metadata is absent.
+      const result = restoreKernelErrorStatus({
         ok: false,
         status: response.statusCode || 0,
+        upstreamStatus: response.statusCode ?? null,
         via: 'go-worker-stream',
-        body: parseJson(data),
-        headers,
+        body: decoded,
+        headers: mergedHeaders,
         committed: false,
-        terminalState,
+        terminalState: headers['x-terminal-state'] || 'error',
         transportError: false,
-        kernelStream: streamDiagnostic(terminalState, 'http_error', {
-          response_status: response.statusCode || 0,
-        }),
+        threadBetas: prepared.thread,
+        hopRequestId: requestId,
+        ...(receipt.turnTiming ? { turnTiming: receipt.turnTiming } : {}),
+        ...(receipt.interruptTransport ? { interruptTransport: receipt.interruptTransport } : {}),
+        ...(receipt.upstreamSent ? { upstreamSent: receipt.upstreamSent } : {}),
+        ...(receipt.upstreamError ? { upstreamError: receipt.upstreamError } : {}),
+        ...(receipt.modelsEtag ? { modelsEtag: receipt.modelsEtag } : {}),
+        ...(packedMeta ? { udsPacked: packedMeta } : {}),
+        nodeTiming: nodeTimingMeta(),
+        ...nativeMetadata(),
       })
+      return classifyManagedQueueRejection(result, managedCrag)
+    }
+    if (nativeHandoff) {
+      const received = await consumeNativeHandoffStream(response, {
+        state: handoff,
+        deliveryMode,
+        onEvent,
+        isCommitEvent: isDownstreamCommitEvent,
+        onCommit: (commitHeaders) => {
+          committed = true
+          onCommit?.(mergeRateLimitHeaders(publicHeaders({ ...headers, ...(commitHeaders || {}) })))
+        },
+        onObserve: (event) => {
+          timing.observe(event)
+          if (event.type === 'message_start') rememberThreadTurn(event.message?.id, prepared.thread)
+          if (event.type === 'message_stop') stopCancel()
+        },
+        onProviderResult: (result) => {
+          // Freeze the already-observed generation window at the native stop;
+          // internal metadata alone must not start a TTFT/generation clock.
+          if (result.stop_reason && timing.snapshot().firstByteAt != null) {
+            timing.observe({ type: 'message_delta', delta: { stop_reason: result.stop_reason } })
+          }
+        },
+        restoreEvent: prepared.redaction ? (event) => restoreJsonValue(event, prepared.redaction) : null,
+        onOutboundHeaders: (event) => {
+          if (
+            !event.headers ||
+            typeof event.headers !== 'object' ||
+            Array.isArray(event.headers) ||
+            typeof onOutboundHeaders !== 'function'
+          )
+            return
+          try {
+            const body = event.body == null ? undefined : capOutboundBody(event.body)
+            onOutboundHeaders(event.headers, {
+              body,
+              body_truncated: event.body_truncated === true || (typeof event.body === 'string' && body !== event.body),
+            })
+          } catch {
+            console.warn('[worker] outbound header observer failed')
+          }
+        },
+      })
+      stopCancel()
+      const body = received.body
+      const failed = body?.type === 'error' || !!body?.error
+      const trailers = publicHeaders(response.trailers)
+      const status = failed ? nativeErrorStatus(handoff, body, { strictPassthrough }) : response.statusCode
+      return {
+        ok: !failed,
+        status,
+        upstreamStatus: response.statusCode ?? null,
+        via: 'go-worker-stream',
+        body,
+        headers: mergeProviderHeaders(
+          mergeRateLimitHeaders(publicHeaders({ ...received.headers, ...headers, ...trailers })),
+          handoff?.providerResult?.response_headers,
+        ),
+        hopRequestId: requestId,
+        ...nativeMetadata(),
+        ...timing.snapshot(),
+        sawMessageStop: received.sawMessageStop,
+        committed,
+        terminalState: failed
+          ? strictPassthrough && !committed && status >= 400
+            ? 'rejected'
+            : 'incomplete'
+          : 'verified',
+        transportError: false,
+        threadBetas: prepared.thread,
+      }
     }
     let buffer = ''
+    let receivedAt = null
     let lastError = null
     let dataBuf = ''
     let sseUsage = null
     let sseModel = null
     let sseStop = null
     let sseRateHeaders = {}
-    const responsesPassthrough = sseEventMode === 'responses-passthrough'
-    const assembler = responsesPassthrough ? null : createClaudeMessageAssembler()
-    const batchEvents = responsesPassthrough && typeof onEventBatch === 'function'
+    let firstSeenEventType = null
+    let responsesId = null
+    let responsesTerminal = null
+    const assembler = createClaudeMessageAssembler()
     const pendingLines = []
     const takeSseEvent = () => {
       try {
-        const event = parseWorkerSseEvent(dataBuf, sseEventMode)
+        const event = JSON.parse(dataBuf)
         dataBuf = ''
         return event && typeof event === 'object' ? event : null
       } catch {
         return null
       }
     }
-    const dispatchEntries = async (entries) => {
-      if (!entries.length) return
-      if (batchEvents) {
-        await onEventBatch(entries)
+    const flushCommit = async (triggerEvent = null) => {
+      if (committed) return
+      committed = true
+      if (firstReleaseType == null) {
+        firstReleaseType = typeof triggerEvent?.type === 'string' && triggerEvent.type ? triggerEvent.type : null
+      }
+      if (clientFirstWriteSourceType == null) {
+        clientFirstWriteSourceType =
+          firstSeenEventType || (typeof triggerEvent?.type === 'string' && triggerEvent.type ? triggerEvent.type : null)
+      }
+      if (typeof onCommit === 'function')
+        onCommit(mergeRateLimitHeaders(publicHeaders({ ...sseRateHeaders, ...headers })))
+      if (onEvent) {
+        for (const queued of pendingLines) await onEvent(queued)
+      }
+      pendingLines.length = 0
+    }
+    const emitLine = async (line) => {
+      if (!committed) {
+        pendingLines.push(line)
         return
       }
-      if (onEvent) {
-        for (const entry of entries) await onEvent(entry.line, entry.event)
-      }
-    }
-    const flushCommit = (batch = null) => {
-      if (committed) return null
-      committed = true
-      if (typeof onCommit === 'function') onCommit()
-      const pending = pendingLines.splice(0)
-      if (batch) batch.push(...pending)
-      const delivery = batch ? null : dispatchEntries(pending)
-      return delivery
-    }
-    const emitLine = (line, event = null, batch = null) => {
-      const entry = { line, event }
-      if (!committed) {
-        pendingLines.push(entry)
-        return null
-      }
-      if (batch) {
-        batch.push(entry)
-        return null
-      }
-      return dispatchEntries([entry])
+      if (onEvent) await onEvent(line)
     }
     const observeSseEvent = (event) => {
       if (!event) return event
-      const now = Date.now()
-      const type = String(event.type || 'unknown').slice(0, 120) || 'unknown'
-      const elapsed = Math.max(0, now - startedAt)
-      diagnostic.event_count += 1
-      diagnostic.event_types[type] = (diagnostic.event_types[type] || 0) + 1
-      if (diagnostic.first_event == null) {
-        diagnostic.first_event = type
-        diagnostic.first_event_ms = elapsed
+      if (firstSeenEventType == null && typeof event.type === 'string' && event.type) {
+        firstSeenEventType = event.type
       }
-      diagnostic.last_event = type
-      diagnostic.last_event_ms = elapsed
-      if (ttftMs == null && isFirstTokenEvent(event)) ttftMs = elapsed
+      const hadToken = timing.snapshot().firstTokenAt != null
+      timing.observe(event, receivedAt)
+      if (!hadToken && timing.snapshot().firstTokenAt != null && typeof event.type === 'string' && event.type) {
+        firstGeneratedEventType = event.type
+      }
+      if (claudeMessages && isClaudeSlotOAuthError(event)) {
+        lastError = slotOAuthUnavailable().body
+        return lastError
+      }
       if (event.type === 'response_headers' && event.headers && typeof event.headers === 'object') {
         sseRateHeaders = { ...sseRateHeaders, ...event.headers }
       }
-      if (event.type === 'error') lastError = event
-      if (event.type === 'message_stop') sawMessageStop = true
-      if (event.type === 'response.completed' || event.type === 'response.done') sawResponseTerminal = true
-      if (isUpstreamAcceptedEvent(event)) {
-        if (!upstreamAccepted) {
-          upstreamAccepted = true
-          diagnostic.accepted_ms = elapsed
-          markBusinessProgress(now)
-        }
-        if (typeof onAccepted === 'function') onAccepted(event)
+      if (event.type === 'error' || (codexResponses && event.type === 'response.failed')) {
+        const error = event.error ?? event.response?.error
+        lastError = codexResponses
+          ? {
+              ...event,
+              error: {
+                type: 'upstream_error',
+                message: 'Upstream returned a Responses error',
+                ...error,
+                code: error?.code || 'upstream_error',
+              },
+            }
+          : event
+        handoff?.observeError(lastError)
       }
-      if (isStreamBusinessProgressEvent(event)) markBusinessProgress(now)
+      if (codexResponses && event.response && typeof event.response === 'object' && !Array.isArray(event.response)) {
+        if (typeof event.response.id === 'string') responsesId = event.response.id
+        if (['response.completed', 'response.done', 'response.incomplete'].includes(event.type)) {
+          responsesTerminal = event
+          stopCancel()
+        }
+      }
+      if (event.type === 'message_stop') {
+        sawMessageStop = true
+        stopCancel()
+      }
+      if (event.type === 'message_start') rememberThreadTurn(event.message?.id, prepared.thread)
       const evUsage = usageFromSseEvent(event)
       if (evUsage) sseUsage = mergeUsage(sseUsage, evUsage)
       if (event.message?.model) sseModel = event.message.model
@@ -985,213 +2093,283 @@ export async function streamGoWorker({
       if (stop) sseStop = stop
       return event
     }
+    const shouldCommit = (event) =>
+      lastError?.error?.code !== ErrorCode.SLOT_OAUTH_UNAVAILABLE &&
+      (isDownstreamCommitEvent(event) || (!!event && event === responsesTerminal))
+    const publicSseLine = (line, event) => {
+      if (event?.error?.code !== ErrorCode.SLOT_OAUTH_UNAVAILABLE) return line
+      const { body } = mapUpstreamError(503, event)
+      return `data: ${JSON.stringify({ type: 'error', ...body })}`
+    }
     const firstByteMs = Math.max(0, Number(timeoutMs) || 0)
     const idleMs = Math.max(0, Number(idleTimeoutMs) || 0)
+    let lastChunkAt = Date.now()
+    let sawChunk = false
     let sawMessageStop = false
-    let sawResponseTerminal = false
+    let outboundHeadersFrame = false
     let idleTimer = null
-    if (firstByteMs > 0 || idleMs > 0) {
-      const limits = [firstByteMs, idleMs].filter((value) => value > 0)
-      const checkEveryMs = Math.min(1000, Math.max(25, Math.floor(Math.min(...limits) / 4)))
+    if (!managedCrag && (firstByteMs > 0 || idleMs > 0)) {
       idleTimer = setInterval(() => {
-        // Kernel metadata (rate limits / response headers) proves the local
-        // socket is alive, but it does not mean OpenAI accepted the turn. Keep
-        // the longer first-event deadline until a real lifecycle frame arrives.
-        const limit = upstreamAccepted ? idleMs : firstByteMs
+        const limit = sawChunk ? idleMs : firstByteMs
         if (limit <= 0) return
-        const activeAt = upstreamAccepted ? lastBusinessProgressAt : startedAt
-        if (Date.now() - activeAt < limit) return
-        if (watchdogExpired) return
-        watchdogExpired = true
-        const which = upstreamAccepted ? 'idle' : 'first-event'
-        requestKernelCancel(exec, requestId)
+        if (Date.now() - lastChunkAt < limit) return
+        const which = sawChunk ? 'idle' : 'first-byte'
         response.destroy(
           Object.assign(new Error(`slot worker ${which} timeout after ${limit}ms`), { code: 'worker_timeout' }),
         )
-      }, checkEveryMs)
+      }, 1000)
       idleTimer.unref?.()
     }
     try {
       // message_stop is the protocol terminal event, but the kernel still sends
       // job_done and its trailers afterward. Keep reading until the worker
       // closes the response so a normal completion is not mistaken for cancel.
+      const decoder = new StringDecoder('utf8')
+      const sseRestorer = prepared.redaction ? createSseRestorer(prepared.redaction) : null
       for await (const chunk of response) {
-        const eventBatch = batchEvents ? [] : null
-        const value = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))
-        diagnostic.chunk_count += 1
-        diagnostic.bytes_read += value.length
-        buffer += value.toString('utf8')
+        receivedAt = Date.now()
+        buffer += decoder.write(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
         let newline
         while ((newline = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, newline).replace(/\r$/, '')
+          let line = buffer.slice(0, newline).replace(/\r$/, '')
+          if (sseRestorer) line = await sseRestorer.line(line)
           buffer = buffer.slice(newline + 1)
-          if (assembler) applyClaudeSSELineToMessage(line, assembler)
-          let parsedEvent = null
+          // CLI diagnostics share the internal stream, never the caller's SSE.
+          if (line.startsWith('event:'))
+            outboundHeadersFrame = ['kin_outbound_headers', 'kin_provider_result'].includes(line.slice(6).trim())
+          if (outboundHeadersFrame) {
+            if (line.startsWith('data:')) {
+              const event = parseJson(line.slice(5).trim())
+              if (event?.type === 'kin_provider_result') handoff?.observeResult(event)
+              if (
+                event?.type === 'kin_outbound_headers' &&
+                event.headers &&
+                typeof event.headers === 'object' &&
+                !Array.isArray(event.headers) &&
+                typeof onOutboundHeaders === 'function'
+              ) {
+                try {
+                  const body = event.body == null ? undefined : capOutboundBody(event.body)
+                  onOutboundHeaders(event.headers, {
+                    body,
+                    body_truncated:
+                      event.body_truncated === true || (typeof event.body === 'string' && body !== event.body),
+                  })
+                } catch {
+                  console.warn('[worker] outbound header observer failed')
+                }
+              }
+            }
+            if (line === '') outboundHeadersFrame = false
+            continue
+          }
+          if (line) {
+            sawChunk = true
+            lastChunkAt = Date.now()
+          }
+          applyClaudeSSELineToMessage(line, assembler)
           if (line.startsWith('data:')) {
             const piece = line.slice(5).trim()
             if (piece && piece !== '[DONE]') {
               dataBuf = dataBuf ? `${dataBuf}\n${piece}` : piece
-              parsedEvent = observeSseEvent(takeSseEvent())
-              if (!parsedEvent) diagnostic.parse_errors += 1
-              if (isDownstreamCommitEvent(parsedEvent)) {
-                const delivery = flushCommit(eventBatch)
-                if (delivery) await delivery
-              }
+              const event = observeSseEvent(takeSseEvent())
+              line = publicSseLine(line, event)
+              if (shouldCommit(event)) await flushCommit(event)
             }
           } else if (line === '') {
             if (dataBuf) {
               const event = takeSseEvent()
               dataBuf = ''
               observeSseEvent(event)
-              if (!event) diagnostic.parse_errors += 1
-              if (isDownstreamCommitEvent(event)) {
-                const delivery = flushCommit(eventBatch)
-                if (delivery) await delivery
-              }
+              if (shouldCommit(event)) await flushCommit(event)
             }
           } else if (dataBuf && !line.startsWith('event:') && !line.startsWith(':')) {
             dataBuf = `${dataBuf}\n${line}`
             const event = observeSseEvent(takeSseEvent())
-            if (!event) diagnostic.parse_errors += 1
-            if (isDownstreamCommitEvent(event)) {
-              const delivery = flushCommit(eventBatch)
-              if (delivery) await delivery
-            }
+            if (shouldCommit(event)) await flushCommit(event)
           }
-          const delivery = emitLine(line, parsedEvent, eventBatch)
-          if (delivery) await delivery
+          await emitLine(line)
         }
-        if (eventBatch?.length) await dispatchEntries(eventBatch)
+        if (sawChunk && !outboundHeadersFrame && buffer) lastChunkAt = Date.now()
       }
-      const finalBatch = batchEvents ? [] : null
-      if (buffer) {
-        if (assembler) applyClaudeSSELineToMessage(buffer, assembler)
-        const delivery = emitLine(buffer, null, finalBatch)
-        if (delivery) await delivery
+      stopCancel()
+      buffer += decoder.end()
+      if (buffer && !outboundHeadersFrame) {
+        applyClaudeSSELineToMessage(buffer, assembler)
+        if (buffer.startsWith('data:')) {
+          const piece = buffer.slice(5).trim()
+          if (piece && piece !== '[DONE]') {
+            dataBuf = dataBuf ? `${dataBuf}\n${piece}` : piece
+            const event = observeSseEvent(takeSseEvent())
+            buffer = publicSseLine(buffer, event)
+            if (shouldCommit(event)) await flushCommit(event)
+          }
+        }
+        await emitLine(buffer)
       }
       if (dataBuf) {
         const event = observeSseEvent(takeSseEvent())
-        if (!event) diagnostic.parse_errors += 1
-        if (isDownstreamCommitEvent(event)) {
-          const delivery = flushCommit(finalBatch)
-          if (delivery) await delivery
+        if (shouldCommit(event)) await flushCommit(event)
+      }
+      const receipt = codexReceiptFromHeaders(response.headers, response.trailers)
+      observedReceipt = receipt
+      const trailers = mergeRateLimitHeaders(publicHeaders(response.trailers))
+      handoff?.observeHeaders(response.trailers)
+      const meta = streamMetaFromHeaders({ ...headers, ...trailers })
+      const assembled = assembler.message
+      const incomplete = responsesTerminal?.type === 'response.incomplete'
+      const stopReason =
+        responsesTerminal?.response.incomplete_details?.reason ||
+        meta.stopReason ||
+        sseStop ||
+        assembled?.stop_reason ||
+        null
+      if (codexResponses && !responsesTerminal && !lastError) {
+        lastError = {
+          type: 'error',
+          error: {
+            type: 'upstream_error',
+            code: 'upstream_stream_incomplete',
+            message: 'Upstream closed the stream without a terminal Responses event',
+          },
+        }
+        if (committed && onEvent) {
+          const failed = { ...(responsesId ? { id: responsesId } : {}), status: 'failed', error: lastError.error }
+          await onEvent(`data: ${JSON.stringify({ type: 'response.failed', response: failed })}`)
+          await onEvent('')
         }
       }
-      const trailers = mergeRateLimitHeaders(publicHeaders(response.trailers))
-      const meta = streamMetaFromHeaders({ ...headers, ...trailers })
-      const assembled = assembler?.message || null
-      const stopReason = meta.stopReason || sseStop || assembled?.stop_reason || null
       const complete =
         !lastError &&
-        (sawResponseTerminal || isCompleteAssistantMessage({ body: assembled, stopReason, sawMessageStop }))
-      if (!committed && complete) {
-        const delivery = flushCommit(finalBatch)
-        if (delivery) await delivery
-      }
-      if (finalBatch?.length) await dispatchEntries(finalBatch)
-      const terminalState = complete ? 'verified' : 'incomplete'
-      const rateHeaders = mergeRateLimitHeaders({ ...sseRateHeaders, ...headers, ...trailers })
-      const termination = complete ? 'verified' : lastError ? 'error_event' : 'eof_incomplete'
+        (codexResponses
+          ? !!responsesTerminal
+          : isCompleteAssistantMessage({ body: assembled, stopReason, sawMessageStop }))
+      if (!committed && complete) await flushCommit(responsesTerminal || null)
+      const terminalState = complete && !incomplete ? 'verified' : 'incomplete'
+      const rateHeaders = mergeProviderHeaders(
+        mergeRateLimitHeaders({ ...sseRateHeaders, ...headers, ...trailers }),
+        handoff?.providerResult?.response_headers,
+      )
+      const responseBody = lastError ||
+        responsesTerminal?.response ||
+        assembled || { type: 'message', role: 'assistant', content: [] }
+      // A native activity timeout can follow HTTP/SSE metadata but precede
+      // visible output. It is neither an empty hop nor a transport failure.
+      const nativeTimeout = managedCrag && lastError?.error?.type === 'timeout_error'
       return restoreUncommittedHop({
         ok: response.statusCode === 200 && !lastError && complete,
-        status: response.statusCode || 0,
+        status:
+          lastError && handoff?.providerResult
+            ? nativeErrorStatus(handoff, lastError, { strictPassthrough })
+            : nativeTimeout && !committed
+              ? 504
+              : response.statusCode || 0,
+        upstreamStatus: response.statusCode ?? null,
         via: 'go-worker-stream',
 
-        body:
-          lastError ||
-          assembled ||
-          (responsesPassthrough ? { type: 'response' } : { type: 'message', role: 'assistant', content: [] }),
+        body: handoff ? handoff.finish(responseBody) : responseBody,
         headers: rateHeaders,
         // Trailer stays authoritative, but it may carry totals only (Codex/Responses hops).
         // Merge so SSE `input_tokens_details` / cache breakdown survives instead of being short-circuited.
         usage: mergeUsage(mergeUsage(assembled?.usage || null, sseUsage), meta.usage),
-        model: meta.model || sseModel || assembled?.model || null,
+        model: meta.model || responsesTerminal?.response.model || sseModel || assembled?.model || null,
         stopReason,
+        // Keep provider diagnostics even when a later error replaces the assembled body.
+        stopDetails: assembled?.stop_details ?? null,
         sawMessageStop,
-        ttftMs,
-        firstTokenAt: ttftMs == null ? null : startedAt + ttftMs,
+        ...timing.snapshot(),
         committed,
-        terminalState,
+        terminalState: nativeTimeout && !committed ? 'rejected' : terminalState,
+        clusterDeliveryUnconfirmed: clusterSlot && !complete && !sawMessageStop && !lastError,
         transportError: false,
-        kernelStream: streamDiagnostic(terminalState, termination, {
-          response_status: response.statusCode || 0,
-        }),
+        threadBetas: prepared.thread,
+        hopRequestId: requestId,
+        ...(receipt.turnTiming ? { turnTiming: receipt.turnTiming } : {}),
+        ...(receipt.interruptTransport ? { interruptTransport: receipt.interruptTransport } : {}),
+        ...(receipt.upstreamSent ? { upstreamSent: receipt.upstreamSent } : {}),
+        ...(receipt.upstreamError ? { upstreamError: receipt.upstreamError } : {}),
+        ...(receipt.modelsEtag ? { modelsEtag: receipt.modelsEtag } : {}),
+        ...(packedMeta ? { udsPacked: packedMeta } : {}),
+        nodeTiming: nodeTimingMeta(),
+        ...nativeMetadata(),
       })
     } finally {
       if (idleTimer) clearInterval(idleTimer)
     }
   } catch (error) {
-    if (signal?.aborted) {
+    const blocked = redactionResult(error)
+    if (blocked) return { ...blocked, ...timing.snapshot(), committed, hopRequestId: requestId, ...nativeMetadata() }
+    if (error.code === 'invalid_kernel_request' || error.code === 'unsupported_capability')
       return {
-        ...clientCancelledResult({
-          via: 'go-worker-stream',
-          ttftMs,
-          firstTokenAt: ttftMs == null ? null : startedAt + ttftMs,
-          committed,
-        }),
-        kernelStream: streamDiagnostic(committed ? 'incomplete' : 'cancelled', 'client_cancelled'),
-      }
-    }
-    if (deadlineExpired) {
-      return {
-        ok: false,
-        status: 504,
-        via: 'go-worker-stream',
-        body: {
-          type: 'error',
-          error: {
-            type: 'timeout_error',
-            code: 'kernel_retry_deadline',
-            message: `kernel stream exceeded the ${overallMs}ms overall deadline`,
-          },
-        },
-        headers: {},
-        ttftMs,
-        firstTokenAt: ttftMs == null ? null : startedAt + ttftMs,
+        ...invalidKernelResult(error),
+        ...timing.snapshot(),
         committed,
-        terminalState: committed ? 'incomplete' : 'transport_error',
-        transportError: true,
-        kernelStream: streamDiagnostic(committed ? 'incomplete' : 'transport_error', 'overall_timeout', {
-          timeout_ms: overallMs,
-        }),
+        hopRequestId: requestId,
+        ...nativeMetadata(),
       }
+    if (hopSignal.signal?.aborted) {
+      return clientCancelledResult({
+        via: 'go-worker-stream',
+        ...timing.snapshot(),
+        committed,
+        hopRequestId: requestId,
+        ...(observedReceipt.turnTiming ? { turnTiming: observedReceipt.turnTiming } : {}),
+        ...(observedReceipt.upstreamSent ? { upstreamSent: observedReceipt.upstreamSent } : {}),
+        ...(observedReceipt.upstreamError ? { upstreamError: observedReceipt.upstreamError } : {}),
+        ...(packedMeta ? { udsPacked: packedMeta } : {}),
+        nodeTiming: nodeTimingMeta(),
+        ...nativeMetadata(),
+      })
     }
-    if (error.code === 'worker_timeout' && !watchdogExpired) requestKernelCancel(exec, requestId)
+    if (error instanceof InferencePostDenied) return error.result
     return {
       ok: false,
-      status: 0,
+      status:
+        nativeHandoff && handoff?.errorBody
+          ? nativeErrorStatus(handoff, handoff.errorBody)
+          : nativeHandoff
+            ? error.status || 0
+            : error.status === 413
+              ? 413
+              : 0,
       via: 'go-worker-stream',
-      body: {
+      body: handoff?.errorBody || {
         type: 'error',
         error: {
-          type: 'worker_error',
+          type: error.status === 413 ? 'invalid_request_error' : 'worker_error',
+          ...(error.status === 413 ? { details: { retryable: false } } : {}),
           code: error.code || 'worker_transport_error',
           message: String(error.message || error).slice(0, 300),
         },
       },
-      headers: {},
-      ttftMs,
-      firstTokenAt: ttftMs == null ? null : startedAt + ttftMs,
+      headers: observedHeaders,
+      clusterDeliveryUnconfirmed: clusterSlot && requestStarted,
+      hopRequestId: requestId,
+      ...(observedReceipt.turnTiming ? { turnTiming: observedReceipt.turnTiming } : {}),
+      ...(observedReceipt.upstreamSent ? { upstreamSent: observedReceipt.upstreamSent } : {}),
+      ...(observedReceipt.upstreamError ? { upstreamError: observedReceipt.upstreamError } : {}),
+      ...(packedMeta ? { udsPacked: packedMeta } : {}),
+      nodeTiming: nodeTimingMeta(),
+      ...nativeMetadata(),
+      ...timing.snapshot(),
       committed,
-      terminalState: committed ? 'incomplete' : 'transport_error',
-      transportError: true,
-      kernelStream: streamDiagnostic(
-        committed ? 'incomplete' : 'transport_error',
-        error.code === 'worker_timeout'
-          ? upstreamAccepted
-            ? 'idle_timeout'
-            : 'first_event_timeout'
-          : 'transport_error',
-        error.code === 'worker_timeout' ? { timeout_ms: upstreamAccepted ? idleTimeoutMs : timeoutMs } : {},
-      ),
+      terminalState:
+        committed || (nativeHandoff && String(error.code).startsWith('native_handoff_'))
+          ? 'incomplete'
+          : error.status === 413
+            ? 'rejected'
+            : 'transport_error',
+      transportError:
+        observedReceipt.upstreamSent !== 'unknown' &&
+        error.status !== 413 &&
+        !(nativeHandoff && String(error.code).startsWith('native_handoff_')),
     }
   } finally {
-    if (deadlineTimer) clearTimeout(deadlineTimer)
     stopCancel()
   }
 }
 
-export async function workerHealth(exec, { timeoutMs = 3000, signal } = {}) {
+export async function workerHealth(exec, { timeoutMs = 3000, signal, requireInternalToken = false } = {}) {
   if (isCrsMock()) {
     const claude = exec?.vm?.claude || {}
     const hasCredential = hasCredentialPresence(claude)
@@ -1214,9 +2392,33 @@ export async function workerHealth(exec, { timeoutMs = 3000, signal } = {}) {
       requestPath: '/internal/health',
       timeoutMs,
       signal,
+      requireInternalToken,
     })
     const body = parseJson(await readAll(response, 1024 * 1024))
-    return { ok: response.statusCode === 200 && body?.ok === true, status: response.statusCode || 0, ...body }
+    const status = response.statusCode || 0
+    const ok = status === 200 && body?.ok === true
+    const health = { ok, status, ...body }
+    // Transport metadata is client-owned, never supplied by the response body.
+    delete health.internalTokenAuthenticated
+    if (requireInternalToken) {
+      health.ok = ok
+      health.status = status
+      // CRAG v3.0.8 includes effective_config only on token-authenticated internal health.
+      const effectiveConfig = body?.effective_config
+      const crag =
+        health.runtime_variant === 'crag-v2' ||
+        (health.runtime_variant == null && health.dataplane === 'crag' && health.kernel_version === 'v2')
+      if (
+        (ok || status === 503) &&
+        crag &&
+        effectiveConfig &&
+        typeof effectiveConfig === 'object' &&
+        !Array.isArray(effectiveConfig)
+      ) {
+        health.internalTokenAuthenticated = true
+      }
+    }
+    return health
   } catch (error) {
     return {
       ok: false,
@@ -1227,7 +2429,26 @@ export async function workerHealth(exec, { timeoutMs = 3000, signal } = {}) {
   }
 }
 
-export async function ensureWorkerCredential(exec, { force = false } = {}) {
+/**
+ * Relink a local slot's `.credentials.json` onto the panel's authoritative
+ * `credentials.json`. Under Panel SSOT a slot-written regular `.credentials.json`
+ * is never adopted over the panel store.
+ */
+export function repairLocalCredentialLink(homeDir) {
+  if (!homeDir) return Promise.resolve({ linked: false, error: 'home missing' })
+  return withCredentialRefreshLock(String(homeDir), async () => relinkPanelCredential(homeDir))
+}
+
+function relinkPanelCredential(homeDir) {
+  return ensureOfficialCredentialLink(homeDir, { ...slotUidGidFromHomeDir(homeDir), adoptOfficial: false })
+}
+
+/** Whether the control plane's `bin/kin-worker` keeps the refresh attempt journal (no token, no network). */
+export function probeWorkerAttemptGuard(exec, opts = {}) {
+  return probeAttemptGuard(exec, opts)
+}
+
+export async function ensureWorkerCredential(exec, { force = false, skewMs = REFRESH_SKEW_MS } = {}) {
   if (isCrsMock()) {
     return {
       ok: true,
@@ -1241,6 +2462,8 @@ export async function ensureWorkerCredential(exec, { force = false } = {}) {
     }
   }
 
+  // Keep the local `.credentials.json` alias pointed at panel `credentials.json` without ever adopting CLI writes.
+  if (exec?.homeDir) relinkPanelCredential(exec.homeDir)
   const credential = readWorkerCredentialFile(exec.homeDir)
   if (!credential) {
     return {
@@ -1253,7 +2476,7 @@ export async function ensureWorkerCredential(exec, { force = false } = {}) {
 
   const now = Date.now()
   const apiKey = isApiKeyMode(credential.type || credential.mode)
-  const alreadyFresh = apiKey || (!force && !needsRefresh(credential.expires_at, now, REFRESH_SKEW_MS))
+  const alreadyFresh = apiKey || (!force && !needsRefresh(credential.expires_at, now, skewMs))
   if (alreadyFresh) {
     return {
       ok: true,
@@ -1267,6 +2490,7 @@ export async function ensureWorkerCredential(exec, { force = false } = {}) {
   const snapshotRefresh = String(credential.refresh_token || '')
   const lockKey = String(exec.homeDir || exec.vm?.id || 'credential')
   return withCredentialRefreshLock(lockKey, async () => {
+    if (exec?.homeDir) relinkPanelCredential(exec.homeDir)
     const live = readWorkerCredentialFile(exec.homeDir) || credential
     const liveRefresh = String(live?.refresh_token || '')
     if (snapshotRefresh && liveRefresh && snapshotRefresh !== liveRefresh) {
@@ -1279,7 +2503,7 @@ export async function ensureWorkerCredential(exec, { force = false } = {}) {
       }
     }
     const liveNow = Date.now()
-    if (!force && !needsRefresh(live.expires_at, liveNow, REFRESH_SKEW_MS) && !isApiKeyMode(live.type || live.mode)) {
+    if (!force && !needsRefresh(live.expires_at, liveNow, skewMs) && !isApiKeyMode(live.type || live.mode)) {
       return {
         ok: true,
         status: 200,
@@ -1288,7 +2512,9 @@ export async function ensureWorkerCredential(exec, { force = false } = {}) {
         credential: credentialSummary(live, liveNow),
       }
     }
-    const result = await runSlotOauth(exec, 'refresh', { force: !!force })
+    // The panel worker only refreshes inside its own 5-minute window; an early
+    // scheduled refresh has to force it.
+    const result = await runSlotOauth(exec, 'refresh', { force: !!force || skewMs > REFRESH_SKEW_MS })
     const body = result?.body || {}
     const refreshedCredential = readWorkerCredentialFile(exec.homeDir)
     const mapped = {
@@ -1298,13 +2524,14 @@ export async function ensureWorkerCredential(exec, { force = false } = {}) {
       refresh_class: result?.ok ? (body.refreshed ? 'rotated' : 'already_fresh') : undefined,
       credential: result?.ok ? credentialSummary({ ...(refreshedCredential || {}), ...body }, Date.now()) : undefined,
       error: result?.ok ? undefined : body.error,
+      attempt_guard: result?.attempt_guard,
     }
     if (!mapped.ok) mapped.refresh_class = classifyCredentialRefresh(mapped)
     return mapped
   })
 }
 
-function credentialSummary(credential, now = Date.now()) {
+export function credentialSummary(credential, now = Date.now()) {
   if (!credential) return undefined
   const expiresAt = credential.expires_at ?? null
   const expiresAtMs =
@@ -1314,7 +2541,6 @@ function credentialSummary(credential, now = Date.now()) {
     mode: credential.mode || credential.type || null,
     account_uuid: credential.account_uuid || null,
     org_uuid: credential.org_uuid || null,
-    email: credential.email || null,
     scope: credential.scope || null,
     auth_scheme: credential.auth_scheme || null,
     has_access: credential.has_access ?? !!(credential.access_token || credential.api_key),
@@ -1330,26 +2556,186 @@ function credentialSummary(credential, now = Date.now()) {
 }
 
 export async function importWorkerCredential(exec, credential, { timeoutMs = 60000, signal } = {}) {
+  return withCredentialRefreshLock(String(exec.homeDir || exec.vm?.id || 'credential'), async () => {
+    try {
+      if (!writeWorkerCredentialFile(exec.homeDir, credential)) throw new Error('credential_required')
+      // Panel SSOT: one-way project the imported credential down to the slot.
+      const host = slotHost(exec.vm)
+      const push = host.syncCredentials || host.onImport
+      if (typeof push === 'function') await push(exec.vm, path.dirname(exec.homeDir))
+    } catch (error) {
+      return {
+        ok: false,
+        status: 500,
+        error: { code: 'credential_import_failed', message: '凭证导入未完成，请检查 VM 连接后重试面板导入' },
+      }
+    }
+    return {
+      ok: true,
+      status: 200,
+      credential: {
+        has_access: !!credential?.access_token || !!credential?.api_key,
+        has_refresh: !!credential?.refresh_token,
+        expires_at: credential?.expires_at || null,
+        generation: Date.now(),
+      },
+    }
+  })
+}
+
+function clientCredentialRequired() {
+  return { ok: false, status: 409, error: { code: 'credential_required', message: '请先在面板导入凭证' } }
+}
+
+function staleClientCredential(result) {
+  const code = refreshErrorCodeOf(result)
+  // Only return known grant errors; worker output may contain credential values.
+  const refreshCode = ['invalid_grant', 'invalid_refresh_token', 'refresh_token_missing', 'oauth_revoked'].includes(
+    code,
+  )
+    ? code
+    : undefined
+  return {
+    ok: false,
+    status: refreshCode ? 409 : 502,
+    refreshed: false,
+    refresh_class: refreshCode ? 'fatal' : 'retryable',
+    error: {
+      code: 'client_credential_stale',
+      ...(refreshCode ? { refresh_code: refreshCode } : {}),
+      message: refreshCode ? '客户端凭证无法刷新，请在面板更新凭证' : '客户端凭证未能刷新，请检查 VM 连接后重试',
+    },
+  }
+}
+
+async function reconcileClaudeClientCredentials(
+  exec,
+  { host = slotHost(exec.vm), ensureRemoteLink = ensureRemoteOfficialCredentialLink, refreshInSlot } = {},
+) {
+  return withCredentialRefreshLock(String(exec.homeDir || exec.vm?.id || 'credential'), async () => {
+    try {
+      if (!exec.homeDir) return clientCredentialRequired()
+      const slotDir = path.dirname(exec.homeDir)
+      const repairLocalLink = () => {
+        // Panel SSOT: a loose native alias is never adopted over panel credentials.json.
+        if (
+          !ensureOfficialCredentialLink(exec.homeDir, { ...slotUidGidFromHomeDir(exec.homeDir), adoptOfficial: false })
+            .linked
+        ) {
+          throw new Error('credential_link_failed')
+        }
+      }
+      const projectToSlot = async () => {
+        const push = host.syncCredentials || host.onImport
+        if (typeof push === 'function') await push(exec.vm, slotDir)
+        if (host.kind === 'node' && !(await ensureRemoteLink(exec.vm, slotDir))?.linked) {
+          throw new Error('remote_link_failed')
+        }
+      }
+      const credential = readWorkerCredentialFile(exec.homeDir)
+      const mode = credential?.type || credential?.mode
+      const refreshable = canRefreshCredential(mode)
+      const hasAccess = hasAccessPresence(credential || {})
+      const hasRefresh = hasRefreshPresence(credential || {})
+      if (!hasAccess && !(refreshInSlot && refreshable && hasRefresh)) return clientCredentialRequired()
+      stripWorkerCredentialEmail(exec.homeDir)
+      repairLocalLink()
+      if (!refreshInSlot) {
+        await projectToSlot()
+        return {
+          ok: true,
+          synced: true,
+          credential: credentialSummary(readWorkerCredentialFile(exec.homeDir) || credential),
+        }
+      }
+
+      let live = readWorkerCredentialFile(exec.homeDir) || credential
+      let refreshed = false
+      if (refreshable && (!hasAccess || needsRefresh(live.expires_at))) {
+        if (!hasRefresh) return staleClientCredential({ error: { code: 'refresh_token_missing' } })
+        let result
+        try {
+          // This already holds the same lock as imports and panel refreshes.
+          result = await refreshInSlot(exec, 'refresh', { force: false })
+        } catch {
+          return staleClientCredential()
+        }
+        if (!result?.ok) return staleClientCredential({ error: result?.body?.error })
+        stripWorkerCredentialEmail(exec.homeDir)
+        live = readWorkerCredentialFile(exec.homeDir)
+        if (!live || !hasAccessPresence(live) || needsRefresh(live.expires_at)) return staleClientCredential()
+        repairLocalLink()
+        refreshed = !!result.body?.refreshed
+      } else if (!refreshable && !isApiKeyMode(mode)) {
+        const expiry = expiresAtToMs(live.expires_at)
+        if (expiry && expiry <= Date.now()) return staleClientCredential({ error: { code: 'refresh_token_missing' } })
+      }
+      // One-way project the panel's authoritative credential down to the slot before admitting the client.
+      await projectToSlot()
+      return {
+        ok: true,
+        status: 200,
+        synced: true,
+        refreshed,
+        refresh_class: refreshed ? 'rotated' : 'already_fresh',
+        credential: credentialSummary(live),
+      }
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        error: {
+          code: 'client_credential_sync_failed',
+          message: '客户端凭证同步失败，请检查 VM 连接后重试同步；无需重新换票',
+        },
+      }
+    }
+  })
+}
+
+/** Sync after a panel import or an explicit /sync, without exchanging a new token. */
+export function syncClaudeClientCredentials(exec, options) {
+  return reconcileClaudeClientCredentials(exec, options)
+}
+
+/** Prepare the native credential alias and refresh due OAuth grants via the slot. */
+export function prepareClaudeClientCredentials(exec, { refreshInSlot = runSlotOauth, ...options } = {}) {
+  return reconcileClaudeClientCredentials(exec, { ...options, refreshInSlot })
+}
+
+export async function callWorkerPost(
+  exec,
+  requestPath,
+  body,
+  { timeoutMs = 20000, signal, requireInternalToken = false } = {},
+) {
   try {
-    writeWorkerCredentialFile(exec.homeDir, credential)
-    // Import is the one case where the control plane's credential replaces the slot's copy.
-    await slotHost(exec.vm).onImport(exec.vm, path.dirname(exec.homeDir))
+    const response = await workerRequest(exec, {
+      method: 'POST',
+      requestPath,
+      body,
+      timeoutMs,
+      signal,
+      requireInternalToken,
+      maxRequestBytes: 8192,
+    })
+    const parsed = parseJson(await readAll(response, 16384), response.statusCode)
+    return {
+      ok: response.statusCode >= 200 && response.statusCode < 300 && parsed?.ok !== false,
+      status: response.statusCode || 0,
+      body: parsed,
+      headers: publicHeaders(response.headers),
+      via: 'go-worker',
+    }
   } catch (error) {
     return {
       ok: false,
-      status: 500,
-      error: { code: 'credential_import_failed', message: String(error.message || error).slice(0, 300) },
+      status: error.status === 413 ? 413 : 0,
+      body: { error: { code: error.code || 'worker_transport_error', message: 'Slot control request failed' } },
+      headers: {},
+      via: 'go-worker',
+      transportError: error.status !== 413,
     }
-  }
-  return {
-    ok: true,
-    status: 200,
-    credential: {
-      has_access: !!credential?.access_token || !!credential?.api_key,
-      has_refresh: !!credential?.refresh_token,
-      expires_at: credential?.expires_at || null,
-      generation: Date.now(),
-    },
   }
 }
 
@@ -1450,4 +2836,214 @@ export async function countTokensViaWorker(exec, { body, headers = {}, timeoutMs
     return { ok: true, status: 200, body: { input_tokens: 8 }, headers: {}, via: 'go-worker-mock' }
   }
   return runSlotOauth(exec, 'count-tokens', { body, headers, timeoutMs })
+}
+
+/**
+ * Route POST /v1/messages/count_tokens directly through the slot's Rust/CRAG
+ * `kernel.sock` (`POST /internal/v1/messages/count_tokens`), forwarding official
+ * upstream response headers and error envelopes cleanly across OAuth, Setup
+ * Token, and API Key slots.
+ */
+export async function countTokensViaKernel(exec, { body, headers = {}, timeoutMs = 45000, signal } = {}) {
+  if (isCrsMock()) {
+    return { ok: true, status: 200, body: { input_tokens: 8 }, headers: {}, via: 'rust-kernel-mock' }
+  }
+  const base = workerPaths(exec)
+  const kernelSocket =
+    exec?.vm?.runtime?.kernel_socket || (base.runDir ? path.join(base.runDir, 'kernel.sock') : base.socketPath)
+  const kernelExec = {
+    ...exec,
+    vm: {
+      ...(exec?.vm || {}),
+      runtime: {
+        ...(exec?.vm?.runtime || {}),
+        worker_socket: kernelSocket,
+        worker_token_file: base.tokenPath,
+        worker_run_dir: base.runDir,
+      },
+    },
+  }
+  const outboundBody = rectifyCrag321Request(body, { strictPassthrough: true, countTokens: true })
+  try {
+    const response = await workerRequest(kernelExec, {
+      method: 'POST',
+      requestPath: '/internal/v1/messages/count_tokens',
+      body: outboundBody,
+      headers,
+      timeoutMs,
+      signal,
+      maxRequestBytes: MAX_BODY,
+    })
+    const data = await readAll(response)
+    const parsed = parseJson(data, response.statusCode)
+    const responseHeaders = mergeRateLimitHeaders(publicHeaders(response.headers))
+    const ok = response.statusCode >= 200 && response.statusCode < 300 && parsed?.type !== 'error' && !parsed?.error
+    return {
+      ok,
+      status: response.statusCode || 0,
+      body: parsed,
+      headers: responseHeaders,
+      via: 'rust-kernel',
+    }
+  } catch (error) {
+    if (signal?.aborted) return clientCancelledResult({ via: 'rust-kernel' })
+    return {
+      ok: false,
+      status: error.status === 413 ? 413 : 0,
+      body: {
+        type: 'error',
+        error: {
+          type: error.status === 413 ? 'invalid_request_error' : 'worker_error',
+          code: error.code || 'worker_transport_error',
+          message: String(error.message || error).slice(0, 300),
+        },
+      },
+      headers: {},
+      via: 'rust-kernel',
+      transportError: error.status !== 413,
+    }
+  }
+}
+
+export const EMPTY_CONTENT_VERDICT = 'native request completed without response content'
+
+export function isRecoverableThinkingOnly(result) {
+  const facts = result?.providerResult
+  return (
+    !!result &&
+    !result.ok &&
+    facts?.schema_version === 2 &&
+    facts.http_status === 200 &&
+    facts.provider_complete === true &&
+    facts.usage_complete === true &&
+    facts.stop_reason === 'max_tokens' &&
+    facts.validation_error?.message === EMPTY_CONTENT_VERDICT &&
+    /^msg_[A-Za-z0-9_-]+$/.test(facts.message_id || '') &&
+    typeof facts.model === 'string' &&
+    !!facts.usage
+  )
+}
+
+/**
+ * Records which SSE events actually reached `onEvent`, so a recovered
+ * thinking-only reply can be closed cleanly after the hop already committed
+ * (realtime delivery commits on the first thinking delta).
+ */
+function trackDownstreamEvents(onEvent) {
+  const state = { messageStarted: false, terminal: false, open: new Set() }
+  if (typeof onEvent !== 'function') return { onEvent, state }
+  return {
+    state,
+    onEvent: (line) => {
+      const text = typeof line === 'string' ? line : ''
+      if (text.startsWith('data:') && !text.includes('"type":"content_block_delta"')) {
+        try {
+          const event = JSON.parse(text.slice(5))
+          if (event?.type === 'message_start') state.messageStarted = true
+          else if (event?.type === 'content_block_start' && Number.isInteger(event.index)) state.open.add(event.index)
+          else if (event?.type === 'content_block_stop') state.open.delete(event.index)
+          else if (['message_delta', 'message_stop'].includes(event?.type)) state.terminal = true
+        } catch {}
+      }
+      return onEvent(line)
+    },
+  }
+}
+
+/**
+ * CRAG 3.0.7 rejects a provider 200 whose only output is a thinking block that
+ * consumed all of max_tokens (e.g. Claude Code's 64-token `<severity>` probe or
+ * auto-mode classifier on an adaptive-thinking model) and projects it as 502.
+ * The official API returns 200 with `stop_reason: max_tokens`; clients treat it
+ * as "no answer" and move on, while a 502 makes every hop retry the same
+ * billable request. Rebuild the 200 from the authenticated provider facts
+ * (content left empty: the thinking block's signature is not forwarded by the
+ * kernel).
+ *
+ * Realtime delivery commits the hop on the first thinking delta, so a
+ * committed result is recovered too: with no downstream writer nothing was
+ * sent; with one, `downstream` says what was sent and only the missing
+ * block stops and terminal frames are appended.
+ */
+export function recoverThinkingOnlyMaxTokens(
+  result,
+  { onEvent, onCommit, downstream = null, strictPassthrough = false } = {},
+) {
+  if (strictPassthrough === true) return result
+  const facts = result?.providerResult
+  const writer = typeof onEvent === 'function'
+  if (!isRecoverableThinkingOnly(result) || (result.committed && writer && (!downstream || downstream.terminal)))
+    return result
+  const usage = facts.usage
+  const body = {
+    id: facts.message_id,
+    type: 'message',
+    role: 'assistant',
+    model: facts.model,
+    content: [],
+    stop_reason: 'max_tokens',
+    stop_sequence: facts.stop_sequence ?? null,
+    usage,
+  }
+  return (async () => {
+    let committed = !!result.committed
+    if (writer) {
+      if (!committed) onCommit?.()
+      const started = committed && downstream?.messageStarted === true
+      committed = true
+      const startUsage = { ...usage, output_tokens: 0 }
+      const events = [
+        ...(started
+          ? []
+          : [
+              {
+                type: 'message_start',
+                message: { ...body, stop_reason: null, stop_sequence: null, usage: startUsage },
+              },
+            ]),
+        ...(started
+          ? [...downstream.open].sort((a, b) => a - b).map((index) => ({ type: 'content_block_stop', index }))
+          : []),
+        { type: 'message_delta', delta: { stop_reason: 'max_tokens', stop_sequence: body.stop_sequence }, usage },
+        { type: 'message_stop' },
+      ]
+      for (const event of events) {
+        await onEvent(`event: ${event.type}`)
+        await onEvent(`data: ${JSON.stringify(event)}`)
+        await onEvent('')
+      }
+    }
+    return {
+      ...result,
+      ok: true,
+      status: 200,
+      body,
+      usage,
+      model: facts.model,
+      stopReason: 'max_tokens',
+      sawMessageStop: true,
+      committed,
+      terminalState: 'verified',
+      recoveredEmptyContent: true,
+    }
+  })()
+}
+
+export async function callGoWorker(opts = {}) {
+  const strictPassthrough = opts.strictPassthrough === true
+  const result = restoreInferenceFailure(await callGoWorkerRaw(opts), opts.requestPath, { strictPassthrough })
+  return strictPassthrough ? result : recoverThinkingOnlyMaxTokens(result, {})
+}
+
+export async function streamGoWorker(opts = {}) {
+  const strictPassthrough = opts.strictPassthrough === true
+  const tracked = trackDownstreamEvents(opts.onEvent)
+  const result = restoreInferenceFailure(
+    await streamGoWorkerRaw({ ...opts, onEvent: tracked.onEvent }),
+    opts.requestPath,
+    { strictPassthrough },
+  )
+  return strictPassthrough
+    ? result
+    : recoverThinkingOnlyMaxTokens(result, { ...opts, onEvent: opts.onEvent, downstream: tracked.state })
 }

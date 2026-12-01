@@ -31,13 +31,16 @@ function isCatalogModelId(id) {
   if (s.endsWith('-') || s.endsWith('.')) return false
   if (/\.md$/i.test(s)) return false
   if (/^(gpt-[a-z0-9.-]+|codex-[a-z0-9.-]+)$/i.test(s)) return s.split(/[-.]/).length >= 2
-  if (!/^claude-(opus|sonnet|haiku|fable|3)[a-z0-9.-]*$/i.test(s)) return false
+  if (!/^claude-(opus|sonnet|haiku|fable|mythos|3)[a-z0-9.-]*$/i.test(s) && s !== 'auto') return false
+  if (s === 'auto') return true
   return s.split('-').length >= 3
 }
 
 const SETTINGS_KEY = 'model_policy'
 const CONTEXT_1M = CONTEXT_1M_BETA
 const FABLE_51_ID = 'claude-fable-5-1'
+const FABLE_52_ID = 'claude-fable-5-2'
+const MYTHOS_52_ID = 'claude-mythos-5-2'
 const FABLE_51_LEGACY_ID = 'claude-fable-5.1'
 const OPUS_55_ID = 'claude-opus-5-5'
 const OPUS_55_LEGACY_ID = 'claude-opus-5.5'
@@ -99,6 +102,15 @@ const CAP_ADAPTIVE_ONLY = {
   supports_interleaved: true,
   supports_effort: true,
   supports_context_management: true,
+}
+
+// Adaptive is allowed, not required. CRAG rejectsDisabledThinking is false for
+// these ids, so a third-party forced tool_choice with thinking omitted is legal.
+const ADAPTIVE_OPTIONAL_IDS = new Set(['claude-opus-4-7', 'claude-opus-4-8', 'claude-sonnet-5', 'claude-opus-5'])
+const CAP_ADAPTIVE = {
+  ...CAP_ADAPTIVE_ONLY,
+  thinking_mode: 'adaptive_or_enabled',
+  requires_adaptive: false,
 }
 
 const CAP_CODEX = {
@@ -257,7 +269,7 @@ export function seedDefaultPolicy() {
     display_name: 'Opus 4.7',
     family: 'opus',
     sort: 28,
-    capabilities: CAP_ADAPTIVE_ONLY,
+    capabilities: CAP_ADAPTIVE,
     betas: { pass_context_1m: false },
     params: {
       max_tokens_default: 32000,
@@ -271,7 +283,7 @@ export function seedDefaultPolicy() {
     display_name: 'Opus 4.8',
     family: 'opus',
     sort: 29,
-    capabilities: CAP_ADAPTIVE_ONLY,
+    capabilities: CAP_ADAPTIVE,
     betas: { pass_context_1m: false },
     params: {
       max_tokens_default: 32000,
@@ -285,7 +297,7 @@ export function seedDefaultPolicy() {
     display_name: 'Sonnet 5',
     family: 'sonnet',
     sort: 30,
-    capabilities: CAP_ADAPTIVE_ONLY,
+    capabilities: CAP_ADAPTIVE,
     betas: { pass_context_1m: true },
     params: {
       max_tokens_default: 64000,
@@ -302,7 +314,7 @@ export function seedDefaultPolicy() {
     display_name: 'Sonnet 5.5',
     family: 'sonnet',
     sort: 31,
-    capabilities: CAP_ADAPTIVE_ONLY,
+    capabilities: { ...CAP_ADAPTIVE_ONLY, supports_between_tools: true },
     betas: { pass_context_1m: true },
     params: {
       max_tokens_default: 128000,
@@ -318,7 +330,7 @@ export function seedDefaultPolicy() {
     display_name: 'Opus 5',
     family: 'opus',
     sort: 35,
-    capabilities: CAP_ADAPTIVE_ONLY,
+    capabilities: CAP_ADAPTIVE,
     betas: { pass_context_1m: false },
     params: {
       max_tokens_default: 32000,
@@ -377,6 +389,45 @@ export function seedDefaultPolicy() {
     aliases: [FABLE_51_LEGACY_ID],
   })
 
+  add(FABLE_52_ID, {
+    display_name: 'Fable 5.2',
+    family: 'fable',
+    sort: 42,
+    capabilities: CAP_ADAPTIVE_ONLY,
+    betas: { pass_context_1m: false },
+    params: {
+      max_tokens_default: 128000,
+      max_tokens_cap: 128000,
+      on_adaptive: 'passthrough',
+      on_enabled: 'passthrough',
+      default_effort: 'medium',
+    },
+    aliases: ['claude-fable-5.2'],
+  })
+
+  add(MYTHOS_52_ID, {
+    ...structuredClone(models[FABLE_52_ID]),
+    display_name: 'Mythos 5.2',
+    family: 'mythos',
+    sort: 43,
+    aliases: ['claude-mythos-5.2'],
+  })
+
+  add('auto', {
+    display_name: 'Auto',
+    family: 'auto',
+    sort: 1,
+    capabilities: CAP_ADAPTIVE_ONLY,
+    betas: { pass_context_1m: false },
+    params: {
+      max_tokens_default: 128000,
+      max_tokens_cap: 128000,
+      on_adaptive: 'passthrough',
+      on_enabled: 'passthrough',
+    },
+    aliases: [],
+  })
+
   return {
     version: 1,
     updated_at: new Date().toISOString(),
@@ -399,6 +450,8 @@ export function seedDefaultPolicy() {
       'claude-3-5-haiku': 'claude-haiku-4-5-20251001',
       'claude-3-5-haiku-latest': 'claude-haiku-4-5-20251001',
       fable: 'claude-fable-5',
+      'claude-fable-5.2': FABLE_52_ID,
+      'claude-mythos-5.2': MYTHOS_52_ID,
       [FABLE_51_LEGACY_ID]: FABLE_51_ID,
       [OPUS_55_LEGACY_ID]: OPUS_55_ID,
     },
@@ -449,7 +502,9 @@ export function normalizePolicy(raw) {
               ? 'opus'
               : id.includes('fable')
                 ? 'fable'
-                : 'sonnet',
+                : id.includes('mythos')
+                  ? 'mythos'
+                  : 'sonnet',
           capabilities: heuristicCapabilities(id),
           params: {},
         })
@@ -477,6 +532,16 @@ export function normalizePolicy(raw) {
   for (const [id, cfg] of Object.entries(models)) {
     if (cfg.params?.on_enabled === 'convert_to_adaptive' && id !== OPUS_55_ID) {
       cfg.params = { ...cfg.params, on_enabled: 'passthrough' }
+    }
+    // Older panel rows copied adaptive-only onto models that still accept
+    // disabled thinking. Stored true would keep rejecting forced tool_choice.
+    if (ADAPTIVE_OPTIONAL_IDS.has(id)) {
+      cfg.capabilities = {
+        ...cfg.capabilities,
+        thinking_mode: 'adaptive_or_enabled',
+        supports_adaptive: true,
+        requires_adaptive: false,
+      }
     }
     if (typeof cfg.betas?.pass_context_1m !== 'boolean') {
       const seeded = seed.models[id]?.betas?.pass_context_1m
@@ -520,6 +585,7 @@ export function familyOfModelId(id = '') {
   if (s.includes('haiku')) return 'haiku'
   if (s.includes('opus')) return 'opus'
   if (s.includes('fable')) return 'fable'
+  if (s.includes('mythos')) return 'mythos'
   if (s.includes('sonnet')) return 'sonnet'
   return 'other'
 }
@@ -530,8 +596,11 @@ function heuristicCapabilities(modelId = '') {
   if (/claude-haiku-5/.test(m)) return { ...CAP_HAIKU_55 }
   if (m.includes('haiku') || /claude-3[.-]/.test(m)) return { ...CAP_HAIKU }
   if (/claude-(sonnet|opus)-4-5/.test(m)) return { ...CAP_SONNET45 }
-  if (/claude-(opus|sonnet|fable|mythos)-5/.test(m) || /claude-opus-4-[78]/.test(m)) {
+  if (/claude-(?:opus|sonnet)-5(?:-5|\.5)(?![0-9])/.test(m) || /claude-(?:fable|mythos)-5/.test(m)) {
     return { ...CAP_ADAPTIVE_ONLY }
+  }
+  if (/claude-(?:opus|sonnet)-5/.test(m) || /claude-opus-4-[78]/.test(m)) {
+    return { ...CAP_ADAPTIVE }
   }
   if (/claude-(sonnet|opus)-4-6/.test(m)) return { ...CAP_46 }
   return { ...CAP_46 }
@@ -715,8 +784,42 @@ export function getCapabilities(modelId = '') {
   return getModelEntry(modelId).capabilities
 }
 
-export function getBetaPolicy(modelId = '') {
-  return getModelEntry(modelId).betas
+/**
+ * Preset capability boundary for one model. CRAG's official CLI table is not
+ * this matrix: the pre-clean stage hands the entry across, and CRAG applies it.
+ */
+export function modelDirectiveForCrag(modelId = '') {
+  const entry = getModelEntry(modelId)
+  const caps = entry.capabilities || {}
+  const params = entry.params || {}
+  const positive = (value) => {
+    const n = Number(value)
+    return Number.isSafeInteger(n) && n > 0 ? n : 0
+  }
+  const drop = Array.isArray(entry.betas?.drop)
+    ? entry.betas.drop.map((beta) => String(beta || '')).filter(Boolean)
+    : []
+  return {
+    id: entry.id || String(modelId || ''),
+    capabilities: {
+      thinking_mode: String(caps.thinking_mode || ''),
+      supports_adaptive: caps.supports_adaptive === true,
+      requires_adaptive: caps.requires_adaptive === true,
+      supports_effort: caps.supports_effort === true,
+      supports_context_management: caps.supports_context_management === true,
+      supports_1m: caps.supports_1m === true,
+      supports_interleaved: caps.supports_interleaved === true,
+    },
+    params: {
+      max_tokens_default: positive(params.max_tokens_default),
+      max_tokens_cap: positive(params.max_tokens_cap),
+      thinking_fallback_budget: positive(params.thinking_fallback_budget),
+      on_adaptive: String(params.on_adaptive || ''),
+      on_enabled: String(params.on_enabled || ''),
+      ...(params.default_effort ? { default_effort: String(params.default_effort) } : {}),
+    },
+    betas: { drop },
+  }
 }
 
 export function getContext1mWhitelist() {
@@ -752,14 +855,74 @@ export function getModelParams(modelId = '') {
 
 export const MIN_THINKING_BUDGET = 1024
 
-/** Anthropic rejects thinking.enabled.budget_tokens < 1024. Raise max_tokens with it. */
+function makeThinkingIncompatibleError(message, param = 'max_tokens') {
+  const error = new Error(message)
+  error.status = 400
+  error.code = 'thinking_incompatible'
+  error.body = {
+    type: 'error',
+    error: {
+      type: 'invalid_request_error',
+      code: 'thinking_incompatible',
+      ...(param ? { param } : {}),
+      message,
+      details: { retryable: false },
+    },
+  }
+  return error
+}
+
+/**
+ * Platform-generated manual thinking budgets must satisfy 1024 <= budget_tokens < max_tokens
+ * while preserving caller max_tokens. Rejects max_tokens <= 1024 with 400 thinking_incompatible.
+ */
+export function resolvePlatformThinkingBudget(body = {}, fallbackRaw = 4096) {
+  const fallback = Math.max(MIN_THINKING_BUDGET, Math.floor(Number(fallbackRaw) || 4096))
+  if (body?.max_tokens == null) return fallback
+  const rawMax = Number(body.max_tokens)
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return fallback
+  const maxTokens = Math.floor(rawMax)
+  if (maxTokens <= MIN_THINKING_BUDGET) {
+    throw makeThinkingIncompatibleError(
+      `thinking.budget_tokens must be at least ${MIN_THINKING_BUDGET} and less than max_tokens (got max_tokens=${body.max_tokens}); increase max_tokens above ${MIN_THINKING_BUDGET} or disable thinking.`,
+    )
+  }
+  return Math.min(fallback, Math.max(MIN_THINKING_BUDGET, Math.floor(maxTokens / 2)))
+}
+
+/**
+ * Whether an adaptive-thinking body can be repaired via normalizeThinkingForModel
+ * without violating 1024 <= budget_tokens < max_tokens.
+ */
+export function canRepairAdaptiveThinking(body = {}, modelOverride = null) {
+  if (!body || typeof body !== 'object') return true
+  if (!loaded) loadModelPolicy()
+  if (policy.defaults.normalize_thinking === false) return true
+  const thinking = body.thinking
+  if (!thinking || typeof thinking !== 'object') return true
+  if (String(thinking.type || '').toLowerCase() !== 'adaptive') return true
+  const explicitBudget = Number(thinking.budget_tokens)
+  if (Number.isFinite(explicitBudget) && explicitBudget > 0) return true
+  const entry = getModelEntry(body.model || modelOverride || '')
+  const params = entry.params || {}
+  const caps = entry.capabilities || {}
+  if (params.on_enabled === 'convert_to_adaptive') return true
+  const action = params.on_adaptive || (caps.supports_adaptive ? 'passthrough' : 'convert_to_enabled')
+  if (action !== 'convert_to_enabled') return true
+  if (body.max_tokens == null) return true
+  const rawMax = Number(body.max_tokens)
+  if (!Number.isFinite(rawMax) || rawMax <= 0) return true
+  return Math.floor(rawMax) > MIN_THINKING_BUDGET
+}
+
+/** Anthropic rejects thinking.enabled.budget_tokens < 1024. Preserve explicit caller budgets and max_tokens. */
 export function clampEnabledThinkingBudget(body = {}) {
   const thinking = body?.thinking
   if (!thinking || typeof thinking !== 'object') return body
   if (String(thinking.type || '').toLowerCase() !== 'enabled') return body
   const fallback = Number(getModelParams(body.model || '').thinking_fallback_budget) || 4096
   let budget = Number(thinking.budget_tokens)
-  if (!Number.isFinite(budget) || budget <= 0) budget = fallback
+  if (!Number.isFinite(budget) || budget <= 0) budget = resolvePlatformThinkingBudget(body, fallback)
   if (Number(thinking.budget_tokens) !== budget) {
     body.thinking = { ...thinking, type: 'enabled', budget_tokens: budget }
   }
@@ -774,10 +937,22 @@ function adaptiveOnlyThinking(thinking) {
   return { type: 'adaptive' }
 }
 
+export function hasForcedToolChoice(body) {
+  return ['tool', 'any'].includes(body?.tool_choice?.type)
+}
+
+export function requiredAdaptiveThinking(body) {
+  if (body.thinking != null && body.thinking.type !== 'disabled') return
+  if (hasForcedToolChoice(body) || getCapabilities(body.model).requires_adaptive !== true) return
+  return adaptiveOnlyThinking(body.thinking)
+}
+
 export function normalizeThinkingByPolicy(body = {}) {
   if (!loaded) loadModelPolicy()
   if (!body || typeof body !== 'object') return body
   if (policy.defaults.normalize_thinking === false) return body
+  const required = requiredAdaptiveThinking(body)
+  if (required) body.thinking = required
   const thinking = body.thinking
   if (!thinking || typeof thinking !== 'object') return body
 
@@ -800,17 +975,19 @@ export function normalizeThinkingByPolicy(body = {}) {
       return body
     }
     if (action === 'convert_to_enabled') {
+      const explicitBudget = Number(thinking.budget_tokens)
+      const fallback = params.thinking_fallback_budget || policy.defaults.thinking_fallback_budget || 4096
       const budget =
-        Number(thinking.budget_tokens) > 0
-          ? Number(thinking.budget_tokens)
-          : params.thinking_fallback_budget || policy.defaults.thinking_fallback_budget || 4096
+        Number.isFinite(explicitBudget) && explicitBudget > 0
+          ? explicitBudget
+          : resolvePlatformThinkingBudget(body, fallback)
       body.thinking = { type: 'enabled', budget_tokens: budget }
       return clampEnabledThinkingBudget(body)
     }
   }
 
   if (type === 'enabled') {
-    // OAuth (sub2api): keep thinking.enabled. convert_to_adaptive is ignored.
+    // OAuth: keep thinking.enabled. convert_to_adaptive is ignored.
     const action = params.on_enabled || 'passthrough'
     if (action === 'strip') {
       delete body.thinking
@@ -839,11 +1016,17 @@ export function isHaiku55Model(model = '') {
   return /^claude-haiku-5(?:-5|\.5)(?=-|$)/i.test(bare || '')
 }
 
+function haiku55EffortRequiresThinking(body) {
+  const topLevel = String(body.output_config?.effort ?? '')
+    .trim()
+    .toLowerCase()
+  return [topLevel, reasoningEffortOf(body)].some((effort) => effort === 'xhigh' || effort === 'max')
+}
+
 function applyHaiku55Thinking(body) {
   if (!body.thinking || typeof body.thinking !== 'object') return body
   const type = String(body.thinking.type || '').toLowerCase()
-  const effort = String(reasoningEffortOf(body) || '').toLowerCase()
-  const disabledBlocked = type === 'disabled' && (effort === 'xhigh' || effort === 'max')
+  const disabledBlocked = type === 'disabled' && haiku55EffortRequiresThinking(body)
   if (type === 'enabled' || body.thinking.budget_tokens != null || disabledBlocked) {
     body.thinking = adaptiveOnlyThinking(body.thinking)
   }
@@ -852,12 +1035,13 @@ function applyHaiku55Thinking(body) {
 
 /**
  * Opus 5.5 and Sonnet 5.5 reject forced tool choice and legacy thinking.
- * Keep the existing auto + strict compatibility policy; strict constrains
- * arguments, not whether the model calls a tool. Computer migration is Opus-only.
+ * Preserve tool choice and strictness; incompatible caller contracts are
+ * rejected at ingress. Computer migration is Opus-only.
  * The patched CLI forwards caller fields, so this has to happen before the hop.
  */
 export function applyModelRequestRules(body = {}) {
   if (!body || typeof body !== 'object') return body
+  validateBetweenToolsThinking(body)
   const canonical = resolvePolicyModelId(body.model)
   if (isHaiku55Model(body.model) || canonical === HAIKU_55_ID) {
     if (canonical === HAIKU_55_ID) body.model = canonical
@@ -878,22 +1062,6 @@ export function applyModelRequestRules(body = {}) {
       if (tool.type !== OPUS_55_COMPUTER_FROM) return tool
       return { ...tool, type: OPUS_55_COMPUTER_TO }
     })
-  }
-  const choice = body.tool_choice
-  const choiceType =
-    typeof choice === 'string'
-      ? choice.toLowerCase()
-      : choice && typeof choice === 'object'
-        ? String(choice.type || '').toLowerCase()
-        : ''
-  if (choiceType === 'any' || choiceType === 'tool' || choiceType === 'required') {
-    const name = choice && typeof choice === 'object' ? choice.name : ''
-    if (choiceType === 'tool' && name && Array.isArray(body.tools)) {
-      body.tools = body.tools.map((tool) =>
-        tool?.name === name && tool.input_schema ? { ...tool, strict: true } : tool,
-      )
-    }
-    body.tool_choice = { type: 'auto' }
   }
   return body
 }
@@ -965,7 +1133,9 @@ export function filterPublicModelIds(workerIds = []) {
     ),
   ]
 
-  if (mode === 'worker_only') return ids
+  if (mode === 'worker_only') {
+    return policy.models.auto?.enabled === false || ids.includes('auto') ? ids : [...ids, 'auto']
+  }
 
   // policy_only and legacy worker_intersect_policy: #/models is the catalog.
   return getPolicyCatalogIds({ enabledOnly: true })
@@ -978,9 +1148,15 @@ export function listPolicyModels() {
     .sort((a, b) => (a.sort ?? 100) - (b.sort ?? 100) || a.id.localeCompare(b.id))
 }
 
-export function syncWorkerModelsIntoPolicy(workerIds = []) {
+/**
+ * Merge upstream catalog ids. Existing entries keep every admin edit. A new id is
+ * public only under worker_only; other modes add it disabled for the admin to enable.
+ * `displayNameOf(id)` may supply a display name (models.dev) for new entries.
+ */
+export function syncWorkerModelsIntoPolicy(workerIds = [], { displayNameOf = null } = {}) {
   if (!loaded) loadModelPolicy()
-  let changed = false
+  const added = []
+  const enabled = policy.catalog_mode === 'worker_only'
   for (const workerId of workerIds || []) {
     const id = workerId === FABLE_51_LEGACY_ID ? FABLE_51_ID : workerId === OPUS_55_LEGACY_ID ? OPUS_55_ID : workerId
     if (!id || !isCatalogModelId(id)) continue
@@ -990,7 +1166,7 @@ export function syncWorkerModelsIntoPolicy(workerIds = []) {
     const caps = heuristicCapabilities(id)
     policy.models[id] = entry({
       id,
-      display_name: id,
+      display_name: displayNameOf?.(id) || id,
       family,
       capabilities: caps,
       betas: family === 'codex' ? { required: [], drop: [CONTEXT_1M], pass_context_1m: false } : undefined,
@@ -1007,17 +1183,18 @@ export function syncWorkerModelsIntoPolicy(workerIds = []) {
               on_enabled: 'passthrough',
             },
     })
+    policy.models[id].enabled = enabled
     // pass_context_1m left unset → inherit defaults.context_1m_whitelist
-    changed = true
+    added.push(id)
   }
-  if (changed) {
+  if (added.length) {
     policy.updated_at = new Date().toISOString()
     policy.source = 'worker_merge'
     try {
       new SettingsRepo().set(SETTINGS_KEY, policy)
     } catch {}
   }
-  return policy
+  return { policy, added }
 }
 
 /** Last-resort fill when the model has no policy default. Probe / short tests use this. */
@@ -1042,4 +1219,81 @@ export function applyMaxTokensCap(body = {}) {
   const mt = Number(body.max_tokens)
   if (Number.isFinite(mt) && mt > cap) body.max_tokens = cap
   return body
+}
+
+/** between_tools is a distinct mode; never repair it into adaptive thinking. */
+export function validateBetweenToolsThinking(body = {}, { code = 'thinking_incompatible' } = {}) {
+  if (body.thinking?.type !== 'between_tools') return
+  const invalid = (message) => {
+    const error = new Error(message)
+    error.status = 400
+    error.body = { type: 'error', error: { type: 'invalid_request_error', code, message } }
+    throw error
+  }
+  if (getModelEntry(body.model).capabilities.supports_between_tools !== true)
+    invalid('The selected model does not support between_tools thinking.')
+  if (Object.keys(body.thinking).some((key) => key !== 'type'))
+    invalid('between_tools thinking accepts only type; additional thinking fields are not supported.')
+  // A per-turn control can override effort, but the top-level field must also
+  // be legal when it is forwarded by a transport.
+  const efforts = [body.output_config?.effort, reasoningEffortOf(body)].map((effort) =>
+    String(effort || '').toLowerCase(),
+  )
+  if (efforts.some((effort) => ['xhigh', 'max'].includes(effort.trim())))
+    invalid('between_tools thinking does not support xhigh or max effort.')
+}
+
+function inlineToolDefinitionsOf(messages) {
+  if (!Array.isArray(messages)) return []
+  const defs = []
+  for (const message of messages) {
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) {
+      const def =
+        block?.type === 'tool_addition' && block.tool?.type === 'tool_definition' ? block.tool.definition : null
+      if (def && typeof def === 'object' && !Array.isArray(def) && typeof def.name === 'string' && def.name) {
+        defs.push(def)
+      }
+    }
+  }
+  return defs
+}
+
+/** Validate the caller contract before any model or persona rewrite. */
+export function validateToolChoice(body = {}) {
+  const choice = body.tool_choice
+  if (choice == null) return
+  const invalid = (message, code = 'invalid_tool_choice') => {
+    const error = new Error(message)
+    error.status = 400
+    error.body = { type: 'error', error: { type: 'invalid_request_error', code, message } }
+    throw error
+  }
+  if (!choice || typeof choice !== 'object' || !['auto', 'none', 'any', 'tool'].includes(choice.type))
+    invalid('tool_choice.type must be auto, none, any, or tool.')
+  const tools = Array.isArray(body.tools) ? body.tools : []
+  const inlineTools = inlineToolDefinitionsOf(body.messages)
+  if (choice.type !== 'none' && tools.length === 0 && inlineTools.length === 0)
+    invalid('tool_choice requires a non-empty tools list.')
+  if (
+    choice.type === 'tool' &&
+    (!choice.name ||
+      (!tools.some((tool) => tool?.name === choice.name) && !inlineTools.some((tool) => tool?.name === choice.name)))
+  )
+    invalid('tool_choice.name must identify a supplied tool.')
+  if (!hasForcedToolChoice(body)) return
+  const entry = getModelEntry(body.model)
+  if (entry.capabilities?.requires_adaptive === true)
+    invalid(
+      'This model requires adaptive thinking and does not support forced tool_choice. Choose a model that supports disabled thinking.',
+      'tool_choice_incompatible',
+    )
+  if (['enabled', 'adaptive'].includes(body.thinking?.type))
+    invalid('Forced tool_choice cannot be combined with enabled or adaptive thinking.', 'tool_choice_incompatible')
+  if (entry.id === HAIKU_55_ID || isHaiku55Model(body.model)) {
+    if (haiku55EffortRequiresThinking(body))
+      invalid('Forced tool_choice on Haiku 5.5 requires effort of high or lower.', 'tool_choice_incompatible')
+    if (body.thinking?.budget_tokens != null)
+      invalid('Forced tool_choice on Haiku 5.5 cannot include a thinking budget.', 'tool_choice_incompatible')
+  }
 }

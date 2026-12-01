@@ -34,7 +34,10 @@ import { HostColumn } from '@/features/overview/host-column'
 import { KpiCard } from '@/features/overview/kpi-card'
 import { OverviewSkeleton } from '@/features/overview/overview-skeleton'
 import { PoolQuota } from '@/features/overview/pool-quota'
-import { overviewDashboardQueryOptions } from '@/features/overview/queries'
+import {
+  dashboardQueryOptions,
+  usageQueryOptions,
+} from '@/features/overview/queries'
 import { TrafficOps } from '@/features/overview/traffic-ops'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
@@ -66,13 +69,14 @@ function AlertChip({
 }
 
 export function OverviewPage() {
-  const dash = useQuery(overviewDashboardQueryOptions())
+  const dash = useQuery(dashboardQueryOptions())
+  const usage = useQuery(usageQueryOptions())
   const since = opsSince('1h')
-  const stats = useQuery(logStatsQueryOptions(since, undefined, 'hour', true))
+  const stats = useQuery(logStatsQueryOptions(since))
   const d = dash.data || {}
   const vms: Vm[] = d.vms || []
   const summary = (d.summary || {}) as Record<string, unknown>
-  const totals = summary
+  const totals = (usage.data?.totals || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
   const running = vms.filter(vmRunning).length
   const withToken = vms.filter((v) => v.has_token).length
@@ -95,9 +99,7 @@ export function OverviewPage() {
   const errs = Number(gstat.errors || 0)
   const buckets = vmBuckets(vms)
   const score = healthScore(vms)
-  const statsWindow = stats.data?.window
-  const cacheHitRate = (statsWindow?.cache_hit_rate ??
-    summary.cache_hit_rate) as number | null | undefined
+  const cacheHitRate = summary.cache_hit_rate as number | null | undefined
   const cachePct =
     cacheHitRate != null
       ? cacheHitRate * 100
@@ -108,6 +110,7 @@ export function OverviewPage() {
         )
 
   // `currentOps()` 等价逻辑：优先 request-logs/stats 的 window，回落 dashboard.ops。
+  const statsWindow = stats.data?.window
   const ops: OpsWindow | undefined =
     statsWindow && (statsWindow.error || statsWindow.requests != null)
       ? statsWindow
@@ -194,6 +197,7 @@ export function OverviewPage() {
                   </small>
                 </>
               }
+              hint='分母：有凭证的账号'
               ringPct={
                 withToken ? (available / Math.max(withToken, 1)) * 100 : 0
               }
@@ -201,7 +205,7 @@ export function OverviewPage() {
             />
             <KpiCard
               icon={Server}
-              label='在线'
+              label='判定为运行的虚拟机'
               value={
                 <>
                   {running}
@@ -210,12 +214,14 @@ export function OverviewPage() {
                   </small>
                 </>
               }
+              hint='分母：全部虚拟机'
               ringPct={vms.length ? (running / vms.length) * 100 : 0}
               tone='good'
             />
             <KpiCard
               icon={Gauge}
-              label='5h 峰值'
+              label='5h 额度使用率'
+              hint='取账号最高值'
               value={
                 <>
                   {peak5.toFixed(0)}
@@ -228,9 +234,9 @@ export function OverviewPage() {
             />
             <KpiCard
               icon={Activity}
-              label={`请求 · 缓存 ${cachePct == null ? '—' : `${cachePct.toFixed(0)}%`}`}
+              label={`请求 · 缓存命中率 ${cachePct == null ? '—' : `${cachePct.toFixed(0)}%`}`}
               value={fmtNum(reqs)}
-              hint={`Tokens ${fmtNum(tokensIn)}/${fmtNum(tokensOut)}`}
+              hint={`输入 ${fmtNum(tokensIn)} / 输出 ${fmtNum(tokensOut)} Token`}
               ringPct={cachePct}
               tone='good'
             />

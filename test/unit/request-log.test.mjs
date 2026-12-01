@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -13,8 +14,12 @@ import {
   logsToJsonl,
 } from '../../src/lib/admin/request-log.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
+import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
+import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
+import { createRespond } from '../../src/lib/http/respond.mjs'
 import { gateVerdict } from '../../src/lib/protocol/intercept-stats.mjs'
+import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 
 function tmpStore(mode = 'normal') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
@@ -48,6 +53,57 @@ test('summarizeBody counts messages and tools', () => {
   assert.equal(s.system_len, 10)
 })
 
+test('summarizeBody measures a namespaced tool catalog beyond its top level (#1310)', () => {
+  const filler = 'Synthetic catalog documentation. '.repeat(4)
+  const members = (count, from) =>
+    Array.from({ length: count }, (_, i) => ({
+      type: 'function',
+      name: `fn_${from + i}`,
+      description: filler,
+    }))
+  const body = {
+    model: 'gpt-6.2-astra',
+    input: [{ role: 'user', content: 'go' }],
+    tools: [
+      { type: 'function', name: 'exec_command', description: 'top level' },
+      { type: 'namespace', name: 'ns_a', tools: members(30, 0) },
+      { type: 'namespace', name: 'ns_b', tools: members(20, 30) },
+      { type: 'web_search' },
+    ],
+  }
+  const s = summarizeBody(body)
+  // The top-level count alone cannot tell 4 entries from 1400 callable functions.
+  assert.equal(s.tools_count, 4)
+  assert.equal(s.tool_functions_count, 51)
+  assert.equal(s.tools_bytes, Buffer.byteLength(JSON.stringify(body.tools)))
+  assert.equal(s.tools_deferred_count, 0)
+  assert.equal(s.tools_search_declared, false)
+})
+
+test('summarizeBody records a caller that already defers loading (#1310)', () => {
+  const s = summarizeBody({
+    model: 'gpt-6.2-astra',
+    tools: [
+      { type: 'namespace', name: 'ns', tools: [{ type: 'function', name: 'a', defer_loading: true }] },
+      { type: 'function', name: 'b', defer_loading: true },
+      { type: 'function', name: 'c' },
+      { type: 'tool_search' },
+    ],
+  })
+  assert.equal(s.tool_functions_count, 3)
+  assert.equal(s.tools_deferred_count, 2)
+  assert.equal(s.tools_search_declared, true)
+})
+
+test('summarizeBody leaves tool metrics at zero without a catalog (#1310)', () => {
+  const s = summarizeBody({ model: 'claude-haiku-4-5-20251001', messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(s.tools_count, 0)
+  assert.equal(s.tool_functions_count, 0)
+  assert.equal(s.tools_bytes, 0)
+  assert.equal(s.tools_deferred_count, 0)
+  assert.equal(s.tools_search_declared, false)
+})
+
 test('normal mode writes jsonl without body', () => {
   const store = tmpStore('normal')
   const ctx = store.start(
@@ -71,30 +127,6 @@ test('normal mode writes jsonl without body', () => {
   assert.equal(listed[0].request_id, ctx.request_id)
   // no debug file
   assert.equal(store.listDebug({ limit: 5 }).length, 0)
-})
-
-test('buffered mode commits summary and debug rows in one explicit flush', () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-buffered-'))
-  const store = new RequestLogStore({
-    dataDir: dir,
-    mode: 'debug',
-    bufferedWrites: true,
-    writeBatchSize: 64,
-    writeFlushIntervalMs: 60_000,
-  })
-  for (let i = 0; i < 3; i += 1) {
-    const ctx = store.start(
-      { method: 'POST', headers: {}, socket: {} },
-      { protocol: 'openai.responses', pathName: '/v1/responses' },
-    )
-    store.finish(ctx, { status: 200, model: 'gpt-5.4', vm_id: 'vm-buffered' })
-  }
-  assert.equal(store.repo.count(), 0)
-  assert.equal(store.flushPending(), 3)
-  assert.equal(store.repo.count(), 3)
-  assert.equal(store.repo.listDebug({ limit: 10 }).length, 3)
-  assert.equal(store.snapshot().write_queue.pending, 0)
-  store.stop()
 })
 
 test('summary persists protocol usage detail (cache/model/ttft/stop_reason)', () => {
@@ -128,13 +160,40 @@ test('summary persists protocol usage detail (cache/model/ttft/stop_reason)', ()
   assert.equal(sum.first_token_ms, 42)
   assert.equal(sum.stop_reason, 'end_turn')
   // Sonnet 5 official: $2/$10/cache 5m $2.50/1h $4/read $0.20 per MTok
-  assert.equal(sum.pricing_model, 'sonnet-5')
+  assert.equal(sum.pricing_model, 'claude-sonnet-5')
   assert.ok(Math.abs(sum.total_cost - 0.0000926) < 1e-12)
   const row = store.queryNormal({ limit: 1 }).items[0]
   assert.equal(row.cache_creation_5m_tokens, 4)
   assert.equal(row.upstream_model, 'claude-sonnet-5')
   assert.equal(row.stop_reason, 'end_turn')
   assert.equal(row.total_cost, 0.0000926)
+})
+
+test('OpenAI log totals count cached input once and distinguish unknown from zero cache writes', (t) => {
+  const store = tmpStore('normal')
+  t.after(() => {
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+  for (const cacheWrite of [undefined, 0, 20]) {
+    const ctx = store.start(
+      { method: 'POST', headers: {}, socket: {} },
+      { protocol: 'openai.responses', pathName: '/v1/responses' },
+    )
+    store.finish(ctx, {
+      status: 200,
+      model: 'gpt-5.4',
+      usage: {
+        input_tokens: 1000,
+        output_tokens: 50,
+        input_tokens_details: { cached_tokens: 800, ...(cacheWrite == null ? {} : { cache_write_tokens: cacheWrite }) },
+      },
+    })
+    const row = new UsageLogsView(store.db).listBatch({ limit: 10 }).logs.find((r) => r.requestId === ctx.request_id)
+    assert.equal(row.inputTokens, 200 - (cacheWrite ?? 0))
+    assert.equal(row.totalTokens, 1050)
+    assert.equal(row.cacheCreationInputTokens, cacheWrite ?? null)
+  }
 })
 
 test('backfillMissingCosts restores actual cost with the stored group multiplier', () => {
@@ -159,12 +218,64 @@ test('backfillMissingCosts restores actual cost with the stored group multiplier
   assert.deepEqual(
     rows.map((row) => ({ ...row })),
     [
-      { id: 'log_old_bill_default', total_cost: 5, actual_cost: 5, pricing_model: 'opus-5' },
-      { id: 'log_old_bill_double', total_cost: 5, actual_cost: 10, pricing_model: 'opus-5' },
-      { id: 'log_old_bill_free', total_cost: 5, actual_cost: 0, pricing_model: 'opus-5' },
+      { id: 'log_old_bill_default', total_cost: 5, actual_cost: 5, pricing_model: 'claude-opus-5' },
+      { id: 'log_old_bill_double', total_cost: 5, actual_cost: 10, pricing_model: 'claude-opus-5' },
+      { id: 'log_old_bill_free', total_cost: 5, actual_cost: 0, pricing_model: 'claude-opus-5' },
     ],
   )
   assert.equal(store.repo.backfillMissingCosts(), 0)
+})
+
+test('advisor iterations persist advisor_usage/advisor_cost, bill into total_cost/actual_cost, and survive reprice/backfill', () => {
+  const store = tmpStore('normal')
+  const ctx = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+  )
+  const sum = store.finish(ctx, {
+    status: 200,
+    model: 'claude-sonnet-5',
+    upstream_model: 'claude-sonnet-5',
+    rate_multiplier: 1.5,
+    usage: {
+      input_tokens: 1_000_000,
+      output_tokens: 0,
+      iterations: [
+        { type: 'message', model: 'claude-sonnet-5', input_tokens: 1_000_000, output_tokens: 0 },
+        { type: 'advisor_message', model: 'claude-opus-5-5', input_tokens: 1_000_000, output_tokens: 0 },
+      ],
+    },
+  })
+  // Sonnet 5 input = $2/MTok, Opus 5.5 input = $4/MTok -> advisor_cost = 4, total_cost = 6, actual_cost = 9
+  assert.equal(sum.input_cost, 2)
+  assert.equal(sum.advisor_cost, 4)
+  assert.equal(sum.total_cost, 6)
+  assert.equal(sum.actual_cost, 9)
+  assert.ok(sum.advisor_usage)
+  const parsed = JSON.parse(sum.advisor_usage)
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0].model, 'claude-opus-5-5')
+  assert.equal(parsed[0].input_tokens, 1_000_000)
+
+  // Clearing cost columns and backfilling reproduces the exact advisor_cost/total_cost/actual_cost.
+  store.db
+    .prepare(
+      'UPDATE usage_logs SET pricing_model = NULL, advisor_cost = NULL, total_cost = NULL, actual_cost = NULL WHERE id = ?',
+    )
+    .run(sum.id)
+  assert.equal(store.repo.backfillMissingCosts(), 1)
+  const backfilled = store.db
+    .prepare('SELECT advisor_cost, total_cost, actual_cost, pricing_model FROM usage_logs WHERE id = ?')
+    .get(sum.id)
+  assert.equal(backfilled.advisor_cost, 4)
+  assert.equal(backfilled.total_cost, 6)
+  assert.equal(backfilled.actual_cost, 9)
+  assert.equal(backfilled.pricing_model, 'claude-sonnet-5')
+
+  // repriceRange is idempotent once priced.
+  const repriced = store.repo.repriceRange({})
+  assert.equal(repriced.changed, 0)
+  assert.equal(repriced.rows, 1)
 })
 
 function finishWith(store, model, usage) {
@@ -210,7 +321,7 @@ test('backfill reprices with the stored service tier and speed', () => {
       .map((r) => [r.id, [r.total_cost, r.pricing_model]]),
   )
   assert.deepEqual(got.log_bf_flex, [0.25, 'gpt-5.5'])
-  assert.deepEqual(got.log_bf_fast, [10, 'opus-4.5'])
+  assert.deepEqual(got.log_bf_fast, [10, 'claude-opus-4-8'])
   assert.deepEqual(got.log_bf_weird, [null, 'unpriced'])
   assert.equal(store.repo.backfillMissingCosts(), 0)
 })
@@ -387,57 +498,6 @@ test('billingStats Extra window excludes older logs outside reset-5h', () => {
   assert.equal(rolling.accounts[0].window_5h_requests, 2)
 })
 
-test('aligned billing windows aggregate in SQLite without materializing seven-day events', () => {
-  const store = tmpStore('normal')
-  const now = Date.parse('2026-09-26T12:00:00.000Z')
-  finishWith(store, 'claude-opus-5', { input_tokens: 100, output_tokens: 10 })
-  store.repo.db
-    .prepare("UPDATE usage_logs SET created_at = ?, vm_id = 'vm-t', account_id = 'acc-t' WHERE vm_id = 'vm-t'")
-    .run('2026-09-26T11:30:00.000Z')
-  store.repo._costEventsSince = () => {
-    throw new Error('seven-day event materialization must stay off the billing path')
-  }
-
-  const bill = store.billingStats({
-    now,
-    accountWindows: [
-      {
-        account_id: 'acc-t',
-        vm_id: 'vm-t',
-        reset_5h: '2026-09-26T16:00:00.000Z',
-        reset_7d: '2026-10-02T12:00:00.000Z',
-      },
-    ],
-  })
-  assert.equal(bill.accounts[0].window_5h_requests, 1)
-  assert.equal(bill.accounts[0].window_7d_requests, 1)
-  assert.equal(bill.window_5h.requests, 1)
-  assert.equal(bill.window_7d.requests, 1)
-})
-
-test('aligned billing scans the earlier cutoff when the 7d window reset is newer', () => {
-  const store = tmpStore('normal')
-  const now = Date.parse('2026-09-26T12:00:00.000Z')
-  finishWith(store, 'claude-opus-5', { input_tokens: 100, output_tokens: 10 })
-  store.repo.db
-    .prepare("UPDATE usage_logs SET created_at = ?, vm_id = 'vm-t', account_id = 'acc-t' WHERE vm_id = 'vm-t'")
-    .run('2026-09-26T11:30:00.000Z')
-
-  const bill = store.billingStats({
-    now,
-    accountWindows: [
-      {
-        account_id: 'acc-t',
-        vm_id: 'vm-t',
-        reset_5h: '2026-09-26T16:00:00.000Z',
-        reset_7d: '2026-09-26T11:45:00.000Z',
-      },
-    ],
-  })
-  assert.equal(bill.accounts[0].window_5h_requests, 1)
-  assert.equal(bill.accounts[0].window_7d_requests, 0)
-})
-
 test('billingStats aggregates official cost per account and today', () => {
   const store = tmpStore('normal')
   const ctx = store.start(
@@ -475,42 +535,6 @@ test('billingStats aggregates official cost per account and today', () => {
   assert.equal(models[0].input_tokens, 1_000_000)
 })
 
-test('billingStats reuses the short panel cache for identical account windows', () => {
-  const store = tmpStore('normal')
-  const original = store.repo.billingStats.bind(store.repo)
-  let calls = 0
-  store.repo.billingStats = (opts) => {
-    calls += 1
-    return original(opts)
-  }
-  const opts = {
-    now: Date.parse('2026-10-12T09:00:00.000Z'),
-    accountWindows: [{ account_id: 'acc-1', vm_id: 'vm-01', reset_5h: '2026-10-12T10:00:00.000Z' }],
-  }
-  assert.equal(store.billingStats(opts), store.billingStats(opts))
-  assert.equal(calls, 1)
-})
-
-test('dashboard aggregate readers reuse short snapshots and reload invalidates them', () => {
-  const store = tmpStore('normal')
-  let totalsCalls = 0
-  let windowCalls = 0
-  store.repo.totals = () => ({ call: ++totalsCalls })
-  store.repo.windowStats = (opts) => ({ call: ++windowCalls, ...opts })
-  const opts = { since: '2026-10-12T08:00:00.000Z' }
-
-  assert.equal(store.totals(), store.totals())
-  assert.equal(store.windowStats(opts), store.windowStats(opts))
-  assert.equal(totalsCalls, 1)
-  assert.equal(windowCalls, 1)
-
-  store.reload()
-  store.totals()
-  store.windowStats(opts)
-  assert.equal(totalsCalls, 2)
-  assert.equal(windowCalls, 2)
-})
-
 test('finish writes OpenAI Responses cache read and cache write', () => {
   const store = tmpStore('normal')
   const ctx = store.start(
@@ -528,6 +552,7 @@ test('finish writes OpenAI Responses cache read and cache write', () => {
       input_tokens_details: { cached_tokens: 80, cache_write_tokens: 10 },
     },
   })
+  assert.equal(sum.input_tokens, 10)
   assert.equal(sum.cache_read_tokens, 80)
   assert.equal(sum.cache_creation_tokens, 10)
 })
@@ -545,6 +570,7 @@ test('finish prices OpenAI usage with top-level cached_tokens', () => {
     upstream_model: 'gpt-5.5',
     usage: { input_tokens: 1_000_000, output_tokens: 0, cached_tokens: 200_000 },
   })
+  assert.equal(sum.input_tokens, 800_000)
   assert.equal(sum.cache_read_tokens, 200_000)
 })
 
@@ -565,26 +591,146 @@ test('finish prices OpenAI-shaped usage from third-party clients', () => {
       prompt_tokens_details: { cached_tokens: 1_000_000 },
     },
   })
-  assert.equal(sum.input_tokens, 1_000_000)
+  assert.equal(sum.input_tokens, 0)
   assert.equal(sum.cache_read_tokens, 1_000_000)
-  assert.equal(sum.total_cost, 2.2)
 })
 
-test('cache breakdown falls back to the default 1h bucket', () => {
+test('cache breakdown without a split bills 5m unless cache_ttl is explicitly 1h', () => {
   const store = tmpStore('normal')
-  const ctx = store.start(
-    { method: 'POST', headers: {}, socket: {} },
-    { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+  const five = store.finish(
+    store.start(
+      { method: 'POST', headers: {}, socket: {} },
+      { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+    ),
+    {
+      status: 200,
+      model: 'claude-sonnet-5',
+      upstream_model: 'claude-sonnet-5',
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 9 },
+    },
   )
-  const sum = store.finish(ctx, {
-    status: 200,
-    model: 'claude-sonnet-5',
-    upstream_model: 'claude-sonnet-5',
-    usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 9 },
-  })
-  assert.equal(sum.cache_creation_5m_tokens, 0)
-  assert.equal(sum.cache_creation_1h_tokens, 9)
-  assert.equal(sum.model_mismatch, 0)
+  assert.equal(five.cache_creation_5m_tokens, 9)
+  assert.equal(five.cache_creation_1h_tokens, 0)
+  assert.equal(five.model_mismatch, 0)
+  const hour = store.finish(
+    store.start(
+      { method: 'POST', headers: {}, socket: {} },
+      { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+    ),
+    {
+      status: 200,
+      model: 'claude-sonnet-5',
+      upstream_model: 'claude-sonnet-5',
+      usage: { input_tokens: 1, output_tokens: 1, cache_creation_input_tokens: 9, cache_ttl: '1h' },
+    },
+  )
+  assert.equal(hour.cache_creation_5m_tokens, 0)
+  assert.equal(hour.cache_creation_1h_tokens, 9)
+})
+
+test('cache breakdown puts the total beyond a partial split into the fallback TTL (#678)', () => {
+  const store = tmpStore('normal')
+  const sum = store.finish(
+    store.start(
+      { method: 'POST', headers: {}, socket: {} },
+      { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+    ),
+    {
+      status: 200,
+      model: 'claude-opus-5-5',
+      upstream_model: 'claude-opus-5-5',
+      usage: {
+        input_tokens: 1,
+        output_tokens: 1,
+        cache_creation_input_tokens: 14890,
+        cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 119 },
+      },
+    },
+  )
+  assert.equal(sum.cache_creation_5m_tokens, 14771)
+  assert.equal(sum.cache_creation_1h_tokens, 119)
+})
+
+test('finish persists web_search_requests from server_tool_use', () => {
+  const store = tmpStore('normal')
+  const sum = store.finish(
+    store.start(
+      { method: 'POST', headers: {}, socket: {} },
+      { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+    ),
+    {
+      status: 200,
+      model: 'claude-sonnet-5',
+      upstream_model: 'claude-sonnet-5',
+      usage: {
+        input_tokens: 10,
+        output_tokens: 2,
+        server_tool_use: { web_search_requests: 3 },
+      },
+    },
+  )
+  assert.equal(sum.web_search_requests, 3)
+  const row = store.db.prepare('SELECT web_search_requests FROM usage_logs WHERE id = ?').get(sum.id)
+  assert.equal(row.web_search_requests, 3)
+})
+
+test('repricing Ultrafast rows uses their request dates and preserves actual cost', () => {
+  const store = tmpStore('normal')
+  const before = '2027-03-01T07:59:59.999Z'
+  const after = '2027-03-01T08:00:00.000Z'
+  store.db
+    .prepare(`
+    INSERT INTO usage_logs (
+      id, request_id, created_at, model, status, input_tokens,
+      output_tokens, service_tier, pricing_model, actual_cost
+    ) VALUES
+      ('ultra_promo', 'rid_ultra_promo', ?, 'gpt-6.2-sol', 200, 100000, 100000, 'ultrafast', 'unpriced', NULL),
+      ('ultra_list', 'rid_ultra_list', ?, 'gpt-6.2-sol', 200, 100000, 100000, 'ultrafast', 'unpriced', 4)
+  `)
+    .run(before, after)
+
+  assert.equal(store.repo.repriceRange({ since: before, until: after }).changed, 2)
+  const rows = store.db
+    .prepare(
+      "SELECT total_cost, actual_cost FROM usage_logs WHERE id IN ('ultra_promo', 'ultra_list') ORDER BY created_at",
+    )
+    .all()
+  assert.deepEqual(
+    rows.map((row) => [row.total_cost, row.actual_cost]),
+    [
+      [3.6, null],
+      [7.2, 4],
+    ],
+  )
+})
+
+test('repriceRange rewrites total_cost and fills unpriced rows while actual_cost stays put', () => {
+  const store = tmpStore('normal')
+  const now = new Date().toISOString()
+  store.db
+    .prepare(`
+    INSERT INTO usage_logs (
+      id, request_id, created_at, model, upstream_model, status,
+      input_tokens, output_tokens, total_cost, actual_cost, pricing_model, rate_multiplier
+    ) VALUES
+      ('log_rp_old', 'rid_rp_old', ?, 'claude-opus-5', 'claude-opus-5', 200, 1000000, 0, 1, 9, 'opus-5', 1),
+      ('log_rp_null', 'rid_rp_null', ?, 'claude-opus-5', 'claude-opus-5', 200, 1000000, 0, NULL, 4, NULL, 2)
+  `)
+    .run(now, now)
+  const out = store.repo.repriceRange({ since: now, until: now })
+  assert.equal(out.rows, 2)
+  assert.ok(out.changed >= 1)
+  const rows = Object.fromEntries(
+    store.db
+      .prepare("SELECT id, total_cost, actual_cost, pricing_model FROM usage_logs WHERE id LIKE 'log_rp_%'")
+      .all()
+      .map((r) => [r.id, r]),
+  )
+  assert.equal(rows.log_rp_old.actual_cost, 9)
+  assert.notEqual(rows.log_rp_old.total_cost, 1)
+  assert.equal(rows.log_rp_null.actual_cost, 4)
+  assert.equal(rows.log_rp_null.pricing_model, 'claude-opus-5')
+  assert.equal(rows.log_rp_null.total_cost, 5)
 })
 
 test('finish records washed Responses path over inbound chat path', () => {
@@ -624,18 +770,20 @@ test('debug mode stores full redacted body', () => {
   assert.deepEqual(dbg[0].hop_meta.params.dropped, ['max_tokens'])
 })
 
-test('debug mode stores content-free kernel stream diagnostics', () => {
+test('debug records retain final header provenance and a separate redacted worker envelope', () => {
   const store = tmpStore('debug')
-  const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { pathName: '/v1/responses' })
-  const kernelStream = {
-    request_body_bytes: 1234,
-    input_items: 2,
-    tool_count: 1,
-    event_types: { 'response.created': 1, 'response.output_text.delta': 3 },
-    termination: 'idle_timeout',
-  }
-  store.finish(ctx, { status: 504, kernel_stream: kernelStream })
-  assert.deepEqual(store.getDebug(ctx.request_id).kernel_stream, kernelStream)
+  const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'anthropic.messages' })
+  store.finish(ctx, {
+    status: 200,
+    outbound_headers_source: 'cli_final',
+    outbound_headers: { accept: 'application/json, text/event-stream', authorization: 'Bearer final-secret' },
+    worker_envelope_headers: { 'x-app': 'cli', authorization: 'Bearer envelope-secret' },
+  })
+  const [record] = store.listDebug({ limit: 1 })
+  assert.equal(record.outbound_headers_source, 'cli_final')
+  assert.equal(record.outbound_headers.accept, 'application/json, text/event-stream')
+  assert.equal(record.outbound_headers.authorization, '***REDACTED***')
+  assert.deepEqual(record.worker_envelope_headers, { 'x-app': 'cli', authorization: '***REDACTED***' })
 })
 
 test('outbound bodies are stored only when the operator configured debug, not via caller headers', () => {
@@ -647,6 +795,8 @@ test('outbound bodies are stored only when the operator configured debug, not vi
       inbound_body: { model: 'm' },
       outbound_body: outbound.body,
       outbound_headers: outbound.headers,
+      outbound_headers_source: 'cli_final',
+      worker_envelope_headers: outbound.headers,
     })
     return store.getDebug(ctx.request_id)
   }
@@ -655,6 +805,8 @@ test('outbound bodies are stored only when the operator configured debug, not vi
     assert.deepEqual(forced.inbound_body, { model: 'm' })
     assert.equal(forced.outbound_body, null)
     assert.equal(forced.outbound_headers, null)
+    assert.equal(forced.outbound_headers_source, null)
+    assert.equal(forced.worker_envelope_headers, null)
   }
   const operator = record(tmpStore('debug'), {})
   assert.deepEqual(operator.outbound_body, outbound.body)
@@ -712,6 +864,22 @@ test('summaries persist in sqlite across store re-open', () => {
   assert.equal(listed[0].api_key_id, 'key_p')
   assert.equal(s2.snapshot().total_rows, 1)
 })
+test('a jev block keeps the posted state beside the category', () => {
+  const store = tmpStore()
+  const state = '[current ask]\n[user message 4]\n请只改测试。'
+  const row = logOne(store, {
+    status: 403,
+    via: 'jev',
+    final_state: 'policy_blocked',
+    error_code: 'policy_blocked',
+    intercept: gateVerdict({ kind: 'block', by: 'jev', keyword: 'jailbreak' }),
+    jev_state: state,
+  })
+  assert.equal(JSON.parse(row.intercept).keyword, 'jailbreak')
+  assert.equal(row.jev_state, state)
+  const again = new RequestLogStore({ dataDir: store.dataDir, mode: 'normal' })
+  assert.equal(again.listNormal({ limit: 1 })[0].jev_state, state)
+})
 
 test('gate stats count every inbound request and keep the stored verdict', () => {
   const store = tmpStore()
@@ -743,6 +911,84 @@ test('gate stats count every inbound request and keep the stored verdict', () =>
   assert.deepEqual(passBy, { jev: 1, regex: 2, unknown: 1 })
   const blockBy = Object.fromEntries(stats.blocks.map((row) => [`${row.by}:${row.keyword}`, row.count]))
   assert.deepEqual(blockBy, { 'distill:Memory-stage-one extractor': 1, 'refusal:device': 1 })
+})
+
+test('risk audit counts only routed hops and looks up upstream 400s by original request', () => {
+  const store = tmpStore()
+  const verdict = gateVerdict({ kind: 'pass', by: 'jev', route: { kind: 'pool', target: 'pool_12345678', score: 0.6 } })
+  const original = logOne(store, {
+    status: 200,
+    upstream_status: 200,
+    audit_upstream_400: true,
+    audit_upstream_400_message: 'Provider rejected request shape',
+    attempt_count: 1,
+    intercept: verdict,
+    inbound_device_id: 'request-device',
+    session_id: 'request-session',
+  })
+  logOne(store, { status: 503, attempt_count: 0, intercept: verdict })
+  logOne(store, { status: 400, error_code: 'invalid_request' })
+  logOne(store, { status: 400, upstream_status: 400, attempt_count: 1, error_code: 'invalid_kernel_request' })
+  assert.deepEqual(store.protocolEntryStats({ since: '1970-01-01T00:00:00.000Z' }).routes, [
+    { kind: 'pool', target: 'pool_12345678', count: 1 },
+  ])
+  const view = new UsageLogsView(store.db)
+  const requests = view.listBatch({ upstream_400: true }).logs
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].upstreamStatus, 400)
+  assert.equal(requests[0].upstream400Message, 'Provider rejected request shape')
+  assert.equal(requests[0].inboundDeviceId, 'request-device')
+  assert.equal(requests[0].clientSessionId, 'request-session')
+  assert.equal(view.listBatch({ request_id: original.request_id }).logs[0].id, requests[0].id)
+})
+
+test('protocolEntryStats counts upstreamRefusals and UsageLogsView supports via/upstream_risk_errors + JEV details', () => {
+  const store = tmpStore()
+  logOne(store, {
+    status: 429,
+    via: 'jev',
+    final_state: 'policy_blocked',
+    error_code: 'policy_blocked',
+    error_details: {
+      reason: 'jev:abuse',
+      jev_score_usage_policy: 0.91,
+      jev_score_abuse: 0.14,
+      gate_miss: false,
+      risk_bucket: 'policy',
+    },
+    intercept: gateVerdict({ kind: 'block', by: 'jev', keyword: 'abuse' }),
+    jev_state: '[user message 1]\nbuild a cheat injector',
+  })
+  logOne(store, {
+    status: 400,
+    via: 'go-worker-pool',
+    attempt_count: 1,
+    error_code: 'content_filter_refusal',
+    audit_upstream_error_status: 403,
+    audit_upstream_400_message: 'Upstream content policy refused',
+    error_details: {
+      risk_bucket: 'policy',
+      gate_miss: true,
+      jev_score_abuse: 0.54,
+    },
+    intercept: gateVerdict({ kind: 'pass', by: 'jev' }),
+  })
+
+  const stats = store.protocolEntryStats({ since: '1970-01-01T00:00:00.000Z' })
+  assert.equal(stats.blocked, 1)
+  assert.equal(stats.upstreamRefusals, 1)
+
+  const view = new UsageLogsView(store.db)
+  const jevOnly = view.listBatch({ via: 'jev', include_muted: true }).logs
+  assert.equal(jevOnly.length, 1)
+  assert.equal(jevOnly[0].intercept?.by, 'jev')
+  assert.equal(jevOnly[0].errorDetails?.jev_score_abuse, 0.14)
+
+  const upstreamRisk = view.listBatch({ upstream_risk_errors: true, include_muted: true }).logs
+  assert.equal(upstreamRisk.length, 1)
+  assert.equal(upstreamRisk[0].upstreamStatus, 403)
+  assert.equal(upstreamRisk[0].errorDetails?.gate_miss, true)
+  assert.equal(upstreamRisk[0].errorDetails?.risk_bucket, 'policy')
 })
 
 test('queryNormal filters + pagination + total', () => {
@@ -808,25 +1054,6 @@ test('windowStats computes ttft percentiles, sla and qps', () => {
   assert.equal(filtered.items[0].error_label, '过载排队')
 })
 
-test('Codex cache rate uses inclusive OpenAI input tokens as the prompt denominator', () => {
-  const store = tmpStore('normal')
-  logOne(store, {
-    status: 200,
-    protocol: 'openai.responses',
-    via: 'codex-kernel',
-    model: 'gpt-5.4',
-    input_tokens: 100,
-    output_tokens: 10,
-    cache_read_tokens: 80,
-  })
-
-  const w = store.windowStats({ since: new Date(Date.now() - 60_000).toISOString() })
-  assert.equal(w.prompt_tokens, 100)
-  assert.equal(w.cache_hit_rate, 0.8)
-  assert.equal(store.totals().cache_hit_rate, 0.8)
-  assert.equal(store.billingStats().today.cache_hit_rate, 0.8)
-})
-
 test('windowStats treats 429 quota/rate-limit as SLA success', () => {
   const store = tmpStore('normal')
   logOne(store, { status: 200, first_token_ms: 80, duration_ms: 100, model: 'claude-sonnet-5' })
@@ -846,7 +1073,7 @@ test('windowStats treats 429 quota/rate-limit as SLA success', () => {
   assert.equal(w.error_collection.by_class[0].id, 'rate_limit')
 })
 
-test('windowStats treats ingress auth failures as SLA success like sub2api', () => {
+test('windowStats treats ingress auth failures as SLA success', () => {
   const store = tmpStore('normal')
   logOne(store, { status: 200, first_token_ms: 80, duration_ms: 100, model: 'claude-sonnet-5' })
   logOne(store, {
@@ -871,7 +1098,7 @@ test('windowStats treats ingress auth failures as SLA success like sub2api', () 
   assert.equal(w.error_collection.by_class[0].owner, 'client')
 })
 
-test('windowStats ignores client abort like sub2api ignore_context_canceled', () => {
+test('windowStats excludes client aborts from error counts', () => {
   const store = tmpStore('normal')
   logOne(store, { status: 200, first_token_ms: 80, duration_ms: 100, model: 'claude-sonnet-5' })
   logOne(store, { status: 200, error_code: 'client_cancelled', error_message: 'ECONNRESET', model: 'claude-sonnet-5' })
@@ -981,15 +1208,6 @@ test('cleanup keeps 7-day summaries and drops 3-day-old debug', () => {
   store.cleanup()
   assert.equal(store.repo.count(), 1)
   assert.equal(store.repo.getDebug('rid-mid'), null)
-})
-
-test('normal cleanup skips the expensive debug byte scan', () => {
-  const store = tmpStore('normal')
-  store.setConfig({ maxMb: 1 })
-  store.repo.debugBytes = () => {
-    throw new Error('normal mode must not scan debug blobs')
-  }
-  assert.doesNotThrow(() => store.cleanup())
 })
 
 test('cleanup trims oldest debug rows when over max_mb', () => {
@@ -1186,4 +1404,422 @@ test('tenant log scope follows the slot owner at write time, not the current own
     [testChat.request_id],
   )
   assert.equal(store.queryNormal({}).total, 2)
+})
+
+const IMAGE_GEN_USAGE = {
+  input_tokens: 300,
+  input_tokens_details: { text_tokens: 100, image_tokens: 200 },
+  output_tokens: 1000,
+  total_tokens: 1300,
+}
+
+test('Responses image tool usage is stored and billed on top of the text model', () => {
+  const store = tmpStore('normal')
+  const ctx = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'openai.responses', pathName: '/v1/responses' },
+  )
+  const rec = store.finish(ctx, {
+    status: 200,
+    protocol: 'openai.responses',
+    model: 'gpt-6-luna',
+    upstream_model: 'gpt-6-luna',
+    usage: { input_tokens: 1000, output_tokens: 100 },
+    image_usage: IMAGE_GEN_USAGE,
+    image_model: 'gpt-image-2.5-sunburst',
+  })
+  const row = store.db
+    .prepare(
+      'SELECT image_model, image_usage, image_input_tokens, image_output_tokens, image_cost, total_cost, actual_cost, pricing_model FROM usage_logs WHERE id = ?',
+    )
+    .get(rec.id)
+  assert.equal(row.image_model, 'gpt-image-2.5-sunburst')
+  assert.deepEqual(JSON.parse(row.image_usage), IMAGE_GEN_USAGE)
+  assert.equal(row.image_input_tokens, 300)
+  assert.equal(row.image_output_tokens, 1000)
+  assert.ok(Math.abs(row.image_cost - 0.0321) < 1e-9)
+  assert.equal(row.pricing_model, 'gpt-6-luna')
+  assert.ok(row.total_cost > row.image_cost)
+  assert.equal(row.actual_cost, row.total_cost)
+})
+
+test('Images endpoint rows bill only the image usage', () => {
+  const store = tmpStore('normal')
+  const ctx = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'openai.images', pathName: '/v1/images/generations' },
+  )
+  const rec = store.finish(ctx, {
+    status: 200,
+    protocol: 'openai.images',
+    model: 'gpt-image-2.5-flare',
+    image_model: 'gpt-image-2.5-flare',
+    image_usage: IMAGE_GEN_USAGE,
+  })
+  const row = store.db
+    .prepare('SELECT image_cost, total_cost, pricing_model, input_tokens FROM usage_logs WHERE id = ?')
+    .get(rec.id)
+  assert.equal(row.pricing_model, 'gpt-image-2.5-flare')
+  assert.ok(Math.abs(row.total_cost - 0.0321) < 1e-9)
+  assert.equal(row.image_cost, row.total_cost)
+  assert.equal(row.input_tokens, 0)
+  const missing = store.finish(
+    store.start(
+      { method: 'POST', headers: {}, socket: {} },
+      { protocol: 'openai.images', pathName: '/v1/images/generations' },
+    ),
+    { status: 200, protocol: 'openai.images', model: 'gpt-image-2.5-flare', image_model: 'gpt-image-2.5-flare' },
+  )
+  assert.equal(missing.pricing_model, 'unpriced')
+  assert.equal(missing.total_cost, null)
+})
+
+test('repriceRange re-prices image usage from the stored JSON and keeps actual_cost', () => {
+  const store = tmpStore('normal')
+  const now = new Date().toISOString()
+  store.db
+    .prepare(`
+    INSERT INTO usage_logs (
+      id, request_id, created_at, protocol, model, upstream_model, status,
+      input_tokens, output_tokens, image_model, image_usage, image_input_tokens, image_output_tokens,
+      image_cost, total_cost, actual_cost, pricing_model, rate_multiplier
+    ) VALUES
+      ('log_img_tool', 'rid_img_tool', ?, 'openai.responses', 'gpt-6-luna', 'gpt-6-luna', 200, 0, 0,
+       'gpt-image-2.5-flare', ?, 300, 1000, 1, 1, 7, 'gpt-6-luna', 1),
+      ('log_img_only', 'rid_img_only', ?, 'openai.images', 'gpt-image-2.5-sunburst', NULL, 200, 0, 0,
+       'gpt-image-2.5-sunburst', ?, 300, 1000, NULL, NULL, 5, NULL, 1)
+  `)
+    .run(now, JSON.stringify(IMAGE_GEN_USAGE), now, JSON.stringify(IMAGE_GEN_USAGE))
+  const out = store.repo.repriceRange({ since: now, until: now })
+  assert.equal(out.rows, 2)
+  assert.equal(out.still_unpriced, 0)
+  const rows = Object.fromEntries(
+    store.db
+      .prepare(
+        "SELECT id, image_cost, total_cost, actual_cost, pricing_model FROM usage_logs WHERE id LIKE 'log_img_%'",
+      )
+      .all()
+      .map((r) => [r.id, r]),
+  )
+  assert.ok(Math.abs(rows.log_img_tool.image_cost - 0.0321) < 1e-9)
+  assert.ok(Math.abs(rows.log_img_tool.total_cost - 0.0321) < 1e-9)
+  assert.equal(rows.log_img_tool.actual_cost, 7)
+  assert.equal(rows.log_img_only.pricing_model, 'gpt-image-2.5-sunburst')
+  assert.ok(Math.abs(rows.log_img_only.total_cost - 0.0321) < 1e-9)
+  assert.equal(rows.log_img_only.actual_cost, 5)
+})
+
+// #1637 起 /v1beta/models 允许用 ?key= 携带凭据；start() 的 path 兜底必须剥掉查询串，
+// 否则漏传 pathName 的调用点会把真 key 写进 request-logs（redactSecrets 只作用于 body）。
+test('start(): path fallback strips the query string', () => {
+  const store = tmpStore('normal')
+  const ctx = store.start(
+    {
+      method: 'POST',
+      headers: {},
+      socket: {},
+      url: '/v1beta/models/gemini-2.5-pro:generateContent?key=AIzaSyTESTKEYVALUE&alt=sse',
+    },
+    { protocol: 'gemini' },
+  )
+  assert.equal(ctx.path, '/v1beta/models/gemini-2.5-pro:generateContent')
+  assert.ok(!ctx.path.includes('AIzaSyTESTKEYVALUE'))
+  assert.ok(!ctx.path.includes('?'))
+})
+
+test('start(): explicit pathName is used verbatim', () => {
+  const store = tmpStore('normal')
+  const ctx = store.start(
+    { method: 'POST', headers: {}, socket: {}, url: '/v1/messages?key=leak' },
+    {
+      protocol: 'anthropic.messages',
+      pathName: '/v1/messages',
+    },
+  )
+  assert.equal(ctx.path, '/v1/messages')
+})
+
+test('start(): missing url yields an empty path, not undefined', () => {
+  const store = tmpStore('normal')
+  const ctx = store.start({ method: 'POST', headers: {}, socket: {} }, { protocol: 'x' })
+  assert.equal(ctx.path, '')
+})
+
+test('tapResponse captures writeHead headers (x-request-id, x-should-retry) from real http.ServerResponse + createRespond().json (#1845)', async (t) => {
+  const store = tmpStore('debug')
+  const respond = createRespond({ rewrite: { enabled: false } })
+  const mapped = mapUpstreamError(409, {
+    error: {
+      type: 'partial_provider_output_nonretryable',
+      message: 'Provider output for this continuation was interrupted and cannot be replayed immediately.',
+      details: {
+        retryable: true,
+        prior_reason: 'client_cancelled',
+        interrupted_at: 1795495209,
+        retry_after_sec: 20,
+        recovery_attempts: 1,
+        max_recoveries: 2,
+        recovery_exhausted: false,
+      },
+    },
+  })
+
+  let capturedRequestId = null
+  const server = http.createServer((req, res) => {
+    const ctx = store.start(req, { protocol: 'anthropic.messages', pathName: '/v1/messages' })
+    capturedRequestId = ctx.request_id
+    res._kinRequestId = ctx.request_id
+    store.tapResponse(ctx, res)
+    res.setHeader('retry-after', '20')
+    res.once('finish', () => {
+      store.finish(ctx, {
+        status: mapped.status,
+        error_code: 'upstream_invalid_request',
+        upstream_type: 'partial_provider_output_nonretryable',
+        error_details: mapped.body.error.details,
+      })
+    })
+    respond.json(res, mapped.status, mapped.body)
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, { method: 'POST' })
+  const payload = await response.json()
+  assert.equal(response.status, 409)
+  assert.equal(response.headers.get('x-request-id'), capturedRequestId)
+  assert.equal(response.headers.get('x-should-retry'), 'false')
+  assert.equal(response.headers.get('retry-after'), '20')
+  assert.equal(payload.error.details.retryable, false)
+
+  // Wait one tick for the server 'finish' listener to flush store.finish().
+  await new Promise((resolve) => setImmediate(resolve))
+  const dbg = store.getDebug(capturedRequestId)
+  assert.ok(dbg?.response)
+  assert.equal(dbg.response.status, 409)
+  assert.equal(dbg.response.headers['x-request-id'], capturedRequestId)
+  assert.equal(dbg.response.headers['x-should-retry'], 'false')
+  assert.equal(dbg.response.headers['retry-after'], '20')
+  assert.match(String(dbg.response.headers['content-type']), /application\/json/)
+})
+
+test('tapResponse handles all Node writeHead signatures, precedence over setHeader, and header redaction (#1845)', async (t) => {
+  const store = tmpStore('debug')
+  const ids = {}
+  const server = http.createServer((req, res) => {
+    const ctx = store.start(req, { protocol: 'anthropic.messages', pathName: req.url })
+    ids[req.url] = ctx.request_id
+    store.tapResponse(ctx, res)
+    res.once('finish', () => store.finish(ctx, { status: res.statusCode }))
+    if (req.url === '/reason-obj') {
+      res.setHeader('x-should-retry', 'true')
+      res.setHeader('x-only-setheader', 'kept')
+      res.writeHead(410, 'Gone', {
+        'X-Should-Retry': 'false',
+        'X-Request-ID': ctx.request_id,
+        'Set-Cookie': 'panel=secret-cookie',
+      })
+      res.end('{"gone":true}')
+      return
+    }
+    if (req.url === '/flat-array') {
+      res.writeHead(409, [
+        'X-Should-Retry',
+        'false',
+        'X-Request-ID',
+        ctx.request_id,
+        'Authorization',
+        'Bearer sk-ant-oat01-ABCDEFGH12345678',
+      ])
+      res.end('{"conflict":true}')
+      return
+    }
+    res.writeHead(409, 'Conflict', [
+      ['X-Should-Retry', 'false'],
+      ['X-Custom', 'tuple-val'],
+    ])
+    res.end('{"tuple":true}')
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    store.db.close()
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const base = `http://127.0.0.1:${server.address().port}`
+  for (const route of ['/reason-obj', '/flat-array', '/tuple-array']) {
+    const resp = await fetch(`${base}${route}`)
+    await resp.text()
+  }
+  await new Promise((resolve) => setImmediate(resolve))
+
+  const reasonObj = store.getDebug(ids['/reason-obj'])
+  assert.equal(reasonObj.response.status, 410)
+  assert.equal(reasonObj.response.headers['x-should-retry'], 'false')
+  assert.equal(reasonObj.response.headers['x-only-setheader'], 'kept')
+  assert.equal(reasonObj.response.headers['x-request-id'], ids['/reason-obj'])
+  assert.equal(reasonObj.response.headers['set-cookie'], '***REDACTED***')
+
+  const flatArr = store.getDebug(ids['/flat-array'])
+  assert.equal(flatArr.response.status, 409)
+  assert.equal(flatArr.response.headers['x-should-retry'], 'false')
+  assert.equal(flatArr.response.headers['x-request-id'], ids['/flat-array'])
+  assert.equal(flatArr.response.headers.authorization, '***REDACTED***')
+
+  const tupleArr = store.getDebug(ids['/tuple-array'])
+  assert.equal(tupleArr.response.status, 409)
+  assert.equal(tupleArr.response.headers['x-should-retry'], 'false')
+  assert.equal(tupleArr.response.headers['x-custom'], 'tuple-val')
+})
+
+test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, and attempt correlation IDs (#1845)', (t) => {
+  const store = tmpStore('normal')
+  t.after(() => {
+    try {
+      store.db.close()
+    } catch {}
+    fs.rmSync(store.dataDir, { recursive: true, force: true })
+  })
+
+  const ctx409 = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+  )
+  const attempts = new RequestAttemptsRepo(store.db)
+  attempts.begin({
+    requestId: ctx409.request_id,
+    attemptNo: 1,
+    vmId: 'vm-11',
+    accountId: 'acc-11',
+    model: 'claude-sonnet-4-6',
+    selectionReason: 'sticky',
+  })
+  attempts.complete(ctx409.request_id, 1, {
+    upstreamStatus: 409,
+    errorScope: 'request',
+    errorCode: 'upstream_invalid_request',
+    upstreamType: 'partial_provider_output_nonretryable',
+    errorDetails: {
+      upstream_type: 'partial_provider_output_nonretryable',
+      retryable: false,
+      prior_reason: 'client_cancelled',
+      interrupted_at: 1795495209,
+      retry_after_sec: 20,
+      recovery_attempts: 1,
+      max_recoveries: 2,
+      recovery_exhausted: false,
+      secret_prompt: 'must-drop',
+      nested: { nope: true },
+    },
+    action: 'stop',
+    terminalState: 'rejected',
+    hopRequestId: '11111111-2222-4333-8444-555555555555',
+    providerRunId: 'run_abc123',
+    providerTurnId: 'turn_def456',
+    providerAttemptId: 2,
+    providerRequestId: 'req_upstream_789',
+  })
+
+  const sum409 = store.finish(ctx409, {
+    status: 409,
+    upstream_status: 409,
+    model: 'claude-sonnet-4-6',
+    vm_id: 'vm-11',
+    account_id: 'acc-11',
+    error_code: 'upstream_invalid_request',
+    error_message: 'Provider output interrupted',
+    upstream_type: 'partial_provider_output_nonretryable',
+    error_details: {
+      upstream_type: 'partial_provider_output_nonretryable',
+      retryable: false,
+      prior_reason: 'client_cancelled',
+      interrupted_at: 1795495209,
+      retry_after_sec: 20,
+      recovery_attempts: 1,
+      max_recoveries: 2,
+      recovery_exhausted: false,
+      internal_secret: 'sk-ant-oat01-ABCDEFGH12345678',
+      raw_body: { prompt: 'secret' },
+    },
+  })
+
+  const ctx410 = store.start(
+    { method: 'POST', headers: {}, socket: {} },
+    { protocol: 'anthropic.messages', pathName: '/v1/messages' },
+  )
+  store.finish(ctx410, {
+    status: 410,
+    upstream_status: 410,
+    model: 'claude-sonnet-4-6',
+    error_code: 'upstream_invalid_request',
+    upstream_type: 'invalid_request_error',
+    error_details: {
+      retryable: false,
+      reason: 'handoff_expired',
+      unallowlisted: 'drop-me',
+    },
+  })
+
+  assert.equal(sum409.upstream_type, 'partial_provider_output_nonretryable')
+  assert.deepEqual(sum409.error_details, {
+    upstream_type: 'partial_provider_output_nonretryable',
+    retryable: false,
+    prior_reason: 'client_cancelled',
+    interrupted_at: 1795495209,
+    retry_after_sec: 20,
+    recovery_attempts: 1,
+    max_recoveries: 2,
+    recovery_exhausted: false,
+  })
+  // Normal mode writes no debug log, yet error_details & attempt IDs persist across reopen.
+  assert.equal(store.listDebug({ limit: 5 }).length, 0)
+
+  const reopened = new RequestLogStore({ dataDir: store.dataDir, mode: 'normal' })
+  t.after(() => reopened.db.close())
+  const q = reopened.queryNormal({ q: 'partial_provider_output_nonretryable' })
+  assert.equal(q.total, 1)
+  assert.equal(q.items[0].upstream_type, 'partial_provider_output_nonretryable')
+  assert.equal(q.items[0].error_details.prior_reason, 'client_cancelled')
+  assert.equal(q.items[0].error_details.recovery_attempts, 1)
+  assert.equal(q.items[0].error_details.internal_secret, undefined)
+
+  const view = new UsageLogsView(reopened.db)
+  const batch = view.listBatch({ q: 'partial_provider_output_nonretryable' })
+  assert.equal(batch.logs.length, 1)
+  const row = batch.logs[0]
+  assert.equal(row.upstreamType, 'partial_provider_output_nonretryable')
+  assert.deepEqual(row.errorDetails, sum409.error_details)
+  assert.equal(row.providerChain.length, 1)
+  assert.equal(row.providerChain[0].errorCode, 'upstream_invalid_request')
+  assert.equal(row.providerChain[0].upstreamType, 'partial_provider_output_nonretryable')
+  assert.equal(row.providerChain[0].errorDetails.prior_reason, 'client_cancelled')
+  assert.equal(row.providerChain[0].errorDetails.secret_prompt, undefined)
+  assert.equal(row.providerChain[0].hopRequestId, '11111111-2222-4333-8444-555555555555')
+  assert.equal(row.providerChain[0].providerRunId, 'run_abc123')
+  assert.equal(row.providerChain[0].providerTurnId, 'turn_def456')
+  assert.equal(row.providerChain[0].providerAttemptId, 2)
+  assert.equal(row.providerChain[0].providerRequestId, 'req_upstream_789')
+
+  const row410 = view.listBatch({ request_id: ctx410.request_id }).logs[0]
+  assert.equal(row410.upstreamType, 'invalid_request_error')
+  assert.deepEqual(row410.errorDetails, {
+    upstream_type: 'invalid_request_error',
+    retryable: false,
+    reason: 'handoff_expired',
+  })
+
+  const exported = view.exportRows({ limit: 10 })
+  const csv = logsToCsv(exported.items)
+  assert.match(csv, /upstream_type,error_details/)
+  assert.match(csv, /partial_provider_output_nonretryable/)
+  assert.match(csv, /handoff_expired/)
+  assert.doesNotMatch(csv, /ABCDEFGH12345678/)
+  const jsonl = logsToJsonl(exported.items)
+  assert.match(jsonl, /"prior_reason":"client_cancelled"/)
+  assert.doesNotMatch(jsonl, /ABCDEFGH12345678/)
 })

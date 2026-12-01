@@ -2,6 +2,14 @@
 # Every boot: slot user, 9p mounts, payload links, identity, DNS.
 # Params come from guest.env on the NoCloud seed ISO (volid cidata),
 # regenerated each runner start; cloud-init itself runs once per overlay.
+#
+# The on-disk copy at /usr/local/sbin/kin-guest-setup is installed only by
+# install-guest.sh (cloud-init runcmd, first boot). mount_9p below keeps an
+# existing mount and does not change cache=; applying new mount options on an
+# already-provisioned guest requires a rebuilt kin-kvm runner image (new
+# seed), reinstalling this script from cidata, then a full guest reboot — not
+# panel stop/start or kin-guest-setup.service restart while 9p stays mounted.
+# See docs/crag-kvm.md «Guest 启动脚本升级».
 set -eu
 
 log() { echo "kin-guest-setup: $*" >&2; }
@@ -71,6 +79,8 @@ mount_9p() {
   dest=$2
   cache=$3
   mkdir -p "$dest"
+  # Keep steady-state mounts across kin-guest-setup.service re-runs (e.g. slot.env
+  # restore); changing cache= on existing guests needs a reboot so this branch is cold.
   if mountpoint -q "$dest" 2>/dev/null; then
     return 0
   fi
@@ -92,6 +102,9 @@ link_payload() {
   fi
   if [ -e /opt/kin-payload/opt/kin ] || [ -d /opt/kin-payload/opt/kin ]; then
     ln -sfn /opt/kin-payload/opt/kin /opt/kin
+  fi
+  if [ -e /opt/kin-payload/opt/kin-live ] || [ -d /opt/kin-payload/opt/kin-live ]; then
+    ln -sfn /opt/kin-payload/opt/kin-live /opt/kin-live
   fi
 }
 
@@ -149,6 +162,9 @@ KIN_VM_NAME=${KIN_VM_NAME:-}
 KIN_VM_OS=${KIN_VM_OS:-}
 KIN_SUBMIT_WAIT_MS=30000
 EOF
+  if [ -n "${KIN_KERNEL_CPU_CEILING:-}" ]; then
+    printf 'KIN_KERNEL_CPU_CEILING=%s\n' "$KIN_KERNEL_CPU_CEILING" >> /run/kin-guest/slot.env
+  fi
   chown kincli:"$KIN_KVM_GID" /run/kin-guest /run/kin-guest/slot.env 2>/dev/null || true
   chmod 0770 /run/kin-guest
   cat > /etc/systemd/system/kin-kernel.service.d/slot.conf <<EOF
@@ -180,11 +196,12 @@ ensure_user
 load_9p
 
 if has_share home; then
-  mount_9p kinhome /home/kincli mmap
+  # cache=mmap writeback wedges fchmod/stat during atomic .claude.json saves (#1877).
+  mount_9p kinhome /home/kincli none
 fi
 if has_share claude; then
   mkdir -p /home/kincli/.claude
-  mount_9p kinclaude /home/kincli/.claude mmap
+  mount_9p kinclaude /home/kincli/.claude none
 fi
 if has_share run; then
   mount_9p kinrun /run/kin none
@@ -195,4 +212,5 @@ link_payload
 apply_identity
 apply_resolv
 write_slot_env
+python3 /usr/local/sbin/kin-crag-apparmor
 log "ready uid=$KIN_KVM_UID gid=$KIN_KVM_GID host=${KIN_KVM_HOSTNAME:-} shares=${KIN_KVM_SHARES:-}"

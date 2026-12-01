@@ -3,15 +3,32 @@ import assert from 'node:assert/strict'
 import { detectWarmupIntercept, formatWarmupSse, warmupMockMessage } from '../../src/lib/protocol/warmup-intercept.mjs'
 import { normalizeHealthProbeConfig } from '../../src/lib/admin/health-probe.mjs'
 
-// Expected values below were produced by running sub2api's detectInterceptType
-// (backend/internal/handler/gateway_handler.go) on the same bodies.
-const CC = { userAgent: 'claude-cli/2.1.281 (external, cli)' }
+const CC_FULL_HEADERS = {
+  'user-agent': 'claude-cli/2.1.321 (external, cli)',
+  'x-app': 'cli',
+  'anthropic-version': '2023-06-01',
+  'anthropic-dangerous-direct-browser-access': 'true',
+  'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+  'x-stainless-lang': 'js',
+  'x-stainless-os': 'Linux',
+  'x-stainless-arch': 'x64',
+  'x-stainless-runtime': 'node',
+  'x-stainless-runtime-version': 'v26.12.1',
+  'x-stainless-package-version': '0.128.0',
+  'x-stainless-retry-count': '0',
+  'x-stainless-timeout': '600',
+  'x-claude-code-session-id': '11111111-2222-4333-8444-555555555555',
+}
+const CC = { officialTraffic: true, headers: CC_FULL_HEADERS }
 const text = (t) => [{ type: 'text', text: t }]
 const user = (content) => ({ role: 'user', content })
 
-test('haiku max_tokens=1 needs a claude-cli UA, like sub2api isClaudeCodeClient', () => {
+test('V13: Haiku ping with max_tokens=1 requires verified official CC, never bare claude-cli UA', () => {
   const body = { model: 'claude-haiku-4-5', max_tokens: 1, messages: [user(text('quota'))] }
   assert.equal(detectWarmupIntercept(body, CC), 'haiku_ping')
+  assert.equal(detectWarmupIntercept(body, { headers: CC_FULL_HEADERS }), 'haiku_ping')
+  assert.equal(detectWarmupIntercept(body, { userAgent: 'claude-cli/2.1.281 (external, cli)' }), null)
+  assert.equal(detectWarmupIntercept(body, { officialTraffic: false, headers: CC_FULL_HEADERS }), null)
   assert.equal(detectWarmupIntercept(body, { userAgent: 'Go-http-client/1.1' }), null)
   assert.equal(detectWarmupIntercept({ ...body, model: 'claude-sonnet-5' }, CC), null)
 })
@@ -23,14 +40,14 @@ test('suggestion mode on the last message', () => {
   assert.equal(detectWarmupIntercept(body), 'suggestion')
 })
 
-test('a turn with tools is never intercepted, even when sub2api would', () => {
+test('tools prevent Warmup interception but not Haiku pings', () => {
   const body = {
     tools: [{ name: 'Bash' }],
     messages: [user(text('why Warmup?')), { role: 'assistant', content: text('ok') }, user(text('Warmup'))],
   }
   assert.equal(detectWarmupIntercept(body), null)
   assert.equal(detectWarmupIntercept({ ...body, tools: [] }), 'warmup')
-  // haiku ping check runs before the tools guard, same order as sub2api.
+  // The Haiku ping check runs before the tools guard.
   assert.equal(
     detectWarmupIntercept(
       { model: 'claude-haiku-4-5', max_tokens: 1, tools: [{ name: 'x' }], messages: [user(text('q'))] },
@@ -40,7 +57,7 @@ test('a turn with tools is never intercepted, even when sub2api would', () => {
   )
 })
 
-test('Warmup and title prompt match anywhere in all-array history (sub2api returns Warmup)', () => {
+test('Warmup and title prompts match anywhere in all-array history', () => {
   const body = {
     messages: [
       user(text('why does the gateway answer Warmup?')),
@@ -68,7 +85,7 @@ test('Warmup and title prompt match anywhere in all-array history (sub2api retur
   )
 })
 
-test('string content anywhere fails sub2api typed decode, so real CC sessions pass through', () => {
+test('string content anywhere bypasses warmup interception', () => {
   const body = {
     messages: [
       user(text('Warmup')),

@@ -1,6 +1,8 @@
+import { canOpenPath } from '@/config/nav'
 import {
   Boxes,
   Cable,
+  CreditCard,
   ChartColumn,
   Cpu,
   Database,
@@ -9,13 +11,15 @@ import {
   Layers,
   LayoutDashboard,
   MessageSquareText,
+  Network,
   ScrollText,
+  Send,
   Server,
   Settings,
   ShieldAlert,
   Sparkles,
 } from 'lucide-react'
-import type { NavGroup, NavItem, SidebarData } from '../types'
+import type { NavGroup, SidebarData } from '../types'
 
 // 监控组对应 claude-code-hub 的 仪表盘 / 使用记录：
 // 总览看集群健康，统计看趋势与排行，日志看逐条请求。账号限额在虚拟机列表的用量窗口。
@@ -34,8 +38,10 @@ const ALL_GROUPS: NavGroup[] = [
       { title: '集群', url: '/cluster', icon: Boxes },
       { title: '虚拟机', url: '/vm', icon: Server },
       { title: '导入', url: '/import', icon: Download },
+      { title: '分组池', url: '/pools', icon: Network },
       { title: '规格', url: '/specs', icon: Cpu },
       { title: '代理', url: '/proxies', icon: Cable },
+      { title: '订阅 CRAG', url: '/crag-subscription', icon: CreditCard },
     ],
   },
   {
@@ -44,6 +50,7 @@ const ALL_GROUPS: NavGroup[] = [
       { title: '模型', url: '/models', icon: Sparkles },
       { title: '风险审计', url: '/risk', icon: ShieldAlert },
       { title: 'system提示词', url: '/system', icon: MessageSquareText },
+      { title: 'API', url: '/api', icon: Send },
       { title: '密钥', url: '/keys', icon: KeyRound },
     ],
   },
@@ -57,22 +64,24 @@ const ALL_GROUPS: NavGroup[] = [
   },
 ]
 
-function itemView(item: NavItem): string {
-  if (item.url) return String(item.url).replace(/^\//, '')
-  return item.title
-}
-
-export function navGroupsFor(views?: string[] | null): NavGroup[] {
+export function navGroupsFor(views?: readonly string[] | null): NavGroup[] {
   if (views == null) return ALL_GROUPS
-  const allow = new Set(views.map((v) => String(v).trim()).filter(Boolean))
-  if (allow.size === 0) return []
   return ALL_GROUPS.map((group) => ({
     ...group,
-    items: group.items.filter((item) => {
-      const key = itemView(item)
-      return allow.has(key) || allow.has(`/${key}`)
-    }),
+    items: group.items.filter(
+      (item) => item.url != null && canOpenPath(views, String(item.url))
+    ),
   })).filter((group) => group.items.length > 0)
+}
+
+/** Landing page for a role: 总览, else 虚拟机, else its first sidebar page. */
+export function homePathFor(views?: readonly string[] | null): string {
+  const preferred = ['/overview', '/vm'].find((path) =>
+    canOpenPath(views, path)
+  )
+  if (preferred) return preferred
+  const first = navGroupsFor(views)[0]?.items[0]?.url
+  return first ? String(first) : '/welcome'
 }
 
 export const sidebarData: SidebarData = {

@@ -11,10 +11,13 @@ const EP_COLS = [
   'priority',
   'kind',
   'protocol',
+  'risk_review_enabled',
+  'body_policy',
+  'owner_user_id',
   'created_at',
   'updated_at',
 ]
-const KEY_COLS = ['id', 'endpoint_id', 'api_key', 'proxy_url', 'disabled', 'cooldown_until', 'created_at']
+const KEY_COLS = ['id', 'endpoint_id', 'api_key', 'proxy_url', 'proxy_id', 'disabled', 'cooldown_until', 'created_at']
 const MODEL_COLS = ['id', 'endpoint_id', 'sort', 'upstream_name', 'alias', 'image', 'thinking_levels_json']
 
 function bool01(v) {
@@ -40,6 +43,9 @@ function rowEp(row) {
     priority: Number(row.priority) || 0,
     kind: row.kind || 'custom',
     protocol: row.protocol || 'anthropic',
+    risk_review_enabled: !!row.risk_review_enabled,
+    body_policy: row.body_policy === 'persona' ? 'persona' : 'caller',
+    owner_user_id: row.owner_user_id ? String(row.owner_user_id).trim() || null : null,
     created_at: row.created_at,
     updated_at: row.updated_at,
   }
@@ -52,6 +58,7 @@ function rowKey(row) {
     endpoint_id: row.endpoint_id,
     api_key: row.api_key,
     proxy_url: row.proxy_url || '',
+    proxy_id: row.proxy_id || '',
     disabled: !!row.disabled,
     cooldown_until: row.cooldown_until || null,
     created_at: row.created_at,
@@ -100,7 +107,7 @@ export class ApiEndpointsRepo {
     this._delModelsEp = db.prepare('DELETE FROM api_endpoint_models WHERE endpoint_id = ?')
     this._cool = db.prepare('UPDATE api_endpoint_keys SET cooldown_until = ? WHERE id = ?')
     this._updKey = db.prepare(
-      'UPDATE api_endpoint_keys SET api_key = ?, proxy_url = ?, disabled = ?, cooldown_until = ? WHERE id = ?',
+      'UPDATE api_endpoint_keys SET api_key = ?, proxy_url = ?, proxy_id = ?, disabled = ?, cooldown_until = ? WHERE id = ?',
     )
   }
 
@@ -133,6 +140,9 @@ export class ApiEndpointsRepo {
       priority: Number(rec.priority) || 0,
       kind: rec.kind || 'custom',
       protocol: rec.protocol || 'anthropic',
+      risk_review_enabled: bool01(rec.risk_review_enabled),
+      body_policy: rec.body_policy === 'persona' ? 'persona' : 'caller',
+      owner_user_id: rec.owner_user_id ? String(rec.owner_user_id).trim() || null : null,
       created_at: rec.created_at,
       updated_at: rec.updated_at,
     }
@@ -167,6 +177,7 @@ export class ApiEndpointsRepo {
       rec.endpoint_id,
       rec.api_key,
       rec.proxy_url || '',
+      rec.proxy_id || '',
       bool01(rec.disabled),
       rec.cooldown_until || null,
       rec.created_at,
@@ -186,10 +197,18 @@ export class ApiEndpointsRepo {
       if (next.length >= 4) rec.api_key = next
     }
     if (patch.proxy_url != null) rec.proxy_url = String(patch.proxy_url).trim()
+    if (patch.proxy_id != null) rec.proxy_id = String(patch.proxy_id).trim()
     if (patch.disabled != null) rec.disabled = !!patch.disabled
     if (patch.cooldown_until !== undefined) rec.cooldown_until = patch.cooldown_until || null
-    this._updKey.run(rec.api_key, rec.proxy_url || '', bool01(rec.disabled), rec.cooldown_until, rec.id)
-    return rowKey(this._getKey.get(id))
+    this._updKey.run(
+      rec.api_key,
+      rec.proxy_url || '',
+      rec.proxy_id || '',
+      bool01(rec.disabled),
+      rec.cooldown_until,
+      rec.id,
+    )
+    return rowKey(this._getKey.get(rec.id))
   }
 
   setKeyCooldown(id, untilIso) {

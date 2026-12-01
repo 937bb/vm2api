@@ -13,6 +13,7 @@ import {
   Zap,
 } from 'lucide-react'
 import { fmtMs, fmtNum, fmtUsd } from '@/lib/format'
+import { slotDisplayTitle } from '@/lib/vm-kind'
 import { cacheHitPct } from '@/lib/vm-usage'
 import {
   Dialog,
@@ -71,7 +72,7 @@ function StatsBody({ item, vms }: { item: ApiKeyItem; vms: Vm[] }) {
   const usage = q.data?.usage_stats ?? null
   const view = summarizeUsageStats(usage)
   const today = view?.summary.today
-  const names = new Map(vms.map((vm) => [vm.id, vm.name || vm.email || vm.id]))
+  const names = new Map(vms.map((vm) => [vm.id, slotDisplayTitle(vm)]))
   const vmRows: VmUsageStatsRank[] = (usage?.vms ?? []).map((row) => ({
     ...row,
     name: names.get(row.name) || row.name,
@@ -84,7 +85,9 @@ function StatsBody({ item, vms }: { item: ApiKeyItem; vms: Vm[] }) {
           ? 'Anthropic'
           : item.group_type === 'openai'
             ? 'OpenAI'
-            : '全局'}
+            : item.group_type === 'gemini'
+              ? 'Gemini'
+              : '全局'}
         {' · '}近 {usage?.days ?? 30} 天 · 官方价
       </div>
       {q.isLoading ? (
@@ -95,6 +98,10 @@ function StatsBody({ item, vms }: { item: ApiKeyItem; vms: Vm[] }) {
             ))}
           </div>
           <Skeleton className='h-64 rounded-xl' />
+        </div>
+      ) : q.isError && !view ? (
+        <div className='grid h-40 place-items-center rounded-xl border text-sm text-destructive'>
+          密钥统计加载失败
         </div>
       ) : !view ? (
         <div className='grid h-40 place-items-center rounded-xl border text-sm text-muted-foreground'>
@@ -116,9 +123,11 @@ function StatsBody({ item, vms }: { item: ApiKeyItem; vms: Vm[] }) {
               label={`${view.summary.days} 天请求`}
               value={fmtNum(view.summary.requests)}
               hint={
-                view.summary.errors > 0
-                  ? `含 ${fmtNum(view.summary.errors)} 次失败`
-                  : '全部成功'
+                view.summary.requests === 0
+                  ? '此期间无请求'
+                  : view.summary.errors > 0
+                    ? `含 ${fmtNum(view.summary.errors)} 次失败`
+                    : '全部成功'
               }
             />
             <MetricCard
@@ -286,8 +295,7 @@ function fmtCache(
   const pct = cacheHitPct(
     today.input_tokens,
     today.cache_read_tokens,
-    today.cache_creation_tokens,
-    'anthropic'
+    today.cache_creation_tokens
   )
   if (pct == null) return '—'
   return `${pct.toFixed(pct >= 10 ? 1 : 2)}%`

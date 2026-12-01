@@ -143,6 +143,21 @@ test('request gates preserve caller opt-ins and remain isolated between requests
   assert.deepEqual(withRequestProtocolBetas(['caller-beta'], { model: 'claude-sonnet-4-6' }), ['caller-beta'])
 })
 
+test('auto gets tool-changes because it is absent from the catalog and not per-turn', () => {
+  const auto = withRequestProtocolBetas(['caller-beta'], { model: 'auto' })
+  assert.deepEqual(auto, ['caller-beta', 'mid-conversation-tool-changes-2026-07-01'])
+})
+test('a cache scope adds prompt-caching-scope and a bare marker does not', () => {
+  const scoped = withRequestProtocolBetas([], {
+    system: [{ type: 'text', text: 'harness', cache_control: { type: 'ephemeral', ttl: '1h', scope: 'global' } }],
+  })
+  assert.ok(scoped.includes('prompt-caching-scope-2026-01-05'))
+  const plain = withRequestProtocolBetas([], {
+    system: [{ type: 'text', text: 'harness', cache_control: { type: 'ephemeral' } }],
+  })
+  assert.ok(!plain.includes('prompt-caching-scope-2026-01-05'))
+})
+
 test('explicit fallback requests arm only the corresponding server beta', () => {
   const defaultFallback = withRequestProtocolBetas([], { fallbacks: 'default' })
   assert.ok(defaultFallback.includes('server-side-fallback-2026-07-01'))
@@ -165,4 +180,91 @@ test('credit replay arms its beta only for an official bounded token', () => {
   }
   assert.deepEqual(withRequestProtocolBetas([creditBeta], { fallback_credit_token: 'credit' }), [creditBeta])
   assert.deepEqual(withRequestProtocolBetas([], {}), [])
+})
+
+test('a tool_addition tool_definition appends inline-tools and nothing else does', () => {
+  const beta = 'inline-tools-2026-09-15'
+  const definition = {
+    type: 'tool_addition',
+    tool: {
+      type: 'tool_definition',
+      definition: { name: 'lookup', description: 'lookup', input_schema: { type: 'object' } },
+    },
+  }
+  const armed = withRequestProtocolBetas(['caller-beta'], {
+    model: 'claude-opus-5-5',
+    messages: [
+      { role: 'user', content: 'hi' },
+      { role: 'system', content: [{ type: 'text', text: 'note' }, definition] },
+    ],
+  })
+  assert.ok(armed.includes(beta))
+  assert.equal(armed.filter((token) => token === beta).length, 1)
+  assert.equal(armed[0], 'caller-beta')
+  assert.deepEqual(withRequestProtocolBetas([beta], { messages: [{ role: 'system', content: [definition] }] }), [beta])
+  for (const messages of [
+    [{ role: 'system', content: 'note' }],
+    [{ role: 'system', content: [{ type: 'text', text: 'note' }] }],
+    [{ role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'lookup', input: {} }] }],
+    [{ role: 'system', content: [{ type: 'tool_addition', tool: { type: 'tool_reference', name: 'lookup' } }] }],
+    [{ role: 'system', content: [{ type: 'tool_addition' }] }],
+  ]) {
+    assert.ok(!withRequestProtocolBetas(['caller-beta'], { messages }).includes(beta))
+  }
+})
+
+test('the advisor tool and a replayed advisor result both append advisor-tool', () => {
+  const beta = 'advisor-tool-2026-03-01'
+  const tool = { type: 'advisor_20260301', name: 'advisor', model: 'claude-opus-5-5' }
+  const armed = withRequestProtocolBetas(['caller-beta'], {
+    model: 'claude-sonnet-5-5',
+    tools: [tool],
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.ok(armed.includes(beta))
+  assert.equal(armed.filter((token) => token === beta).length, 1)
+  assert.equal(armed[0], 'caller-beta')
+
+  // Upstream only accepts replayed advisor_tool_result blocks while the beta is
+  // still declared, so the history alone has to arm it -- the caller is allowed
+  // to drop the tool from `tools` on a later turn.
+  const replayed = withRequestProtocolBetas([], {
+    messages: [
+      { role: 'user', content: 'hi' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'advisor_tool_result', content: { type: 'advisor_redacted_result', encrypted_content: 'x' } },
+        ],
+      },
+    ],
+  })
+  assert.deepEqual(replayed, [beta])
+
+  const replayedServerTool = withRequestProtocolBetas([], {
+    messages: [
+      { role: 'user', content: 'hi' },
+      {
+        role: 'assistant',
+        content: [{ type: 'server_tool_use', id: 'srvtoolu_1', name: 'advisor', input: {} }],
+      },
+    ],
+  })
+  assert.deepEqual(replayedServerTool, [beta])
+
+  const futureAdvisorTool = withRequestProtocolBetas([], {
+    tools: [{ type: 'advisor_20260901', name: 'advisor', model: 'claude-opus-5-5' }],
+  })
+  assert.deepEqual(futureAdvisorTool, [beta])
+
+  assert.deepEqual(withRequestProtocolBetas([beta], { tools: [tool] }), [beta])
+  for (const body of [
+    { tools: [{ type: 'custom', name: 'lookup', input_schema: { type: 'object' } }] },
+    { tools: [{ name: 'advisor', input_schema: { type: 'object' } }] },
+    { messages: [{ role: 'assistant', content: [{ type: 'text', text: 'advisor_tool_result' }] }] },
+    { messages: [{ role: 'assistant', content: [{ type: 'server_tool_use', name: 'web_search', input: {} }] }] },
+    { messages: [{ role: 'user', content: 'advisor' }] },
+  ]) {
+    assert.ok(!withRequestProtocolBetas(['caller-beta'], body).includes(beta))
+  }
 })

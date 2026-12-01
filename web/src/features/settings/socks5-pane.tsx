@@ -1,4 +1,5 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -48,8 +49,17 @@ export function Socks5Pane() {
   return (
     <div className='space-y-3'>
       <p className='text-sm text-muted-foreground'>
-        名单、绑定、导入在「代理池」。这里只写网关合同。每槽必须绑一条出口；一条默认最多
-        5 台。
+        名单、绑定、导入在「代理池」。这里只写网关合同。每槽必须绑一条出口；单条代理默认上限
+        5 台，可在「
+        <Link
+          to='/proxies'
+          className='text-primary underline-offset-4 hover:underline'
+        >
+          代理
+        </Link>
+        」（<code className='font-mono text-xs'>/proxies</code>
+        ）页按节点调整绑定上限（
+        <code className='font-mono text-xs'>bind_limit</code>）。
       </p>
       <Card>
         <CardHeader>
@@ -110,7 +120,8 @@ export function Socks5Pane() {
             链路从节点出网；节点未连接时这些请求直接失败，不回落控制面。
           </p>
           <p>
-            池里只有一条本地代理记录（px-local），绑定额度所有节点共用。选项列表固定排第一。探测地理和延迟只看控制面本机，不要把它当成节点出口。
+            每台 VPS 一条本地代理：控制面是
+            px-local，每个集群节点各一条，接入节点后自动建立。绑定额度、测通、测地理都按各自机器算；槽位只能绑它所在机器的那条。选项列表固定排第一。
           </p>
         </CardContent>
       </Card>

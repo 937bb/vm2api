@@ -14,7 +14,7 @@ import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 // a refresh token still exists — the worker must be allowed to rotate and retry.
 export const AUTH_COOLDOWN_REASON = /authentication_failed_after_refresh|permission_denied/i
 const FATAL_CREDENTIAL_COOLDOWN =
-  /oauth_invalid_grant|invalid_grant|refresh_token_missing|organization_disabled|oauth_revoked|token has been revoked/i
+  /oauth_invalid_grant|invalid_grant|refresh_token_missing|organization_disabled|oauth_revoked|token has been revoked|token_revoked|invalidated oauth token/i
 /** Panel VM test probes are not grant-death. Stale access 401 must not eject a live ticket. */
 export const TEST_PROBE_SOURCES = new Set(['test-chat', 'kin-console-test'])
 
@@ -26,14 +26,32 @@ export function isAuthCooldownReason(reason) {
   return AUTH_COOLDOWN_REASON.test(String(reason || ''))
 }
 const REFRESH_FAILURE =
-  /credential_refresh_failed|oauth_refresh|refresh_token_missing|invalid_grant|token has been revoked/i
-const GRANT_REVOKED = /access token has been revoked|token has been revoked|oauth_revoked/i
+  /credential_refresh_failed|oauth_refresh|refresh_token_missing|refresh_token_invalid|invalid_grant|token has been revoked|token_revoked|invalidated oauth token|worker_output_invalid|refresh_rejected|refresh_denied/i
+const GRANT_REVOKED = /access token has been revoked|token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i
 
 export function isRefreshFailure(workerStatus) {
   if (String(workerStatus?.last_error_class || workerStatus?.refresh_class || '').toLowerCase() === 'retryable')
     return false
-  const err = String(workerStatus?.last_error || workerStatus?.error || workerStatus?.code || '')
+  const credential = workerStatus?.credential || {}
+  const err = String(
+    workerStatus?.last_error ||
+      workerStatus?.error ||
+      workerStatus?.code ||
+      credential.last_error ||
+      credential.refresh_error ||
+      credential.credential_state ||
+      '',
+  )
   return REFRESH_FAILURE.test(err)
+}
+
+/** A parked grant-death reason is current. A refresh_error is not, once access is still inside its TTL. */
+export function currentAccessOutlivesGrantError(vm = {}, extras = {}, now = Date.now()) {
+  const reason = String(extras.schedule_disabled_reason ?? vm.schedule_disabled_reason ?? '')
+  if (GRANT_REVOKED.test(reason) || /oauth_invalid_grant|invalid_grant/i.test(reason)) return false
+  const exp = expiresAtToMs(extras.expiresAt ?? extras.expires_at ?? vm.expires_at ?? vm.claude?.expires_at ?? null)
+  if (!exp || exp <= now) return false
+  return !!(extras.has_token || extras.has_access || vm.has_token || vm.has_access || vm.claude?.has_access)
 }
 
 export function isLiveDiskGrant(vm = {}, extras = {}) {
@@ -128,7 +146,8 @@ export function isGrantRevoked(extras = {}, quota = {}) {
   const liveDisk = isLiveDiskGrant(extras.vm || {}, extras)
   const staleProbe = probeOlderThanRefresh(extras, quota)
   const testProbe = isTestProbeSource(extras.last_probe) || isTestProbeSource(quota.last_probe)
-  const bits = [extras.schedule_disabled_reason, extras.refresh_error]
+  const bits = [extras.schedule_disabled_reason]
+  if (!currentAccessOutlivesGrantError(extras.vm || {}, extras)) bits.push(extras.refresh_error)
   // Runtime cooldown is a cache of disk grant-death. After login heals vm.json
   // it must not keep painting revoke. Fresh last_probe revoke still counts.
   if (!liveDisk) {
@@ -181,7 +200,14 @@ export function evaluateCredentialEligibility({ vm, workerStatus = null, now = D
   if (leftoverRevoke && !accessFresh && !workerLive) {
     return { ok: false, reason: 'oauth_revoked' }
   }
-  if (!workerLive && (isRefreshFailure(workerStatus) || isRefreshFailure({ last_error: vm?.claude?.refresh_error }))) {
+  const refreshFailure = isRefreshFailure(workerStatus) || isRefreshFailure({ last_error: vm?.claude?.refresh_error })
+  // Expired access is only a short "refresh pending" window while the refresh
+  // channel is healthy. Once the worker has recorded a refresh failure, the
+  // slot would answer every request with 401: take it out until re-login.
+  if (expMs && expMs <= now && refreshFailure) {
+    return { ok: false, reason: 'oauth_invalid_grant' }
+  }
+  if (!workerLive && refreshFailure) {
     return { ok: false, reason: 'oauth_invalid_grant' }
   }
   if (expMs && expMs <= now && !refreshPresent) {
@@ -222,6 +248,11 @@ export function credPanelUnavailable(extras = {}, expiresAt = null, now = Date.n
       extras.runtime?.worker_status?.error ||
       '',
   )
+  const refreshFailure = isRefreshFailure({
+    last_error: `${extras.refresh_error || ''} ${err}`,
+    last_error_class: extras.worker_credential?.last_error_class || extras.runtime?.worker_status?.last_error_class,
+  })
+  if (refreshFailure && !isLiveAccess({ extras, expiresAt, now, requireTtl: true })) return true
   const fatalGrant = /oauth_invalid_grant|invalid_grant|refresh_token_missing|refresh token not found/i.test(
     `${reason} ${err}`,
   )

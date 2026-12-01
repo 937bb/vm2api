@@ -1,7 +1,8 @@
 import { findClaudeSecurityMonitorPrompt } from '../identity/crs-persona.mjs'
-import { getModelEntry } from './model-policy.mjs'
+import { getModelEntry, validateBetweenToolsThinking } from './model-policy.mjs'
 import { officialMessagesBody } from './anthropic-messages.mjs'
 import { stripIllegalCacheControlFields } from './cache-ttl.mjs'
+import { isEmptyEffortValue } from './log-fields.mjs'
 
 function textOf(content) {
   if (typeof content === 'string') return content
@@ -12,6 +13,18 @@ const TRANSCRIPT_OPEN = '<transcript>'
 const TRANSCRIPT_CLOSE = '</transcript>'
 // The action is a compact tool record (plain or JSONL), never a user turn.
 const ACTION_RE = /^(?:(?!User:)[A-Za-z][\w.:-]* [^\n]+|\{(?!"user":)"[^"\n]+":)/
+
+// XML reviews can end with a user record immediately after the tool being reviewed.
+function transcriptRecordName(line) {
+  if (!line?.startsWith('{')) return null
+  try {
+    const record = JSON.parse(line)
+    const keys = Object.keys(record)
+    return keys.length === 1 && typeof record[keys[0]] === 'string' ? keys[0] : null
+  } catch {
+    return null
+  }
+}
 
 function isClassifyResultContract(body) {
   const schema = body.tools?.find((t) => t?.name === 'classify_result')?.input_schema
@@ -50,7 +63,13 @@ export function classifyClaudeRequestPurpose(body, { officialTraffic = false } =
   const close = content.lastIndexOf(TRANSCRIPT_CLOSE)
   const open = close < 0 ? -1 : content.lastIndexOf(TRANSCRIPT_OPEN, close)
   const transcript = open < 0 ? content : content.slice(open + TRANSCRIPT_OPEN.length, close)
-  if (!ACTION_RE.test(transcript.trim().split('\n').at(-1) || '')) return null
+  const lines = transcript.trim().split('\n')
+  const last = lines.at(-1)
+  if (!ACTION_RE.test(last)) {
+    if (open < 0 || body.tool_choice !== undefined || transcriptRecordName(last) !== 'user') return null
+    const tool = transcriptRecordName(lines.at(-2))
+    if (!tool || tool === 'user' || !/^[A-Za-z][\w.:-]*$/.test(tool)) return null
+  }
   if (body.tool_choice !== undefined) {
     return isClassifyResultContract(body) ? { purpose: 'auto_mode_classifier', format: 'tool' } : null
   }
@@ -74,11 +93,12 @@ export function prepareClassifierBody(input, { stream = true } = {}) {
   if (entry._heuristic) incompatible('Classifier model capabilities are unknown; specify a supported model explicitly.')
   if (input.max_tokens != null && (!Number.isInteger(input.max_tokens) || input.max_tokens <= 0))
     incompatible('Classifier max_tokens must be a positive integer.')
-  let body = officialMessagesBody(input, { stream })
+  let body = officialMessagesBody(input, { stream, preserveConsecutiveUser: true })
   body.model = entry.id
   const alwaysOn = entry.capabilities.requires_adaptive === true
-  if (body.thinking && !['disabled', 'adaptive', 'enabled'].includes(body.thinking.type))
+  if (body.thinking && !['disabled', 'adaptive', 'enabled', 'between_tools'].includes(body.thinking.type))
     incompatible('Invalid classifier thinking configuration.')
+  validateBetweenToolsThinking(body, { code: 'classifier_model_incompatible' })
   if (body.thinking?.type === 'adaptive' && !entry.capabilities.supports_adaptive)
     incompatible('The selected classifier model does not support adaptive thinking.')
   if (
@@ -88,7 +108,7 @@ export function prepareClassifierBody(input, { stream = true } = {}) {
       body.thinking.budget_tokens >= body.max_tokens)
   )
     incompatible('Classifier thinking budget must be at least 1024 and below max_tokens.')
-  if (body.output_config?.effort != null && !entry.capabilities.supports_effort)
+  if (!isEmptyEffortValue(body.output_config?.effort) && !entry.capabilities.supports_effort)
     incompatible('The selected classifier model does not support output effort.')
   if (alwaysOn && ['tool', 'any', 'required'].includes(body.tool_choice?.type)) {
     incompatible('The selected classifier model requires thinking and cannot honor forced classify_result tool choice.')

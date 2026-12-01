@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { FULL_OAUTH_SCOPE } from '../../src/lib/oauth/oauth-contract.mjs'
 import {
   generateAuthUrl,
   exchangeAuthCode,
@@ -11,6 +12,7 @@ import {
   REDIRECT_URI,
   SCOPE_OAUTH,
   OAUTH_FLAVORS,
+  linkCredentialFromToken,
 } from '../../src/lib/oauth/oauth-auth-url.mjs'
 
 test('generateAuthUrl refuses an unbound VM but accepts local egress as direct', () => {
@@ -45,27 +47,15 @@ test('generateAuthUrl builds Claude authorize URL and stores PKCE', () => {
   assert.equal(session.redirectUri, REDIRECT_URI)
 })
 
-test('generateAuthUrl claude_code uses official authorize and callback', () => {
-  resetAuthUrlSessions()
-  const spec = OAUTH_FLAVORS.claude_code
-  const out = generateAuthUrl({
-    vmId: 'vm-01',
-    proxyUrl: 'socks5h://127.0.0.1:1080',
-    flavor: 'claude_code',
-  })
-  assert.equal(out.flavor, 'claude_code')
-  assert.match(out.auth_url, /^https:\/\/claude\.ai\/oauth\/authorize\?code=true/)
-  assert.ok(out.auth_url.includes(encodeURIComponent(spec.redirectUri)))
-  assert.ok(out.auth_url.includes(encodeURIComponent(spec.scope).replace(/%20/g, '+')))
-  assert.ok(!out.auth_url.includes('cai/oauth'))
-  const session = peekAuthUrlSession(out.session_id)
-  assert.equal(session.flavor, 'claude_code')
-  assert.equal(session.redirectUri, spec.redirectUri)
-  assert.deepEqual(session.tokenUrls, spec.tokenUrls)
-  assert.equal(session.source, 'oauth-claude-code')
+test('Claude Code flavors cannot create a separate panel PKCE session', () => {
+  for (const flavor of ['claude_code', 'claude-code', 'cc', 'official']) {
+    assert.throws(() => generateAuthUrl({ vmId: 'vm-01', proxyUrl: '', flavor }), {
+      code: 'native_login_required',
+    })
+  }
 })
 
-test('generateAuthUrl setup_token uses full scope on CAI but keeps setup-token flavor', () => {
+test('generateAuthUrl setup_token asks for the login scope on the CLI consent page', () => {
   resetAuthUrlSessions()
   const spec = OAUTH_FLAVORS.setup_token
   const out = generateAuthUrl({
@@ -75,7 +65,11 @@ test('generateAuthUrl setup_token uses full scope on CAI but keeps setup-token f
   })
   assert.equal(out.flavor, 'setup_token')
   assert.match(out.auth_url, /^https:\/\/claude\.com\/cai\/oauth\/authorize\?code=true/)
-  assert.ok(out.auth_url.includes(encodeURIComponent(spec.scope).replace(/%20/g, '+')))
+  // Identity (profile/roles/bootstrap) needs user:profile, so the mint asks for
+  // the same five scopes as the normal login; only the lifetime differs.
+  assert.equal(spec.scope, FULL_OAUTH_SCOPE)
+  // Spaces are encoded as '+' by buildAuthorizationURL.
+  assert.ok(out.auth_url.includes(encodeURIComponent(FULL_OAUTH_SCOPE).replace(/%20/g, '+')))
   assert.ok(out.auth_url.includes('user%3Aprofile'))
   const session = peekAuthUrlSession(out.session_id)
   assert.equal(session.flavor, 'setup_token')
@@ -83,7 +77,7 @@ test('generateAuthUrl setup_token uses full scope on CAI but keeps setup-token f
   assert.equal(session.source, 'oauth-setup-token')
 })
 
-test('buildAuthorizationURL matches sub2api parameter order', () => {
+test('buildAuthorizationURL starts with code, client_id, and response_type in order', () => {
   const url = buildAuthorizationURL('st', 'ch')
   assert.ok(url.startsWith(`${AUTHORIZE_URL}?code=true&client_id=${CLIENT_ID}&response_type=code`))
 })
@@ -120,17 +114,53 @@ test('fake exchange writes tokens without network', async () => {
   assert.equal(cred.source, 'KIN_FAKE_SESSION_OAUTH')
   assert.match(cred.access_token, /^sk-ant-oat01-FAKE-AUTH-URL/)
   assert.equal(peekAuthUrlSession(out.session_id), null)
-  const cc = generateAuthUrl({
-    vmId: 'vm-01',
-    proxyUrl: 'socks5h://127.0.0.1:1080',
-    flavor: 'claude_code',
-  })
-  const ccCred = await exchangeAuthCode({
-    sessionId: cc.session_id,
-    code: 'pasted-code',
-    proxyUrl: 'socks5h://127.0.0.1:1080',
-    vmId: 'vm-01',
-  })
-  assert.equal(ccCred.flavor, 'claude_code')
   delete process.env.KIN_FAKE_SESSION_OAUTH
+})
+
+test('link exchange keeps every field the helper collected', () => {
+  // The helper runs the README's post-token sequence; roles, first-token date
+  // and bootstrap must survive the panel's mapping, not just the token body.
+  const token = {
+    access_token: 'oat-access',
+    refresh_token: '',
+    token_type: 'Bearer',
+    expires_in: 31_536_000,
+    scope: FULL_OAUTH_SCOPE,
+    type: 'setup-token',
+    mode: 'setup-token',
+    email: 'link@example.test',
+    account_uuid: 'acct-1',
+    org_uuid: 'org-1',
+    subscription_type: 'max',
+    rate_limit_tier: 'default_claude_max_20x',
+    organization_role: 'admin',
+    subscription_created_at: '2020-01-01T00:00:00.000Z',
+    oauth_account: { account_uuid: 'acct-1', account_email: 'link@example.test' },
+  }
+  const credential = linkCredentialFromToken(token, { flavor: 'setup_token', scope: FULL_OAUTH_SCOPE })
+  for (const key of [
+    'organization_role',
+    'subscription_created_at',
+    'oauth_account',
+    'type',
+    'mode',
+    'subscription_type',
+    'rate_limit_tier',
+  ]) {
+    assert.deepEqual(credential[key], token[key], key)
+  }
+  assert.equal(credential.email, 'link@example.test')
+  assert.equal(credential.email_address, 'link@example.test')
+  assert.equal(credential.flavor, 'setup_token')
+  assert.equal(credential.expires_at, Math.floor(Date.now() / 1000) + 31_536_000)
+})
+
+test('link exchange derives identity from the token when the helper sent none', () => {
+  const credential = linkCredentialFromToken(
+    { access_token: 'oat', scope: 'user:profile', email: 'x@example.test' },
+    { flavor: 'cai' },
+  )
+  assert.equal(credential.email, 'x@example.test')
+  assert.equal(credential.refresh_token, '')
+  assert.equal(credential.flavor, 'cai')
 })

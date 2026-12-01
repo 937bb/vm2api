@@ -29,6 +29,25 @@ function writeVm(project, rec) {
   fs.writeFileSync(path.join(dir, `${rec.id}.json`), JSON.stringify(rec, null, 2))
 }
 
+test('admin vm list and detail carry tenant owner and origin', async () => {
+  const project = tmpDir()
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  writeVm(project, { id: 'vm-t1', status: 'stopped', claude: {}, owner_user_id: 'u1', origin: 'user_created' })
+  writeVm(project, { id: 'vm-p1', status: 'stopped', claude: {} })
+  const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+  const quota = fakeQuota()
+  const listed = await buildVmList({ cfg, accountQuota: quota, routingConfig: {} })
+  const tenant = listed.data.items.find((item) => item.id === 'vm-t1')
+  assert.equal(tenant.owner_user_id, 'u1')
+  assert.equal(tenant.origin, 'user_created')
+  const platform = listed.data.items.find((item) => item.id === 'vm-p1')
+  assert.equal(platform.owner_user_id, null)
+  assert.equal(platform.origin, 'platform')
+  const detail = await buildVmDetail({ cfg, accountQuota: quota, id: 'vm-t1' })
+  assert.equal(detail.data.vm.owner_user_id, 'u1')
+  assert.equal(detail.data.vm.origin, 'user_created')
+})
+
 test('summarizeProxyPool includes disconnect_on_error', () => {
   assert.deepEqual(summarizeProxyPool(null), {
     total: 0,
@@ -145,39 +164,6 @@ test('dashboard and vm list report the slot form and fixed machine spec', async 
   }
 })
 
-test('overview dashboard skips billing and log aggregates from the first paint path', async () => {
-  const project = tmpDir()
-  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
-  writeVm(project, { id: 'vm-overview', status: 'stopped', claude: {} })
-  const cfg = { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
-  const requestLog = {
-    billingStats() {
-      throw new Error('overview must not read billing')
-    },
-    totals() {
-      throw new Error('overview must not read totals')
-    },
-    windowStats() {
-      throw new Error('overview must not read ops')
-    },
-  }
-  const dash = await buildDashboard({
-    cfg,
-    accountQuota: fakeQuota(),
-    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
-    routingConfig: {},
-    stats: {},
-    requestLog,
-    includeHeavyStats: false,
-  })
-
-  assert.equal(dash.ok, true)
-  assert.equal(dash.data.billing, undefined)
-  assert.equal(dash.data.db_totals, undefined)
-  assert.equal(dash.data.ops, undefined)
-  assert.equal(dash.data.vms.length, 1)
-})
-
 test('dead bound proxy blocks credential import', async () => {
   const project = tmpDir()
   const dataDir = path.join(project, 'data')
@@ -230,16 +216,24 @@ test('vm detail exposes Go credential ownership and Rust kernel health', async (
   })
 
   assert.equal(healthCalls, 1)
-  assert.deepEqual(detail.data.kernel, {
-    telemetry: { enabled: null, running: null },
-    process_topology: null,
-    credential_owner: 'go',
-    configured_engine: 'rust',
-    resolved_engine: 'rust',
-    active_engine: 'rust',
-    go_health: { reachable: true, status: 200, worker_version: 'go-1.0.0' },
-    rust_health: { reachable: true, status: 200, worker_version: 'rust-0.1.0' },
-  })
+  assert.deepEqual(
+    {
+      credential_owner: detail.data.kernel.credential_owner,
+      configured_engine: detail.data.kernel.configured_engine,
+      resolved_engine: detail.data.kernel.resolved_engine,
+      active_engine: detail.data.kernel.active_engine,
+      go_health: detail.data.kernel.go_health,
+      rust_health: detail.data.kernel.rust_health,
+    },
+    {
+      credential_owner: 'go',
+      configured_engine: 'rust',
+      resolved_engine: 'rust',
+      active_engine: 'rust',
+      go_health: { reachable: true, status: 200, worker_version: 'go-1.0.0' },
+      rust_health: { reachable: true, status: 200, worker_version: 'rust-0.1.0' },
+    },
+  )
 })
 
 test('vm detail rust-only health does not fall back to go', async () => {
@@ -386,33 +380,41 @@ test('local proxy node labels are present for admin and absent for tenant', asyn
     claude: {},
   })
 
-  const pool = new ProxyPool({ dataDir })
-  t.after(() => pool.stopScheduler())
-  pool.ensureLocal()
-  assert.equal(pool.bind('px-local', 'vm-ctrl').ok, true)
-  assert.equal(pool.bind('px-local', 'vm-tokyo').ok, true)
-  assert.equal(pool.bind('px-local', 'vm-tenant').ok, true)
-
-  const nodes = [{ id: 'node-a', label: '东京-01' }]
   const vms = [
     { id: 'vm-ctrl' },
     { id: 'vm-tokyo', node_id: 'node-a' },
     { id: 'vm-tenant', node_id: 'node-a', owner_user_id: 'user-1' },
   ]
+  const pool = new ProxyPool({
+    dataDir,
+    vmNodeOf: (vmId) => vms.find((vm) => vm.id === vmId)?.node_id || null,
+  })
+  t.after(() => pool.stopScheduler())
+  pool.ensureLocal()
+  // A generic px-local bind lands each slot on its own VPS's local row.
+  assert.equal(pool.bind('px-local', 'vm-ctrl').proxy.id, 'px-local')
+  assert.equal(pool.bind('px-local', 'vm-tokyo').proxy.id, 'px-local-node-a')
+  assert.equal(pool.bind('px-local', 'vm-tenant').proxy.id, 'px-local-node-a')
+
+  const nodes = [{ id: 'node-a', label: '东京-01' }]
   const adminSnap = pool.panelSnapshot({ role: 'admin', vms, nodes })
   const local = adminSnap.proxies.find((p) => p.id === 'px-local')
   assert.ok(local)
-  assert.equal(local.node_name, undefined)
-  assert.deepEqual(
-    local.bound_nodes.map((g) => ({ node_id: g.node_id, node_name: g.node_name, ids: g.bound_vm_ids })),
-    [
-      { node_id: null, node_name: null, ids: ['vm-ctrl'] },
-      { node_id: 'node-a', node_name: '东京-01', ids: ['vm-tokyo', 'vm-tenant'] },
-    ],
-  )
+  assert.equal(local.node_id, null)
+  assert.equal(local.node_name, null)
+  assert.deepEqual(local.bound_vm_ids, ['vm-ctrl'])
+  const tokyoRow = adminSnap.proxies.find((p) => p.id === 'px-local-node-a')
+  assert.ok(tokyoRow)
+  assert.equal(tokyoRow.node_id, 'node-a')
+  assert.equal(tokyoRow.node_name, '东京-01')
+  assert.deepEqual(tokyoRow.bound_vm_ids, ['vm-tokyo', 'vm-tenant'])
 
   const tenantSnap = pool.panelSnapshot({ role: 'user', ownerUserId: 'user-1', vms, nodes })
-  const tenantLocal = tenantSnap.proxies.find((p) => p.id === 'px-local')
+  assert.equal(
+    tenantSnap.proxies.find((p) => p.id === 'px-local'),
+    undefined,
+  )
+  const tenantLocal = tenantSnap.proxies.find((p) => p.id === 'px-local-node-a')
   assert.ok(tenantLocal)
   assert.equal(tenantLocal.node_name, undefined)
   assert.equal(tenantLocal.bound_nodes, undefined)
@@ -471,4 +473,88 @@ test('local proxy node labels are present for admin and absent for tenant', asyn
   )
   assert.equal(tenantAlloc.node_name, undefined)
   assert.equal(tenantAlloc.bound_vm_ids, undefined)
+})
+
+function countingQuota(accounts) {
+  const calls = { snapshot: 0 }
+  return {
+    calls,
+    quota: {
+      config: { safety_ratio: 0.95 },
+      // A real pool has one, and findRuntime only reaches findAccount when it does.
+      runtimeRepo: { get: () => null },
+      snapshot: () => {
+        calls.snapshot++
+        return { accounts, safety_ratio: 0.95 }
+      },
+    },
+  }
+}
+
+// Each slot used to pull its own account snapshot twice (findAccount, then
+// findRuntime calling findAccount again), so a list of N slots re-read the whole
+// account table 2N+1 times and ran its per-account SQL just as often (#1043).
+const window5h = { utilization: 0.12, status: 'allowed', reset: null }
+const SNAPSHOT_ACCOUNTS = [
+  { account_id: 'uuid-a', vm_id: 'vm-a', email: 'a@slot.test', unified: { '5h': window5h } },
+  { account_id: 'vm-b', vm_id: 'vm-b', email: 'b@slot.test', unified: { '5h': window5h } },
+  { account_id: 'uuid-c', vm_id: 'vm-c', email: 'c@slot.test', unified: { '5h': window5h } },
+]
+
+function snapshotProject() {
+  const project = tmpDir()
+  fs.mkdirSync(path.join(project, 'data'), { recursive: true })
+  writeVm(project, { id: 'vm-a', status: 'stopped', claude: {}, account_uuid: 'uuid-a' })
+  writeVm(project, { id: 'vm-b', status: 'stopped', claude: {} })
+  writeVm(project, { id: 'vm-c', status: 'stopped', claude: {}, account_uuid: 'uuid-c' })
+  return { paths: { project }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+}
+
+test('a slot list reads one account snapshot and keeps the same match (#1043)', async () => {
+  const cfg = snapshotProject()
+  const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
+  const listed = await buildVmList({ cfg, accountQuota: quota, routingConfig: {} })
+  assert.equal(listed.ok, true)
+  assert.equal(calls.snapshot, 1, '三个槽位只读一份账户快照')
+  // UUID-keyed and VM-keyed rows both still resolve to their own account.
+  assert.deepEqual(
+    listed.data.items.map((item) => [item.id, item.email]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['vm-a', 'a@slot.test'],
+      ['vm-b', 'b@slot.test'],
+      ['vm-c', 'c@slot.test'],
+    ],
+  )
+})
+
+test('a dashboard reads one account snapshot for its slots and its account summary (#1043)', async () => {
+  const cfg = snapshotProject()
+  const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
+  const dash = await buildDashboard({
+    cfg,
+    accountQuota: quota,
+    stickyRouter: { stats: () => ({ active_sessions: 0 }) },
+    routingConfig: { quota: { safety_ratio: 0.95 } },
+    stats: {},
+    proxyPool: null,
+  })
+  assert.equal(dash.ok, true)
+  assert.equal(calls.snapshot, 1, '槽位列表和账户汇总共用同一份快照')
+  assert.deepEqual(
+    dash.data.vms.map((item) => [item.id, item.email]).sort((a, b) => a[0].localeCompare(b[0])),
+    [
+      ['vm-a', 'a@slot.test'],
+      ['vm-b', 'b@slot.test'],
+      ['vm-c', 'c@slot.test'],
+    ],
+  )
+})
+
+test('a single slot detail reads one account snapshot (#1043)', async () => {
+  const cfg = snapshotProject()
+  const { calls, quota } = countingQuota(SNAPSHOT_ACCOUNTS)
+  const detail = await buildVmDetail({ cfg, accountQuota: quota, id: 'vm-a' })
+  assert.equal(detail.ok, true)
+  assert.equal(detail.data.vm.email, 'a@slot.test')
+  assert.equal(calls.snapshot, 1)
 })

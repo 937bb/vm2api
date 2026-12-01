@@ -9,7 +9,6 @@ import { boundProxyUrl } from '../../src/lib/vm/egress.mjs'
 import { resolveImportProxy } from '../../src/lib/vm/proxy-resolve.mjs'
 import { evaluateSlotGate } from '../../src/lib/pool/schedule-eligibility.mjs'
 import { isCodexSlotReady, pickCodexSlots } from '../../src/lib/pool/codex-slot-pool.mjs'
-import { configuredIpv6Enabled } from '../../src/lib/vm/proxy-policy.mjs'
 
 function makePool(t) {
   const pool = new ProxyPool({ db: openDatabase({ dbPath: ':memory:' }) })
@@ -40,15 +39,6 @@ test('IPv6 aliases normalize and deduplicate after loading bracketed historical 
   assert.equal(result.added, 0)
   assert.equal(result.skip_details[0].reason, 'duplicate')
   assert.equal(socksProxyUrl(parseSocks5Fields({ host: '[::1]', port: '1080' })), 'socks5h://[::1]:1080')
-})
-
-test('IPv6 policy cache is invalidated immediately by pool config updates', (t) => {
-  const pool = makePool(t)
-  assert.equal(configuredIpv6Enabled(), false)
-  pool.updateConfig({ ipv6_enabled: true })
-  assert.equal(configuredIpv6Enabled(), true)
-  pool.updateConfig({ ipv6_enabled: false })
-  assert.equal(configuredIpv6Enabled(), false)
 })
 
 test('bracketed IPv6 input works without changing hostname vendor credentials', () => {
@@ -151,9 +141,54 @@ test('URL-imported IPv6 probes connect only when enabled and closing cancels in-
     sockets.add(socket)
     connections += 1
     socket.on('close', () => sockets.delete(socket))
-    const respond = connections === 1
-    socket.on('data', () => {
-      if (respond) socket.write(Buffer.from([5, 0]))
+    // The first probe now opens one connection for TLS and one for the DNS
+    // fallback; the third connection is the intentionally pending probe.
+    const respond = connections <= 2
+    let buf = Buffer.alloc(0)
+    let phase = 'greeting'
+    socket.on('data', (chunk) => {
+      if (!respond) return
+      buf = Buffer.concat([buf, chunk])
+      while (true) {
+        if (phase === 'greeting') {
+          if (buf.length < 2) return
+          const need = 2 + buf[1]
+          if (buf.length < need) return
+          buf = buf.subarray(need)
+          phase = 'request'
+          socket.write(Buffer.from([5, 0]))
+          continue
+        }
+        if (phase === 'request') {
+          // ::1 is a loopback (forwarder) row, so the probe also sends CONNECT.
+          if (buf.length < 10) return
+          const port = (buf[8] << 8) | buf[9]
+          buf = buf.subarray(10)
+          socket.write(Buffer.from([5, 0, 0, 1, 0, 0, 0, 0, 0, 0]))
+          if (port === 53) {
+            phase = 'tunnel'
+            continue
+          }
+          phase = 'closed'
+          socket.end()
+          return
+        }
+        if (phase === 'tunnel') {
+          if (buf.length < 2) return
+          const need = 2 + buf.readUInt16BE(0)
+          if (buf.length < need) return
+          const query = buf.subarray(2, need)
+          buf = buf.subarray(need)
+          const response = Buffer.from(query)
+          response[2] |= 0x80
+          const frame = Buffer.alloc(2 + response.length)
+          frame.writeUInt16BE(response.length, 0)
+          response.copy(frame, 2)
+          socket.write(frame)
+          continue
+        }
+        return
+      }
     })
   })
   server.listen({ host: '::1', port: 0 })

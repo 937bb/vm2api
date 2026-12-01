@@ -1,5 +1,5 @@
 /**
- * Outbound cache_control breakpoint injection (sub2api parity).
+ * Outbound cache_control breakpoint injection.
  *
  * cache_ttl only retimes markers that already exist, so a caller that sends no
  * cache_control at all used to reach Anthropic with zero breakpoints and pay
@@ -24,11 +24,13 @@ import {
   minCacheableTokens,
   normalizeCacheBreakpoints,
   normalizeMessagesBreakpointMode,
+  validateCacheBreakpoints,
 } from '../../src/lib/protocol/cache-ttl.mjs'
 import { prepareAnthropicRequest } from '../../src/lib/protocol/anthropic-policy.mjs'
 import { prepareOutboundEnvelope } from '../../src/lib/protocol/outbound-attempt.mjs'
 import {
   applyCrsUnofficialPersona,
+  computeClaudeCodeFingerprint,
   detectProxiedOfficialCcFromRouting,
   isProxiedOfficialClaudeCode,
 } from '../../src/lib/identity/crs-persona.mjs'
@@ -71,6 +73,49 @@ function withRoutingFile(compatibility, fn) {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 }
+
+test('HTTP assembly preserves explicit mixed TTLs and fills omitted TTLs from config', () => {
+  for (const tailControl of [{ type: 'ephemeral', ttl: '5m' }, { type: 'ephemeral' }]) {
+    const input = {
+      model: 'claude-sonnet-5',
+      max_tokens: 256,
+      system: [{ type: 'text', text: 'cached', cache_control: { type: 'ephemeral', ttl: '1h' } }],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hello', cache_control: tailControl }] }],
+    }
+    const before = structuredClone(input)
+    for (const cacheTtl of ['5m', '1h']) {
+      const { body } = prepareOutboundEnvelope({
+        canonicalBody: input,
+        inbound: input,
+        identity: { ...IDENTITY },
+        unofficial: false,
+        officialClient: false,
+        cacheTtl,
+        cacheBreakpoints: DEFAULT_CACHE_BREAKPOINTS,
+      })
+      assert.deepEqual(body.system[0].cache_control, input.system[0].cache_control)
+      assert.deepEqual(
+        body.messages[0].content.at(-1).cache_control,
+        tailControl.ttl ? tailControl : { type: 'ephemeral', ttl: '1h' },
+      )
+    }
+    assert.deepEqual(input, before)
+  }
+})
+
+test('the selected 5m default applies to platform-added markers on an unmarked request', () => {
+  const input = {
+    model: 'claude-sonnet-5',
+    tools: [{ name: 'Read', input_schema: { type: 'object' } }],
+    messages: [{ role: 'user', content: 'hello' }],
+  }
+  const out = applyCacheBreakpoints(input, { ttl: '5m', config: DEFAULT_CACHE_BREAKPOINTS })
+  assert.deepEqual(
+    breakpoints(out).map((marker) => marker.ttl),
+    ['5m', '5m'],
+  )
+  assert.equal(breakpoints(input).length, 0)
+})
 
 test('defaults are on, and messages mode aliases normalize', () => {
   assert.deepEqual(normalizeCacheBreakpoints(undefined), { ...DEFAULT_CACHE_BREAKPOINTS })
@@ -181,11 +226,25 @@ test('an existing 5m is not overwritten when injecting 1h', () => {
   assert.equal(injectToolsTailBreakpoint(body, '1h'), body)
 })
 
-test('a cache_control without ttl is filled in place', () => {
+test('a cache_control without ttl is filled in place from default TTL', () => {
   const out = injectSystemTailBreakpoint({
     system: [{ type: 'text', text: 'x', cache_control: { type: 'ephemeral' } }],
   })
   assert.deepEqual(out.system[0].cache_control, { type: 'ephemeral', ttl: DEFAULT_CACHE_TTL })
+})
+
+test('a cache_control with ttl but missing type receives ephemeral while keeping its ttl', () => {
+  const sysOut = injectSystemTailBreakpoint(
+    { system: [{ type: 'text', text: 'x', cache_control: { ttl: '5m' } }] },
+    '1h',
+  )
+  assert.deepEqual(sysOut.system[0].cache_control, { type: 'ephemeral', ttl: '5m' })
+
+  const toolOut = injectToolsTailBreakpoint(
+    { tools: [{ name: 'Read', input_schema: {}, cache_control: { ttl: '5m', scope: 'org' } }] },
+    '1h',
+  )
+  assert.deepEqual(toolOut.tools[0].cache_control, { type: 'ephemeral', ttl: '5m', scope: 'org' })
 })
 
 test('tools tail skips server tools and deferred tools', () => {
@@ -397,9 +456,10 @@ test('over the four-breakpoint budget, message anchors are kept over system extr
 })
 
 /** The live regression: persona rebuilds system from a template, so a caller's own
-    breakpoint used to vanish and every turn re-created the cache. */
-test('a caller breakpoint on system reaches the wire through the official persona preset', () => {
-  const compat = { persona_preset: 'official', overlay_preset: 'off' }
+    breakpoint used to vanish and every turn re-created the cache. The caller system now
+    rides in the first user turn; the template harness carries the system breakpoint. */
+test('a caller system with a breakpoint still leaves a cacheable system prefix through the official persona preset', () => {
+  const compat = { persona_preset: 'official_full', overlay_preset: 'off' }
   withRoutingFile(compat, (routingFile) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-bp-home-'))
     const inbound = {
@@ -415,7 +475,15 @@ test('a caller breakpoint on system reaches the wire through the official person
       identity: IDENTITY,
       model: inbound.model,
     })
-    assert.equal(breakpoints(persona).length, 0, 'persona still drops the caller marker')
+    const personaHits = breakpoints(persona)
+    assert.ok(
+      personaHits.some((h) => h.where.startsWith('system[') && h.scope === 'global'),
+      'the 303 harness block carries the global system breakpoint',
+    )
+    assert.equal(
+      persona.messages[0].content,
+      '<system-reminder>\nYou are our internal docs bot.\n</system-reminder>\nhi',
+    )
     const envelope = prepareOutboundEnvelope({
       canonicalBody: persona,
       inbound,
@@ -428,7 +496,6 @@ test('a caller breakpoint on system reaches the wire through the official person
       homeDir: dir,
     })
     const hits = breakpoints(envelope.body)
-    assert.ok(hits.length >= 1, 'outbound body must carry at least one breakpoint')
     assert.ok(
       hits.some((h) => h.where.startsWith('system[')),
       'the system prefix must be cacheable',
@@ -468,13 +535,14 @@ test('proxied-official-CC detection is on unless explicitly disabled', () => {
 })
 
 test('a real Claude Code body behind a rewritten UA is claimed', () => {
+  const fp = computeClaudeCodeFingerprint('hi', '2.1.241')
   assert.equal(
     isProxiedOfficialClaudeCode({
       model: 'claude-sonnet-5',
       system: [
         {
           type: 'text',
-          text: 'x-anthropic-billing-header: cc_version=2.1.241.9; cc_entrypoint=cli; cch=ab; cc_prompt_id=x;',
+          text: `x-anthropic-billing-header: cc_version=2.1.241.${fp}; cc_entrypoint=cli; cch=abcde; cc_prompt_id=x;`,
         },
         { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
       ],
@@ -485,7 +553,8 @@ test('a real Claude Code body behind a rewritten UA is claimed', () => {
   )
 })
 
-test('a relay that keeps the billing block is claimed even without user_id', () => {
+test('a relay that keeps a verified desktop/sdk billing block is claimed even without user_id (while OMP/cli without user_id is rejected)', () => {
+  const fp = computeClaudeCodeFingerprint('hi', '2.1.280')
   assert.equal(
     isProxiedOfficialClaudeCode(
       {
@@ -493,7 +562,25 @@ test('a relay that keeps the billing block is claimed even without user_id', () 
         system: [
           {
             type: 'text',
-            text: 'x-anthropic-billing-header: cc_version=2.1.280.096; cc_entrypoint=cli; cch=58481;',
+            text: `x-anthropic-billing-header: cc_version=2.1.280.${fp}; cc_entrypoint=claude-desktop-3p; cch=58481;`,
+          },
+          { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+        ],
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      { 'user-agent': 'Go-http-client/1.1', 'anthropic-beta': 'claude-code-20250219' },
+    ),
+    true,
+  )
+  // OMP clone markers (<project-context><workstation>) and cli without user_id must fail closed
+  assert.equal(
+    isProxiedOfficialClaudeCode(
+      {
+        model: 'claude-opus-5-5',
+        system: [
+          {
+            type: 'text',
+            text: `x-anthropic-billing-header: cc_version=2.1.280.${fp}; cc_entrypoint=cli; cch=58481;`,
           },
           { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
           { type: 'text', text: '<project-context>\n<workstation>\n- OS: linux\n' },
@@ -502,7 +589,7 @@ test('a relay that keeps the billing block is claimed even without user_id', () 
       },
       { 'user-agent': 'Go-http-client/1.1', 'anthropic-beta': 'claude-code-20250219' },
     ),
-    true,
+    false,
   )
 })
 
@@ -590,12 +677,17 @@ test('the local-agent stealth prefix stays unofficial even with a billing block'
 
 test('a claimed body reaches the wire with its own breakpoints and none from us', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-bp-proxied-'))
+  const fp = computeClaudeCodeFingerprint('hi', '2.1.241')
   const body = {
     model: 'claude-sonnet-5',
     max_tokens: 128000,
     system: [
-      { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1.241.9; cc_entrypoint=cli;' },
-      { type: 'text', text: 'caller prompt', cache_control: { type: 'ephemeral', ttl: '1h' } },
+      { type: 'text', text: `x-anthropic-billing-header: cc_version=2.1.241.${fp}; cc_entrypoint=cli; cch=abcde;` },
+      {
+        type: 'text',
+        text: "You are Claude Code, Anthropic's official CLI for Claude.",
+        cache_control: { type: 'ephemeral', ttl: '1h' },
+      },
     ],
     metadata: { user_id: OFFICIAL_USER_ID },
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
@@ -625,4 +717,54 @@ test('probe and admin paths that pass no config are unchanged', () => {
     messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
   })
   assert.equal(breakpoints(out).length, 0)
+})
+
+test('applyCacheBreakpoints and prepareAnthropicRequest fill omitted tool TTLs from 1h config while respecting explicit 5m', () => {
+  const inbound = {
+    model: 'claude-sonnet-5',
+    max_tokens: 256,
+    tools: [
+      { name: 'read_file', input_schema: { type: 'object' } },
+      { name: 'user_ask', input_schema: { type: 'object' }, cache_control: { type: 'ephemeral' } },
+    ],
+    system: [{ type: 'text', text: 'caller prompt '.repeat(300), cache_control: { type: 'ephemeral' } }],
+    messages: [{ role: 'user', content: 'hello' }],
+  }
+  const rebuilt = {
+    ...inbound,
+    system: [{ type: 'text', text: 'rebuilt prompt '.repeat(300) }],
+  }
+
+  const out = applyCacheBreakpoints(rebuilt, {
+    ttl: '1h',
+    config: DEFAULT_CACHE_BREAKPOINTS,
+    inbound,
+  })
+  assert.doesNotThrow(() => validateCacheBreakpoints(out))
+  assert.deepEqual(out.tools.at(-1).cache_control, { type: 'ephemeral', ttl: '1h' })
+  assert.equal(out.system[0].cache_control.ttl, '1h')
+  assert.equal(out.messages[0].content[0].cache_control.ttl, '1h')
+
+  const prepared = prepareAnthropicRequest(rebuilt, {
+    unofficial: true,
+    cacheTtl: '1h',
+    cacheBreakpoints: DEFAULT_CACHE_BREAKPOINTS,
+    inbound,
+  })
+  assert.doesNotThrow(() => validateCacheBreakpoints(prepared))
+  assert.equal(prepared.system[0].cache_control.ttl, '1h')
+
+  // An explicit 5m tool marker still keeps subsequent breakpoints at 5m.
+  const explicitFive = structuredClone(inbound)
+  explicitFive.tools[1].cache_control = { type: 'ephemeral', ttl: '5m' }
+  const rebuiltFive = { ...explicitFive, system: [{ type: 'text', text: 'rebuilt prompt '.repeat(300) }] }
+  const outFive = applyCacheBreakpoints(rebuiltFive, {
+    ttl: '1h',
+    config: DEFAULT_CACHE_BREAKPOINTS,
+    inbound: explicitFive,
+  })
+  assert.doesNotThrow(() => validateCacheBreakpoints(outFive))
+  assert.deepEqual(outFive.tools.at(-1).cache_control, { type: 'ephemeral', ttl: '5m' })
+  assert.equal(outFive.system[0].cache_control.ttl, '5m')
+  assert.equal(outFive.messages[0].content[0].cache_control.ttl, '5m')
 })

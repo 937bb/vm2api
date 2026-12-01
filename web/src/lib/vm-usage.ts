@@ -1,7 +1,8 @@
 import type { BillingAccountRow } from '@/types/panel-overview'
+import type { WindowEstimate } from '@/types/panel-pricing'
 import type { UsageAccountRow } from '@/types/panel-usage'
-import type { Vm } from '@/types/panel-vm'
-import { isCodexVm } from '@/lib/vm-kind'
+import type { Vm, VmClosedWindow } from '@/types/panel-vm'
+import { fmtNum, fmtUsd } from '@/lib/format'
 
 function num(v: unknown): number {
   const n = Number(v)
@@ -115,7 +116,8 @@ export function vmTodayView(vm: Vm, accounts?: UsageAccountRow[]): Vm {
       today_output_tokens: dashOut,
       today_cache_read_tokens: dashRead,
       today_cache_creation_tokens: dashWrite,
-      today_tokens: num(vm.today_tokens) || dashInn + dashOut,
+      today_tokens:
+        num(vm.today_tokens) || dashInn + dashOut + dashRead + dashWrite,
     }
   }
 
@@ -126,21 +128,26 @@ export function vmTodayView(vm: Vm, accounts?: UsageAccountRow[]): Vm {
     today_output_tokens: dashOut || accOut,
     today_cache_read_tokens: Math.max(dashRead, accRead),
     today_cache_creation_tokens: Math.max(dashWrite, accWrite),
-    today_tokens: (dashInn || accInn) + (dashOut || accOut),
+    today_tokens:
+      num(vm.today_tokens) ||
+      num(acc?.today_tokens) ||
+      (dashInn || accInn) +
+        (dashOut || accOut) +
+        Math.max(dashRead, accRead) +
+        Math.max(dashWrite, accWrite),
     today_cost: Math.max(dashCost, accCost),
     cache_hit_rate: vm.cache_hit_rate ?? null,
   }
 }
 
-/** `null` means no prompt tokens at all — distinct from a real 0% hit rate. */
+/** `null` means no prompt tokens at all — distinct from a real 0% hit rate.
+ *  Input is disjoint (excludes cache) on every platform. */
 export function cacheHitPct(
   input: unknown,
   read: unknown,
-  write: unknown,
-  scheme: 'anthropic' | 'openai' = 'anthropic'
+  write: unknown
 ): number | null {
-  const prompt =
-    scheme === 'openai' ? num(input) : num(input) + num(read) + num(write)
+  const prompt = num(input) + num(read) + num(write)
   if (!prompt) return null
   return Math.min(100, (num(read) / prompt) * 100)
 }
@@ -156,8 +163,7 @@ export function vmCacheHitPct(
   return cacheHitPct(
     row.today_input_tokens,
     row.today_cache_read_tokens,
-    row.today_cache_creation_tokens,
-    isCodexVm(vm) ? 'openai' : 'anthropic'
+    row.today_cache_creation_tokens
   )
 }
 
@@ -174,7 +180,12 @@ export function vmTodayStats(vm: Vm, accounts?: UsageAccountRow[]) {
     row,
     today: num(row.today_cost),
     req: num(row.today_requests),
-    tok: num(row.today_tokens) || inn + out,
+    tok:
+      num(row.today_tokens) ||
+      inn +
+        out +
+        num(row.today_cache_read_tokens) +
+        num(row.today_cache_creation_tokens),
     inn,
     out,
     read: num(row.today_cache_read_tokens),
@@ -224,14 +235,144 @@ export function vmWindowCosts(
   }
 }
 
-/**
- * 账号累计官方价费用。`/api/panel/vms` 不带任何费用字段，累计值只在 `/usage`
- * 账号行和 `/dashboard` 的槽位里；两边都可能缺，取较大者，和 `vmTodayView`
- * 同一取舍——累计只增不减，较小的一定是过期或缺失。
- */
+/** 5h / 7d 窗口 token（含缓存）。取值顺序同 `vmWindowCosts`。 */
+export function vmWindowTokens(
+  vm: Vm,
+  accounts?: UsageAccountRow[]
+): { h5: number; d7: number } {
+  const acc = usageAccountForVm(vm, accounts)
+  return {
+    h5: num(acc?.window_5h_tokens ?? vm.window_5h_tokens),
+    d7: num(acc?.window_7d_tokens ?? vm.window_7d_tokens),
+  }
+}
+
 export function vmTotalCost(vm: Vm, accounts?: UsageAccountRow[]): number {
+  if (vm.lifetime_usage) return vm.lifetime_usage.cost
   return Math.max(
     num(vm.total_cost),
     num(usageAccountForVm(vm, accounts)?.total_cost)
   )
+}
+
+/** 累计 token，与 `vmTotalCost` 同源同取舍。 */
+export function vmTotalTokens(vm: Vm, accounts?: UsageAccountRow[]): number {
+  if (vm.lifetime_usage) return vm.lifetime_usage.tokens
+  return Math.max(
+    num(vm.total_tokens),
+    num(usageAccountForVm(vm, accounts)?.total_tokens)
+  )
+}
+
+export type VmLedgerRow = {
+  key: '5h' | '7d' | 'total'
+  label: string
+  /** 总计行口径的完整措辞，作为悬停提示补充 `label`，不承载 `label` 缺少的信息。 */
+  note?: string
+  cost: number
+  tokens: number
+}
+
+/** 一台槽位的费用与 token 只走这一份：5H / 7D 窗口 + 账号总计。 */
+export function vmCostLedger(
+  vm: Vm,
+  accounts?: UsageAccountRow[]
+): VmLedgerRow[] {
+  const cost = vmWindowCosts(vm, accounts)
+  const tok = vmWindowTokens(vm, accounts)
+  return [
+    { key: '5h', label: '5H', cost: cost.h5, tokens: tok.h5 },
+    { key: '7d', label: '7D', cost: cost.d7, tokens: tok.d7 },
+    {
+      key: 'total',
+      // 两种口径不能共用一个标签：`账号总计` 是账号全生命周期的真实总额，
+      // `日志合计` 只是尚未被裁剪的日志之和，是个下界。把两者都写成「总计」会把
+      // 一个下界说成全部，而区分只留在 `note`（`title` 原生提示）里——触屏没有悬停、
+      // 这里是 `<td>`/`<span>` 本就不可聚焦、屏幕阅读器对非交互元素的 `title`
+      // 播报也不一致，于是「这个数完不完整」在这些场景里直接消失。
+      // 可见文本保留区分，同时让最长的标签从 `保留日志合计`(6) 缩到 4 个字。
+      label: vm.lifetime_usage ? '账号总计' : '日志合计',
+      note: vm.lifetime_usage ? '账号总计' : '保留日志合计',
+      cost: vmTotalCost(vm, accounts),
+      tokens: vmTotalTokens(vm, accounts),
+    },
+  ]
+}
+
+export const ESTIMATE_STATUS_ZH: Record<WindowEstimate['status'], string> = {
+  ok: '估算有效',
+  no_data: '无用量读数',
+  no_reset: '无重置时间',
+  log_gap: '日志未覆盖窗口',
+  low_usage: '用量<5%',
+  unpriced: '窗口内有未定价请求',
+}
+
+const ESTIMATE_CAVEAT = '按官方价估算；账号在网关外使用会偏低'
+
+export function estimateTooltip(
+  est: WindowEstimate | null | undefined
+): string {
+  const bits = [est ? ESTIMATE_STATUS_ZH[est.status] : '暂无估算']
+  if (est?.total_tokens != null && Number.isFinite(est.total_tokens)) {
+    bits.push(`约 ${fmtNum(est.total_tokens)} tok`)
+  }
+  bits.push(ESTIMATE_CAVEAT)
+  return bits.join('\n')
+}
+
+export function formatWindowSpend(
+  spent: number,
+  est: WindowEstimate | null | undefined
+): { costText: string; remainText: string; tooltip: string } {
+  const tooltip = estimateTooltip(est)
+  const spentUsd = fmtUsd(est?.spent_usd ?? spent, 2)
+  if (!est) {
+    return {
+      costText: spent > 0 ? fmtUsd(spent, 2) : '',
+      remainText: '',
+      tooltip,
+    }
+  }
+  if (est.status !== 'ok') {
+    return {
+      costText: `${spentUsd} / —`,
+      remainText: '—',
+      tooltip,
+    }
+  }
+  const total =
+    est.total_usd == null || !Number.isFinite(est.total_usd)
+      ? '—'
+      : fmtUsd(est.total_usd, 2)
+  const remain =
+    est.remaining_usd == null || !Number.isFinite(est.remaining_usd)
+      ? '—'
+      : `余 ${fmtUsd(est.remaining_usd, 2)}`
+  return {
+    costText: `${spentUsd} / ≈${total}`,
+    remainText: remain,
+    tooltip,
+  }
+}
+
+/** 窗口起止 `MM-DD HH:mm – HH:mm`；跨天时结束端也带日期。本地时区，与重置时刻同口径。 */
+export function fmtWindowSpan(start: string, end: string): string {
+  const a = new Date(start)
+  const b = new Date(end)
+  if (!Number.isFinite(a.getTime()) || !Number.isFinite(b.getTime())) return '—'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const day = (d: Date) => `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  const clock = (d: Date) => `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const tail = day(a) === day(b) ? clock(b) : `${day(b)} ${clock(b)}`
+  return `${day(a)} ${clock(a)} – ${tail}`
+}
+
+/** 上个窗口一行说明：起止 · 官方价花费 · 请求数。 */
+export function closedWindowHint(w: VmClosedWindow): string {
+  return [
+    fmtWindowSpan(w.start, w.end),
+    fmtUsd(w.total_cost, 2),
+    `${fmtNum(w.requests)} req`,
+  ].join(' · ')
 }

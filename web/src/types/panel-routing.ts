@@ -7,6 +7,14 @@ export type PersonaPreset = 'official' | 'official_full' | 'zero' | 'custom'
 export type OverlayPreset = 'off' | 'official' | 'minimal' | 'custom'
 
 /**
+ * `routing.inference.session_idle_ttl_seconds`。
+ * kernel 原生 sticky 槽空闲秒数，不是流空闲，也不是池账号绑定 TTL。
+ */
+export const SESSION_IDLE_TTL_SECONDS_MIN = 1
+export const SESSION_IDLE_TTL_SECONDS_MAX = 86400
+export const SESSION_IDLE_TTL_SECONDS_DEFAULT = 600
+
+/**
  * persona / overlay 模板的一个 system 块。
  * `id` / `note` / `drop_if_empty` / `hide` 是 meta，渲染时被剥离；
  * 只有 `type` / `text` / `cache_control` 会到达 Anthropic。
@@ -24,12 +32,40 @@ export type PersonaBlock = {
   cache_control?: { type?: string; ttl?: string; [key: string]: unknown }
   [key: string]: unknown
 }
+export type BackupDbEngine = 'postgres' | 'sqlite'
+
+export type BackupIncludes = {
+  db?: boolean
+  engine?: BackupDbEngine
+  format?: string
+  vms?: number
+  config?: number
+}
+
 export type BackupItem = {
   id: string
   created_at?: string
-  size?: number
-  note?: string
   kind?: string
+  status?: string
+  file_name?: string | null
+  size?: number
+  size_bytes?: number | null
+  file_exists?: boolean
+  includes?: BackupIncludes | null
+  error?: string | null
+  note?: string | null
+}
+
+export type BackupScheduleConfig = {
+  enabled: boolean
+  interval_hours: number
+  retention: number
+}
+
+export type BackupConfigPayload = {
+  ok?: boolean
+  config?: BackupScheduleConfig
+  next_auto_at?: string | null
 }
 /** `GET/PUT /api/panel/distill`。协议入口蒸馏拦截规则。 */
 export type DistillRules = {
@@ -46,7 +82,11 @@ export type DistillRules = {
     min_max_tokens: number
     require_no_tools: boolean
     require_single_turn: boolean
+    /** 结构收割用的赛题正则。空字符串表示不做这项。 */
+    contest_pattern: string
   }
+  /** 官方客户端和 0 注入也拦。面板删掉即停，不会被代码补回。 */
+  hard_needles: string[]
   needles: string[]
   /** Extra regexes. Built-in distillation / CoT patterns live on the hard rules. */
   patterns: string[]
@@ -73,6 +113,35 @@ export type RefusalDeviceBlock = {
   source_request_id: string | null
   fingerprint: string | null
   reason: string | null
+  subject_kind: 'device' | 'session'
+  identity_value: string
+  session_id: string | null
+  violations: number
+  expires_at: string | null
+}
+
+export type RiskAuditPolicy = {
+  ban_steps: number[]
+  blocked_tools: { name: string; message: string }[]
+  block_system_prompt_rewrite: boolean
+  upstream_policy_phrases: string[]
+  downgrade_pool: string
+  downgrade_endpoint: string
+  downgrade_model: string
+  route_margin: number
+  model_margin: number
+}
+
+export type RefusalSessionBlock = {
+  session_id: string
+  first_seen_at: string
+  last_seen_at: string
+  hit_count: number
+  source_request_id: string | null
+  account_id: string | null
+  model: string | null
+  preview: string | null
+  reason: string | null
 }
 
 export type RefusalGuardConfig = {
@@ -81,10 +150,15 @@ export type RefusalGuardConfig = {
   /** 80、85、90 或 95。 */
   similarity: number
   device_block_enabled: boolean
+  risk_audit: RiskAuditPolicy
+  /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
+  session_block_enabled: boolean
   count: number
   items: RefusalGuardItem[]
   device_count: number
   devices: RefusalDeviceBlock[]
+  session_count: number
+  sessions: RefusalSessionBlock[]
 }
 
 export type PolicyQuestion = {
@@ -101,12 +175,64 @@ export type PolicyRule = {
   source: string
   enabled: boolean
 }
+
+/** 账号范围里的一个可选项：`3` 是当前槽位数，`none` 表示「没有该字段」。 */
+export type JevScopeOption = {
+  id: string
+  label: string
+  count: number
+}
+
+/** 面板用来算「当前范围命中几个槽位」的槽位清单（`GET /api/panel/jev-intercept`）。 */
+export type JevScopeAccount = {
+  id: string
+  email: string | null
+  name: string | null
+  platform: string | null
+  plan_type: string | null
+  account_tier?: string | null
+  /** `claude:max` / `gpt:plus`. The chip id. */
+  scope_key?: string
+  type?: string
+  schedulable: boolean
+}
+
+export type JevScopeInventory = {
+  account_platform_plan_options?: JevScopeOption[]
+  account_type_options?: JevScopeOption[]
+  account_plan_type_options?: JevScopeOption[]
+  accounts_total: number
+  accounts: JevScopeAccount[]
+}
+
+export type JevEndpointKey = {
+  number: number
+  masked_key: string
+  key_fingerprint: string
+  retired: boolean
+  paused_reason?: 'auth' | 'rate_limited' | 'overloaded' | null
+  seconds_left?: number | null
+  status?: string
+  last_http_status?: number | null
+}
+
+export type JevEndpoint = {
+  base_url: string
+  keys: JevEndpointKey[]
+}
+
 /** `GET/PUT /api/panel/jev-intercept`。决策模型与硬正则。密钥只回 api_key_set。 */
 export type JevInterceptConfig = {
   enabled: boolean
   hard_regex_enabled: boolean
   /** GPT / Codex 请求是否过拦截关卡，默认 false。 */
   openai_platform_enabled: boolean
+  /** 账号范围。空 = 所有账号都进关卡。平台+套餐与指定账号取并集。 */
+  account_platform_plans: string[]
+  account_types: string[]
+  account_plan_types: string[]
+  account_ids: string[]
+  account_scope?: JevScopeInventory
   provider: 'jev' | 'laya' | 'modernbert'
   providers?: {
     id: string
@@ -132,6 +258,7 @@ export type JevInterceptConfig = {
   timeout_ms: number
   api_key_set: boolean
   api_key_count: number
+  endpoints?: JevEndpoint[]
   safety_instruction: string
   question_ids: string[]
   question_bank?: PolicyQuestion[]
@@ -160,6 +287,10 @@ export type NotifyEvents = {
   invalid: boolean
   account_down: boolean
   account_up: boolean
+  vm_down: boolean
+  jev_paused: boolean
+  jev_resumed: boolean
+  jev_http_400_burst: boolean
 }
 
 export type NotifyTelegramConfig = {
@@ -168,6 +299,36 @@ export type NotifyTelegramConfig = {
   bot_token: string
   bot_token_set?: boolean
   chat_id: string
+}
+
+export type NotifyWecomConfig = {
+  enabled: boolean
+  /** 企业微信群机器人 webhook 地址或 key；GET 永远为空，仅以 webhook_set 表示已配置。 */
+  webhook: string
+  webhook_set?: boolean
+  mention_all: boolean
+}
+
+export type NotifyFeishuConfig = {
+  enabled: boolean
+  webhook: string
+  webhook_set?: boolean
+  secret: string
+  secret_set?: boolean
+  clear_secret?: boolean
+}
+
+export type NotifyEmailConfig = {
+  enabled: boolean
+  host: string
+  port: number
+  secure: boolean
+  user: string
+  /** GET 永远为空；保存后只通过 pass_set 表示已配置，禁止回显。 */
+  pass: string
+  pass_set?: boolean
+  from: string
+  to: string[]
 }
 
 /** `GET /routing -> notify` 与 `GET /notify -> config` 的脱敏通知配置。 */
@@ -181,7 +342,9 @@ export type NotifyConfig = {
   console_url: string
   events: NotifyEvents
   telegram: NotifyTelegramConfig
-  email?: Record<string, unknown>
+  wecom: NotifyWecomConfig
+  feishu: NotifyFeishuConfig
+  email?: NotifyEmailConfig
 }
 
 export type NotifyStatus = {
@@ -190,10 +353,17 @@ export type NotifyStatus = {
   last_events?: { type?: string; title?: string }[]
   last_error?: string | null
   last_run_at?: string | null
-  channels?: { email?: boolean; telegram?: boolean; any?: boolean }
+  channels?: {
+    email?: boolean
+    telegram?: boolean
+    wecom?: boolean
+    feishu?: boolean
+    any?: boolean
+  }
 }
 
 export type BackupsPayload = {
+  engine?: BackupDbEngine
   items?: BackupItem[]
 }
 
@@ -205,8 +375,16 @@ export type VmRoutingSmbios = {
   family: string
 }
 
+export type VmDefaultPlatform = 'anthropic' | 'openai'
+export type VmDefaultDataplane = 'wrap' | 'crag'
+
 export type VmRoutingConfig = {
+  default_platform: VmDefaultPlatform
+  default_dataplane: VmDefaultDataplane
   default_runtime: RuntimeType
+  default_kernel: string
+  default_region: string
+  default_locale: string
   memory: string
   vcpus: number
   disk_gb: number
@@ -214,4 +392,22 @@ export type VmRoutingConfig = {
   smbios: VmRoutingSmbios
   mac_oui: string
   allow_tcg: boolean
+}
+
+/** `routing.websocket`：全局推理 WebSocket 总闸，不影响终端/集群 WS。 */
+export type RoutingWebsocketConfig = {
+  enabled: boolean
+}
+
+/** `routing.codex.upstream_transport`。任一 WS 闸关闭时实际强制 HTTP。 */
+export type CodexUpstreamTransport = 'prefer_websocket' | 'http'
+
+/** `routing.codex.client_features`：安装 UUID / client_metadata，默认关。 */
+export type CodexClientFeatures = {
+  enabled: boolean
+}
+
+/** `routing.codex.analytics`：官方 analytics-events，默认关。 */
+export type CodexAnalyticsConfig = {
+  enabled: boolean
 }

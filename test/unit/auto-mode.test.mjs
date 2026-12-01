@@ -1,7 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { classifierFixture } from '../fixtures/auto-mode.mjs'
-import { prepareCliHopBody, prepareOutboundAttempt } from '../../src/lib/protocol/outbound-attempt.mjs'
+import {
+  prepareCliHopBody,
+  prepareOutboundAttempt,
+  prepareOutboundEnvelope,
+} from '../../src/lib/protocol/outbound-attempt.mjs'
+import { finalizeWorkerPayload } from '../../src/lib/transport/go-worker-client.mjs'
 import {
   classifyClaudeRequestPurpose,
   prepareClassifierBody,
@@ -14,12 +20,13 @@ import { isOfficialClaudeCodeTraffic, isProxiedOfficialClaudeCode } from '../../
 const context = { purpose: 'auto_mode_classifier', format: 'xml', stage: 'xml_s1' }
 test('classifier assembly retains caller fields across both outbound paths', () => {
   const input = classifierFixture()
+  input.messages.unshift({ role: 'user', content: [{ ...input.system[0], text: 'Fixture project instructions' }] })
   for (const body of [
     prepareCliHopBody(input, { requestContext: context }),
     prepareOutboundAttempt({ canonicalBody: input, identity: {}, requestContext: context }).body,
   ]) {
     assert.deepEqual(body.thinking, input.thinking)
-    assert.equal(body.temperature, 0)
+    assert.equal(body.temperature, 1)
     assert.equal(body.max_tokens, 64)
     assert.deepEqual(body.system, input.system)
     assert.deepEqual(body.messages, input.messages)
@@ -28,6 +35,33 @@ test('classifier assembly retains caller fields across both outbound paths', () 
     assert.equal(body.context_management, undefined)
     assert.equal(body.request_context, undefined)
   }
+})
+
+test('classifier outbound skips thinking_display rewrite on envelope and worker finalize', () => {
+  const input = {
+    ...classifierFixture({ model: 'claude-sonnet-5-5' }),
+    thinking: { type: 'adaptive', display: 'omitted' },
+  }
+  const prepared = prepareClassifierBody(input)
+  const envelope = prepareOutboundEnvelope({
+    requestContext: context,
+    canonicalBody: input,
+    inbound: input,
+    identity: {},
+    unofficial: true,
+    stream: true,
+  })
+  assert.equal(envelope.body.thinking.display, 'omitted')
+  const exec = { homeDir: '', vm: { claude: { mode: 'setup-token', scope: 'user:inference' } } }
+  const worker = finalizeWorkerPayload({
+    body: prepared,
+    reqHeaders: {},
+    exec,
+    identity: null,
+    requestContext: context,
+    cliHop: true,
+  })
+  assert.equal(worker.body.thinking.display, 'omitted')
 })
 
 for (const verdict of ['block', 'severity'])
@@ -47,19 +81,37 @@ for (const verdict of ['block', 'severity'])
         format: 'xml',
         stage,
       })
-      for (const max_tokens of [64, 256, 4096, 345]) {
+      for (const max_tokens of [64, 256, 8192, 345]) {
         const body = prepareClassifierBody({ ...input, max_tokens })
         assert.equal(body.max_tokens, max_tokens)
-        assert.equal(body.temperature, 0)
+        assert.equal(body.temperature, 1)
         assert.deepEqual(body.stop_sequences, input.stop_sequences)
       }
     })
 
+const STRICT_DEVICE_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90'
+const STRICT_SESSION_ID = '11111111-2222-4333-8444-555555555555'
+
 test('#220 severity classifier without billing is official CLI traffic', () => {
   const input = classifierFixture({ verdict: 'severity' })
-  input.metadata = { user_id: { device_id: 'fixture-device', session_id: 'fixture-session' } }
+  input.metadata = { user_id: { device_id: STRICT_DEVICE_ID, session_id: STRICT_SESSION_ID } }
   input.system.push({ type: 'text', text: '## Session Context\nCWD: /work' })
-  const headers = { 'user-agent': 'claude-cli/2.1.283 (external, cli)' }
+  const headers = {
+    'user-agent': 'claude-cli/2.1.283 (external, cli)',
+    'x-app': 'cli',
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+    'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+    'x-stainless-lang': 'js',
+    'x-stainless-os': 'Linux',
+    'x-stainless-arch': 'x64',
+    'x-stainless-runtime': 'node',
+    'x-stainless-runtime-version': 'v26.12.1',
+    'x-stainless-package-version': '0.128.0',
+    'x-stainless-retry-count': '0',
+    'x-stainless-timeout': '600',
+    'x-claude-code-session-id': STRICT_SESSION_ID,
+  }
   assert.equal(isOfficialClaudeCodeTraffic(headers, input), true)
   assert.deepEqual(classifyClaudeRequestPurpose(input, { officialTraffic: true }), context)
   const body = prepareClassifierBody(input)
@@ -106,6 +158,20 @@ test('recognizes the actual string encoding of WebSearch, WebFetch and JSONL act
   assert.equal(classifyClaudeRequestPurpose(input, { officialTraffic: true }), null)
 })
 
+test('a trailing JSONL user record requires a tool record inside the XML transcript', () => {
+  const input = classifierFixture()
+  const user = '{"user":"fixture follow-up"}'
+  const tool = '{"Bash":"date"}'
+  const classify = (content) =>
+    classifyClaudeRequestPurpose({ ...input, messages: [{ role: 'user', content }] }, { officialTraffic: true })
+  for (const history of [user, 'Some ordinary prose', '{"Bash":"date"', '{"Bash":42}']) {
+    assert.equal(classify(`<transcript>\n${history}\n${user}\n</transcript>`), null)
+  }
+  assert.equal(classify(`${tool}\n<transcript>\n${user}\n</transcript>`), null)
+  assert.equal(classify(`<transcript>\n${tool}\n{"user":\n</transcript>`), null)
+  assert.deepEqual(classify(`<transcript>\n${tool}\n${user}\n</transcript>`), context)
+})
+
 test('strong classifier rules identify relayed official traffic without billing', () => {
   for (const [format, verdict] of [
     ['xml', 'block'],
@@ -113,7 +179,7 @@ test('strong classifier rules identify relayed official traffic without billing'
     ['tool', 'block'],
   ]) {
     const input = classifierFixture({ format, verdict })
-    input.metadata = { user_id: { device_id: 'fixture-device', session_id: 'fixture-session' } }
+    input.metadata = { user_id: { device_id: STRICT_DEVICE_ID, session_id: STRICT_SESSION_ID } }
     const headers = { 'user-agent': 'Go-http-client/1.1', 'anthropic-beta': 'claude-code-20250219' }
     assert.equal(isProxiedOfficialClaudeCode(input, headers), true)
     assert.equal(
@@ -142,7 +208,7 @@ test('phrase, same-name tool, short budget or public context cannot set purpose'
     {
       model: 'claude-sonnet-4-6',
       max_tokens: 64,
-      temperature: 0,
+      temperature: 1,
       request_context: context,
       messages: [{ role: 'user', content: 'search' }],
     },
@@ -150,7 +216,7 @@ test('phrase, same-name tool, short budget or public context cannot set purpose'
     assert.equal(classifyClaudeRequestPurpose(input, { officialTraffic: true }), null)
 })
 
-for (const model of ['claude-sonnet-5', 'claude-sonnet-5-5', 'claude-opus-5.5'])
+for (const model of ['claude-sonnet-5-5', 'claude-opus-5.5'])
   test(`${model} XML headroom is bounded and applied once`, () => {
     const input = classifierFixture({ model })
     const body = prepareClassifierBody(input)
@@ -168,6 +234,15 @@ for (const model of ['claude-sonnet-5', 'claude-sonnet-5-5', 'claude-opus-5.5'])
       (e) => e.status === 400 && e.body.error.code === 'classifier_model_incompatible',
     )
   })
+
+test('optional-thinking classifiers preserve an explicit disabled budget and forced tool selection', () => {
+  const input = classifierFixture({ model: 'claude-sonnet-5', format: 'tool' })
+  const body = prepareClassifierBody(input)
+  assert.deepEqual(body.thinking, input.thinking)
+  assert.equal(body.max_tokens, input.max_tokens)
+  assert.deepEqual(body.tool_choice, input.tool_choice)
+  assert.equal(body.temperature, input.temperature)
+})
 
 test('unknown capabilities fail explicitly and never substitute a model', () => {
   assert.throws(
@@ -219,4 +294,22 @@ test('classifier incompatibilities preserve code and remain request scoped', () 
     assert.equal(policy.action, 'stop')
     assert.equal(policy.cooldownUntil, null)
   }
+})
+
+test('classifier error diagnostics retain provider refusal details without changing the error response', () => {
+  const { mapProtocolClientError } = createHandleProtocol({})
+  const details = { type: 'refusal', category: 'reasoning_extraction', explanation: 'Synthetic refusal.' }
+  const result = {
+    status: 502,
+    stopReason: 'refusal',
+    stopDetails: details,
+    body: { type: 'error', error: { type: 'api_error', message: 'native request completed without response content' } },
+  }
+  const logBag = { classifier: { purpose: 'auto_mode_classifier', stage: 'xml_s2' } }
+  const mapped = mapProtocolClientError(result, logBag, 'upstream_error')
+  assert.equal(mapped.status, 502)
+  assert.equal(logBag.classifier.error.stop_reason, 'refusal')
+  assert.deepEqual(logBag.classifier.error.stop_details, details)
+  assert.equal(logBag.classifier.error.status, 502)
+  assert.equal(mapped.body.error.stop_details, undefined)
 })

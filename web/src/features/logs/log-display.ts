@@ -22,11 +22,18 @@ export async function copyText(text: string) {
 // ---------- 状态码 ----------
 
 /** 状态 badge 配色（hub `getStatusBadgeClassName`）。null = 无状态码。 */
-const INCOMPLETE_SUCCESS_BADGE =
+const COMMITTED_FAILURE_BADGE =
   'bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-700'
 
-/** Downstream already committed HTTP 2xx, but the stream/body did not finish. */
-export function isIncompleteCommitted(
+/**
+ * Downstream already committed HTTP 2xx, but the stream ended in a failed
+ * terminal — `incomplete`, or a `rejected` the gateway only learned about
+ * mid-stream (a local kernel queue timeout, say). Same success/failure cut as
+ * `chainItemStatus`: `verified` passes, any other recorded terminal does not.
+ * An unrecorded terminal keeps the plain status colour, so older rows that
+ * never stored one are not reclassified as failures.
+ */
+export function isCommittedFailure(
   statusCode: number | null,
   finalState: string | null | undefined
 ): boolean {
@@ -34,7 +41,9 @@ export function isIncompleteCommitted(
     statusCode != null &&
     statusCode >= 200 &&
     statusCode < 300 &&
-    finalState === 'incomplete'
+    finalState != null &&
+    finalState !== '' &&
+    finalState !== 'verified'
   )
 }
 
@@ -42,8 +51,7 @@ export function statusBadgeClass(
   statusCode: number | null,
   finalState: string | null | undefined = null
 ): string {
-  if (isIncompleteCommitted(statusCode, finalState))
-    return INCOMPLETE_SUCCESS_BADGE
+  if (isCommittedFailure(statusCode, finalState)) return COMMITTED_FAILURE_BADGE
   if (statusCode != null) {
     if (statusCode >= 200 && statusCode < 300)
       return 'bg-green-100 text-green-700 border-green-300 dark:bg-green-900/30 dark:text-green-400 dark:border-green-700'
@@ -62,13 +70,163 @@ export function statusBadgeTooltip(
   finalState: string | null | undefined,
   errorCode: string | null | undefined
 ): string | null {
-  if (!isIncompleteCommitted(statusCode, finalState)) return null
+  if (!isCommittedFailure(statusCode, finalState)) return null
   const state = terminalStateLabel(finalState ?? null) || '响应未完整结束'
   return errorCode ? `${state}（${errorCode}）` : state
 }
 
 export function isSuccessStatus(statusCode: number | null): boolean {
   return statusCode != null && statusCode >= 200 && statusCode < 300
+}
+
+// ---------- 在飞态（In-Flight）与稳定行键 ----------
+
+const LIVE_PHASE_LABELS: Record<string, string> = {
+  routing: '路由中',
+  queued: '排队中',
+  retrying: '重试中',
+  streaming: '输出中',
+  finalizing: '收尾中',
+}
+
+const LIVE_PHASE_BADGE_STYLES: Record<string, string> = {
+  routing:
+    'bg-blue-100 text-blue-700 border-blue-300 dark:bg-blue-900/30 dark:text-blue-300 dark:border-blue-700',
+  queued:
+    'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-900/40 dark:text-slate-300 dark:border-slate-700',
+  retrying:
+    'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700',
+  streaming:
+    'bg-sky-100 text-sky-700 border-sky-300 dark:bg-sky-900/30 dark:text-sky-300 dark:border-sky-700',
+  finalizing:
+    'bg-indigo-100 text-indigo-700 border-indigo-300 dark:bg-indigo-900/30 dark:text-indigo-300 dark:border-indigo-700',
+}
+
+const DEFAULT_LIVE_PHASE_STYLE = LIVE_PHASE_BADGE_STYLES.routing
+
+export type ResolvedLiveMeta = {
+  phase: string | null
+  attemptCount: number | null
+  startedAtMs: number | null
+  ttftMs: number | null
+  vmId: string | null
+  accountId: string | null
+  activeProvider: string | null
+}
+
+/**
+ * 虚拟列表与行组件共用的稳定键：优先 `requestId`（含兼容蛇形 `request_id`），
+ * 防止同一请求从 Redis 在飞临时态切换为 PG 正式记录时因 `id` 变化导致整行卸载闪烁。
+ */
+export function logRowKey(
+  row: Pick<UsageLogRow, 'id' | 'requestId'> & { request_id?: string | null }
+): string {
+  const reqId = row.requestId || row.request_id
+  if (reqId) return `req:${reqId}`
+  if (row.id != null && String(row.id) !== '') return `id:${String(row.id)}`
+  return ''
+}
+
+/** 列表展平后按稳定键去重（保留首次/最新出现项）。 */
+export function dedupeUsageLogs(rows: readonly UsageLogRow[]): UsageLogRow[] {
+  if (rows.length <= 1) return [...rows]
+  const seen = new Set<string>()
+  const out: UsageLogRow[] = []
+  for (const row of rows) {
+    const key = logRowKey(row)
+    if (key) {
+      if (seen.has(key)) continue
+      seen.add(key)
+    }
+    out.push(row)
+  }
+  return out
+}
+
+/** 判定是否为进行中（在飞）请求行。 */
+export function isInFlightLog(
+  row: Pick<UsageLogRow, 'in_flight' | 'inFlight' | 'statusCode' | '_live'>
+): boolean {
+  if (row.in_flight === true || row.inFlight === true) return true
+  if (row.in_flight === false || row.inFlight === false) return false
+  return row.statusCode == null && row._live != null
+}
+
+function finiteNumberOrNull(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  return value
+}
+
+/** 解析在飞请求的实时元数据（兼容蛇形与驼峰字段）。 */
+export function resolveLiveMeta(
+  row: Pick<
+    UsageLogRow,
+    'createdAt' | 'attemptCount' | 'ttftMs' | 'vmId' | 'accountId' | '_live'
+  >
+): ResolvedLiveMeta {
+  const live = row._live
+  const rawPhase = typeof live?.phase === 'string' ? live.phase.trim() : ''
+  const attemptCount =
+    finiteNumberOrNull(live?.attempt_count) ??
+    finiteNumberOrNull(live?.attemptCount) ??
+    finiteNumberOrNull(row.attemptCount)
+  const rawStarted = live?.started_at ?? live?.startedAt
+  let startedAtMs: number | null = null
+  if (typeof rawStarted === 'number' && Number.isFinite(rawStarted) && rawStarted > 0) {
+    startedAtMs = rawStarted < 1e12 ? rawStarted * 1000 : rawStarted
+  } else if (typeof rawStarted === 'string' && rawStarted) {
+    const parsed = Date.parse(rawStarted)
+    if (Number.isFinite(parsed)) startedAtMs = parsed
+  } else if (row.createdAt) {
+    const parsed = Date.parse(row.createdAt)
+    if (Number.isFinite(parsed)) startedAtMs = parsed
+  }
+  const ttftMs =
+    finiteNumberOrNull(row.ttftMs) ??
+    finiteNumberOrNull(live?.ttft_ms) ??
+    finiteNumberOrNull(live?.ttftMs)
+  const vmId = live?.vm_id ?? live?.vmId ?? row.vmId ?? null
+  const accountId = live?.account_id ?? live?.accountId ?? row.accountId ?? null
+  const activeProvider =
+    live?.active_provider ?? live?.activeProvider ?? null
+  return {
+    phase: rawPhase || null,
+    attemptCount,
+    startedAtMs,
+    ttftMs,
+    vmId,
+    accountId,
+    activeProvider,
+  }
+}
+
+export function livePhaseLabel(phase: string | null | undefined): string {
+  if (!phase) return '进行中'
+  const key = phase.trim().toLowerCase()
+  return LIVE_PHASE_LABELS[key] ?? phase
+}
+
+export function livePhaseBadgeClass(phase: string | null | undefined): string {
+  if (!phase) return DEFAULT_LIVE_PHASE_STYLE
+  return (
+    LIVE_PHASE_BADGE_STYLES[phase.trim().toLowerCase()] ??
+    DEFAULT_LIVE_PHASE_STYLE
+  )
+}
+
+/** 在飞请求当前尝试节点展示名。 */
+export function liveProviderName(row: UsageLogRow): string {
+  const live = resolveLiveMeta(row)
+  if (live.activeProvider) return live.activeProvider
+  if (live.vmId && live.vmId === row.vmId && row.vmName) return row.vmName
+  if (live.vmId) return live.vmId
+  if (row.vmName || row.vmId || row.providerName) {
+    return row.vmName || row.vmId || row.providerName || '调度中...'
+  }
+  if (live.accountId) return live.accountId
+  const last = finalChainItem(row.providerChain ?? [])
+  if (last) return chainItemName(last)
+  return '调度中...'
 }
 
 // ---------- 相对时间 ----------
@@ -98,14 +256,20 @@ export function formatShortDistance(date: Date, now: Date): string {
  * 有 5m/1h 明细就用明细；只有合计时按 `cacheTtlApplied` 归到一侧。
  */
 export function cacheWriteSplit(input: {
-  total: number
+  total: number | null
   fiveM: number
   oneH: number
   ttl: CacheTtlApplied
 }): { fiveM: number; oneH: number } {
   return {
-    fiveM: input.fiveM > 0 ? input.fiveM : input.ttl !== '1h' ? input.total : 0,
-    oneH: input.oneH > 0 ? input.oneH : input.ttl === '1h' ? input.total : 0,
+    fiveM:
+      input.fiveM > 0
+        ? input.fiveM
+        : input.ttl !== '1h'
+          ? (input.total ?? 0)
+          : 0,
+    oneH:
+      input.oneH > 0 ? input.oneH : input.ttl === '1h' ? (input.total ?? 0) : 0,
   }
 }
 
@@ -138,38 +302,13 @@ export function unitPricePerMillion(
   return ((amount * 1e6) / tokens).toFixed(2)
 }
 
-function usesInclusiveOpenAiInput(row: UsageLogRow): boolean {
-  // Non-streaming API conversion persists Anthropic's disjoint usage shape,
-  // even when the selected model name is GPT. Route evidence wins over model
-  // fallbacks for these rows.
-  if (
-    row.via === 'api-kernel' &&
-    row.protocol === 'anthropic.messages' &&
-    row.stream === false
-  )
-    return false
-  if (String(row.via || '').startsWith('codex-')) return true
-  const model = String(
-    row.costBreakdown?.pricingModel ||
-      row.actualResponseModel ||
-      row.model ||
-      row.originalModel ||
-      ''
-  )
-    .trim()
-    .toLowerCase()
-  return (
-    model.startsWith('codex-') ||
-    (model.startsWith('gpt') && !model.startsWith('gpt-image'))
-  )
-}
-
-/** OpenAI 输入已含缓存读取；Anthropic 的输入、缓存读写互斥。 */
+/** 实际缓存率 = 读取 / (输入 + 读取 + 写入)，0-1；无输入侧 token 返回 null。 */
 export function actualCacheRate(row: UsageLogRow): number | null {
-  const total = usesInclusiveOpenAiInput(row)
-    ? row.inputTokens
-    : row.inputTokens + row.cacheReadInputTokens + row.cacheCreationInputTokens
-  return total > 0 ? Math.min(1, row.cacheReadInputTokens / total) : null
+  const total =
+    row.inputTokens +
+    row.cacheReadInputTokens +
+    (row.cacheCreationInputTokens ?? 0)
+  return total > 0 ? row.cacheReadInputTokens / total : null
 }
 
 // ---------- 倍率 / 特殊开关 ----------
@@ -197,6 +336,92 @@ export function multiplierBadgeClass(multiplier: number): string {
 
 // ---------- 模型 ----------
 
+const GEMINI_MODEL_PREFIX_RE = /^gemini-/i
+const GEMINI_PAREN_EFFORT_RE = /\(([^()]+)\)$/
+const GEMINI_TIER_SUFFIX_RE =
+  /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
+
+function normalizeGeminiTierToken(raw: string): string | null {
+  const s = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^thinking_level_/, '')
+  if (!s) return null
+  if (s === 'none' || s === 'off' || s === 'disabled' || s === '0')
+    return 'none'
+  if (s === 'minimal' || s === 'min') return 'minimal'
+  if (s === 'low') return 'low'
+  if (s === 'medium' || s === 'med' || s === 'auto' || s === 'adaptive')
+    return 'medium'
+  if (s === 'high') return 'high'
+  if (s === 'xhigh' || s === 'extra_high' || s === 'extra-high' || s === 'max')
+    return 'xhigh'
+  if (/^\d+$/.test(s)) {
+    const n = Number(s)
+    if (n === 0) return 'none'
+    if (n <= 1024) return 'minimal'
+    if (n <= 4096) return 'low'
+    if (n <= 12288) return 'medium'
+    if (n <= 24576) return 'high'
+    return 'xhigh'
+  }
+  return null
+}
+
+function parseGeminiModelForAudit(
+  raw: string
+): { base: string; effort: string | null } | null {
+  let work = raw.trim().split('/').filter(Boolean).pop() ?? ''
+  if (!work) return null
+  work = work.replace(/\[1m\]$/i, '').toLowerCase()
+  if (!GEMINI_MODEL_PREFIX_RE.test(work)) return null
+  let effort: string | null = null
+  const paren = GEMINI_PAREN_EFFORT_RE.exec(work)
+  if (paren && paren.index > 0) {
+    const parsed = normalizeGeminiTierToken(paren[1])
+    if (parsed) {
+      effort = parsed
+      work = work.slice(0, paren.index)
+    }
+  }
+  work = work.replace(/-thinking$/i, '')
+  const suffix = GEMINI_TIER_SUFFIX_RE.exec(work)
+  if (suffix && suffix.index > 0) {
+    if (!effort) effort = normalizeGeminiTierToken(suffix[1])
+    work = work.slice(0, suffix.index)
+  }
+  work = work.replace(/-thinking$/i, '')
+  return { base: work, effort }
+}
+
+/**
+ * Gemini 请求通常带思考档位后缀（如 `gemini-4-neon-high` / `gemini-4-neon(high)`），
+ * 上游 `modelVersion` 只回显基础模型名（`gemini-4-neon`）。基础模型一致且未出现显式
+ * 档位冲突（如 `high` 降成 `low`）时视为同一模型，不作为响应模型不一致告警。
+ */
+export function isGeminiTierEquivalentModel(
+  requested: string | null | undefined,
+  actual: string | null | undefined
+): boolean {
+  if (!requested || !actual) return false
+  const norm = (m: string) =>
+    (m.trim().split('/').filter(Boolean).pop() ?? '')
+      .replace(/\[1m\]$/i, '')
+      .toLowerCase()
+  const normReq = norm(requested)
+  const normAct = norm(actual)
+  if (normReq === normAct) return true
+  const reqGemini = parseGeminiModelForAudit(normReq)
+  const actGemini = parseGeminiModelForAudit(normAct)
+  if (!reqGemini || !actGemini || reqGemini.base !== actGemini.base)
+    return false
+  return (
+    !reqGemini.effort ||
+    !actGemini.effort ||
+    reqGemini.effort === actGemini.effort
+  )
+}
+
 export type ModelAuditDisplay = {
   /** 列表主显示 / 计费模型。 */
   primaryBillingModel: string | null
@@ -219,12 +444,16 @@ export function resolveModelAuditDisplay(row: {
   const hasActualMismatch = Boolean(
     row.actualResponseModel &&
     effectiveRequestModel &&
-    row.actualResponseModel !== effectiveRequestModel
+    row.actualResponseModel !== effectiveRequestModel &&
+    !isGeminiTierEquivalentModel(effectiveRequestModel, row.actualResponseModel)
   )
   return {
     primaryBillingModel: effectiveRequestModel,
     hasRedirect: Boolean(
-      row.originalModel && row.model && row.originalModel !== row.model
+      row.originalModel &&
+      row.model &&
+      row.originalModel !== row.model &&
+      !isGeminiTierEquivalentModel(row.originalModel, row.model)
     ),
     hasActualMismatch,
     secondaryActualModel: hasActualMismatch ? row.actualResponseModel : null,
@@ -265,7 +494,7 @@ const SELECTION_REASON_LABELS: Record<string, string> = {
   sticky: '粘性会话',
   'sticky-spill': '粘性溢出',
   'family-affinity': '家族亲和',
-  'device-affinity': '设备亲和',
+  'device-affinity': '设备 / machine 所在 VM',
   'priority-load': '优先级负载',
   'seat-held': '已占席位',
   balanced: '平衡',
@@ -333,50 +562,111 @@ export function finalChainItem(
 
 /** 行级供应商名：最终尝试 → 行上的槽位 / 账号 → 未知。 */
 export function finalProviderName(row: UsageLogRow): string {
-  const last = finalChainItem(row.providerChain)
+  const last = finalChainItem(row.providerChain ?? [])
   if (last) return chainItemName(last)
   return row.vmName || row.vmId || row.providerName || '未知'
 }
 
-/** 队列等待取首次尝试：后续尝试的 wait 只是重试间隔，不是排队。 */
+/** 首次尝试的实测队列等待。历史总调度时间不能当作排队。 */
 export function queueWaitMs(
   chain: readonly ProviderChainItem[]
 ): number | null {
-  const wait = chain[0]?.waitMs
+  const wait = chain[0]?.queueWaitMs
   return wait != null && wait >= 0 ? wait : null
 }
 
 // ---------- 延迟分解 ----------
 
 export type LatencySegment = {
-  key: 'wait' | 'ttft' | 'generation'
+  key:
+    | 'wait'
+    | 'scheduling'
+    | 'prefill'
+    | 'tokenWait'
+    | 'generation'
+    | 'finalization'
   label: string
   ms: number
   percent: number
   color: string
 }
 
+function measuredNonNeg(n: number | null | undefined): number | null {
+  return n != null && Number.isFinite(n) && n >= 0 ? n : null
+}
+
 /**
- * hub `LatencyBreakdownBar` 的三段，TTFB 段（vm2api 无数据）换成排队等待：
- * 等待 → 等待首 Token → 生成。首 token 越界整体放弃；等待越界只丢该段。
+ * 排队 → 上游响应等待（至 TTFB）→ 首 Token 等待（TTFB→TTFT）→ 内容输出 → 收尾。
+ * 生成段只用实测 `generationMs`，终点 = firstByteMs + generationMs；
+ * 缺窗口不把总耗时减 TTFT 当成生成。越界的排队只丢该段。
  */
 export function latencySegments(input: {
   waitMs: number | null
+  queueWaitMs?: number | null
+  schedulingMs?: number | null
+  firstByteMs: number | null
   ttftMs: number | null
+  generationMs: number | null
   durationMs: number | null
 }): LatencySegment[] | null {
-  const { ttftMs, durationMs } = input
-  if (ttftMs == null || durationMs == null) return null
-  if (ttftMs < 0 || durationMs <= 0 || ttftMs > durationMs) return null
-  const wait =
-    input.waitMs != null && input.waitMs >= 0 && input.waitMs <= ttftMs
-      ? input.waitMs
-      : 0
+  const durationMs = measuredNonNeg(input.durationMs)
+  if (durationMs == null || durationMs <= 0) return null
+
+  const firstByteMs = measuredNonNeg(input.firstByteMs)
+  const ttftMs = measuredNonNeg(input.ttftMs)
+  const generationMs = measuredNonNeg(input.generationMs)
+  const waitMs = measuredNonNeg(input.waitMs)
+
+  if (firstByteMs != null && firstByteMs > durationMs) return null
+  if (ttftMs != null && ttftMs > durationMs) return null
+  if (firstByteMs != null && ttftMs != null && ttftMs < firstByteMs) return null
+
+  const cap = firstByteMs ?? ttftMs
+  const wait = waitMs != null && cap != null && waitMs <= cap ? waitMs : 0
+  const queue = measuredNonNeg(input.queueWaitMs)
+  const scheduling = measuredNonNeg(input.schedulingMs)
+  const split =
+    queue != null && scheduling != null && queue + scheduling <= wait + 1
+  const prefill = firstByteMs != null ? firstByteMs - wait : 0
+  const tokenWait =
+    firstByteMs != null && ttftMs != null
+      ? ttftMs - firstByteMs
+      : firstByteMs == null && ttftMs != null
+        ? ttftMs - wait
+        : 0
+
+  let generation = 0
+  let finalization = 0
+  const windowMs =
+    generationMs != null && generationMs > 0 ? generationMs : null
+  if (firstByteMs != null && windowMs != null) {
+    const endMs = firstByteMs + windowMs
+    if (
+      endMs <= durationMs &&
+      (ttftMs == null || (ttftMs >= firstByteMs && ttftMs <= endMs))
+    ) {
+      const visibleStart = ttftMs != null ? ttftMs : firstByteMs
+      generation = endMs - visibleStart
+      finalization = durationMs - endMs
+    }
+  }
+
+  const generationLabel =
+    firstByteMs != null && ttftMs != null ? '内容输出' : '上游输出时间'
   const parts: Array<[LatencySegment['key'], string, number, string]> = [
-    ['wait', '排队等待', wait, 'bg-blue-500'],
-    ['ttft', '等待首 Token', ttftMs - wait, 'bg-violet-500'],
-    ['generation', '生成时间', durationMs - ttftMs, 'bg-emerald-500'],
+    ['scheduling', '调度处理', split ? scheduling : 0, 'bg-indigo-500'],
+    [
+      'wait',
+      split ? '排队等待' : '调度与排队（未拆分）',
+      split ? queue : wait,
+      'bg-blue-500',
+    ],
+    ['prefill', '上游响应等待', prefill, 'bg-sky-500'],
+    ['tokenWait', '首 Token 等待', tokenWait, 'bg-violet-500'],
+    ['generation', generationLabel, generation, 'bg-emerald-500'],
+    ['finalization', '收尾', finalization, 'bg-slate-400'],
   ]
+  if (parts.every(([, , ms]) => ms <= 0)) return null
   return parts.map(([key, label, ms, color]) => ({
     key,
     label,

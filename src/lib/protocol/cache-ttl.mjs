@@ -3,17 +3,16 @@
  * Default 1h (2× input). Customers may request 5m (1.25× input);
  * billing must use the TTL we actually sent.
  */
-import fs from 'node:fs'
 import { isAnthropicServerTool } from './web-search.mjs'
+import { readJsonParsedCached } from '../vm/vm-file.mjs'
 
 export const DEFAULT_CACHE_TTL = '1h'
 export const CACHE_TTL_HEADER = 'x-kin-cache-ttl'
 
-export function normalizeCacheTtl(value) {
+export function normalizeCacheTtl(value, fallback = DEFAULT_CACHE_TTL) {
   const raw = String(value ?? '')
     .trim()
     .toLowerCase()
-  if (!raw) return DEFAULT_CACHE_TTL
   if (
     raw === '1h' ||
     raw === '1hr' ||
@@ -25,7 +24,7 @@ export function normalizeCacheTtl(value) {
   )
     return '1h'
   if (raw === '5m' || raw === '5min' || raw === '300') return '5m'
-  return DEFAULT_CACHE_TTL
+  return fallback === DEFAULT_CACHE_TTL ? DEFAULT_CACHE_TTL : normalizeCacheTtl(fallback)
 }
 
 export function cacheTtlFromRouting(routing = {}) {
@@ -35,32 +34,31 @@ export function cacheTtlFromRouting(routing = {}) {
 export function cacheTtlFromRoutingFile(filePath) {
   if (!filePath) return DEFAULT_CACHE_TTL
   try {
-    return cacheTtlFromRouting(JSON.parse(fs.readFileSync(filePath, 'utf8')))
+    const routing = readJsonParsedCached(filePath)
+    if (!routing) return DEFAULT_CACHE_TTL
+    return cacheTtlFromRouting(routing)
   } catch {
     return DEFAULT_CACHE_TTL
   }
 }
 
-/** Highest explicit inbound TTL. Mixed requests use 1h, then every marker is normalized to it. */
+/** First explicit inbound TTL in wire order; omitted TTLs defer to the menu setting. */
 export function bodyCacheTtl(body) {
   if (!body || typeof body !== 'object') return null
-  const ttls = []
-  const collect = (control) => {
-    if (!control || typeof control !== 'object') return
-    const raw = String(control.ttl || '').trim()
-    if (raw) ttls.push(normalizeCacheTtl(raw))
+  let first = null
+  const collect = (node) => {
+    if (first != null) return
+    const control = node?.cache_control
+    if (control?.type !== 'ephemeral') return
+    if (control.ttl === '5m' || control.ttl === '1h') first = control.ttl
   }
-  collect(body.cache_control)
-  if (Array.isArray(body.tools)) for (const tool of body.tools) collect(tool?.cache_control)
-  if (Array.isArray(body.system)) for (const block of body.system) collect(block?.cache_control)
-  if (Array.isArray(body.messages)) {
-    for (const message of body.messages) {
-      if (!Array.isArray(message?.content)) continue
-      for (const block of message.content) collect(block?.cache_control)
-    }
+  for (const tool of Array.isArray(body.tools) ? body.tools : []) collect(tool)
+  for (const block of Array.isArray(body.system) ? body.system : []) collect(block)
+  for (const message of Array.isArray(body.messages) ? body.messages : []) {
+    for (const block of Array.isArray(message?.content) ? message.content : []) collect(block)
   }
-  if (ttls.includes('1h')) return '1h'
-  return ttls.includes('5m') ? '5m' : null
+  collect(body)
+  return first
 }
 
 export function bodyRequestsHourCache(body) {
@@ -69,16 +67,366 @@ export function bodyRequestsHourCache(body) {
 
 /**
  * Header, then an explicit 5m/1h on any inbound marker, then the settings menu.
- * Official Claude Code is included: its ttl-less markers mean "not chosen", so
- * they take the menu value instead of Anthropic's implicit 5m.
+ * Rewritten requests resolve omitted TTLs to this value; official passthrough
+ * leaves caller omissions untouched.
  */
 export function resolveCacheTtl({ headers = {}, body, routing, routingFile } = {}) {
   const hdr = headers[CACHE_TTL_HEADER] || headers['X-Kin-Cache-Ttl']
   if (hdr != null && String(hdr).trim()) return normalizeCacheTtl(hdr)
   const requested = bodyCacheTtl(body)
   if (requested) return requested
+  if (routing?.compatibility?.cache_ttl != null) return cacheTtlFromRouting(routing)
+  if (routingFile) return cacheTtlFromRoutingFile(routingFile)
   if (routing) return cacheTtlFromRouting(routing)
-  return cacheTtlFromRoutingFile(routingFile)
+  return DEFAULT_CACHE_TTL
+}
+
+function isPlainObject(value) {
+  return value != null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isThinkingNode(node) {
+  return node?.type === 'thinking' || node?.type === 'redacted_thinking'
+}
+
+/**
+ * Normalize a single cache_control value into a legal Anthropic ephemeral marker,
+ * returning undefined when the value is unusable (non-object or non-ephemeral).
+ */
+export function normalizeCacheControlObject(
+  control,
+  { fallbackTtl = DEFAULT_CACHE_TTL, stripExtraFields = false } = {},
+) {
+  if (control == null) return undefined
+  if (!isPlainObject(control)) return undefined
+  if (control.type !== 'ephemeral') return undefined
+  let ttl
+  if (control.ttl != null && String(control.ttl).trim() !== '') {
+    ttl = control.ttl === '5m' || control.ttl === '1h' ? control.ttl : normalizeCacheTtl(control.ttl, fallbackTtl)
+  }
+  if (stripExtraFields) {
+    const out = ttl ? { type: 'ephemeral', ttl } : { type: 'ephemeral' }
+    if (typeof control.scope === 'string' && control.scope.trim()) out.scope = control.scope.trim()
+    if (typeof control.evict_on_complete === 'boolean') out.evict_on_complete = control.evict_on_complete
+    return out
+  }
+  const out = { ...control, type: 'ephemeral' }
+  if (ttl === undefined) delete out.ttl
+  else out.ttl = ttl
+  return out
+}
+
+const CACHE_CONTROL_ALLOWED_EXTRA_KEYS = new Set(['type', 'ttl', 'scope', 'evict_on_complete'])
+
+export function isCleanCacheControl(control, { stripExtraFields = false } = {}) {
+  if (!isPlainObject(control) || control.type !== 'ephemeral') return false
+  if (control.ttl != null && control.ttl !== '5m' && control.ttl !== '1h') return false
+  if (stripExtraFields) {
+    for (const key of Object.keys(control)) {
+      if (!CACHE_CONTROL_ALLOWED_EXTRA_KEYS.has(key)) return false
+    }
+    if (Object.hasOwn(control, 'scope') && (typeof control.scope !== 'string' || !control.scope.trim())) return false
+    if (Object.hasOwn(control, 'evict_on_complete') && typeof control.evict_on_complete !== 'boolean') return false
+  }
+  return true
+}
+
+function collectCacheEntries(body) {
+  const entries = []
+  const walkBlock = (node, section) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) walkBlock(child, 'nested')
+    }
+    if (Object.prototype.hasOwnProperty.call(node, 'cache_control') && node.cache_control !== undefined) {
+      entries.push({ node, section })
+    }
+  }
+  for (const tool of Array.isArray(body?.tools) ? body.tools : []) {
+    if (
+      tool &&
+      typeof tool === 'object' &&
+      Object.prototype.hasOwnProperty.call(tool, 'cache_control') &&
+      tool.cache_control !== undefined
+    ) {
+      entries.push({ node: tool, section: 'tools' })
+    }
+  }
+  if (Array.isArray(body?.system)) {
+    for (const block of body.system) walkBlock(block, 'system')
+  }
+  if (Array.isArray(body?.crag_prompt?.blocks)) {
+    for (const block of body.crag_prompt.blocks) walkBlock(block, 'system')
+  }
+  for (const message of Array.isArray(body?.messages) ? body.messages : []) {
+    if (!Array.isArray(message?.content)) continue
+    for (const block of message.content) walkBlock(block, 'messages')
+  }
+  if (
+    body &&
+    typeof body === 'object' &&
+    Object.prototype.hasOwnProperty.call(body, 'cache_control') &&
+    body.cache_control !== undefined
+  ) {
+    entries.push({ node: body, section: 'body' })
+  }
+  return entries
+}
+
+function stripNestedCacheControls(blocks) {
+  let lastValid = null
+  for (const child of blocks) {
+    if (!child || typeof child !== 'object') continue
+    if (Array.isArray(child.content)) {
+      const inner = stripNestedCacheControls(child.content)
+      if (inner != null) lastValid = inner
+    }
+    if (child.cache_control != null) {
+      if (!isThinkingNode(child)) lastValid = child.cache_control
+      delete child.cache_control
+    } else if (Object.prototype.hasOwnProperty.call(child, 'cache_control')) {
+      delete child.cache_control
+    }
+  }
+  return lastValid
+}
+
+/**
+ * In-place SSOT repair of cache_control breakpoints so any inbound/outbound body
+ * satisfies Anthropic & CRAG rules without violently rejecting the request:
+ *  - drops cache_control on thinking/redacted_thinking blocks and malformed values
+ *  - optionally strips non-whitelisted fields (e.g. scope/evict_on_complete)
+ *  - optionally lifts nested tool_result.content breakpoints onto parent tool_result
+ *  - trims excess breakpoints to `limit` (default 4), keeping newest message anchors
+ *    and tail system/tool anchors
+ *  - optionally fills omitted TTLs and fixes any 5m/omitted -> 1h TTL inversion
+ */
+export function repairCacheBreakpointsInPlace(
+  body,
+  {
+    limit = 4,
+    fallbackTtl = DEFAULT_CACHE_TTL,
+    fillMissing = false,
+    stripExtraFields = false,
+    liftNested = false,
+  } = {},
+) {
+  if (!body || typeof body !== 'object') return body
+  const max = Number.isInteger(limit) && limit >= 0 ? limit : 4
+  const fallback = normalizeCacheTtl(fallbackTtl)
+
+  // 1. Clean individual markers and strip illegal thinking placements.
+  for (const { node } of collectCacheEntries(body)) {
+    if (isThinkingNode(node) || node.cache_control == null) {
+      delete node.cache_control
+      continue
+    }
+    const cleaned = normalizeCacheControlObject(node.cache_control, { fallbackTtl: fallback, stripExtraFields })
+    if (!cleaned) delete node.cache_control
+    else node.cache_control = cleaned
+  }
+
+  // 2. Lift nested tool_result.content markers onto their parent block when requested.
+  if (liftNested && Array.isArray(body.messages)) {
+    for (const message of body.messages) {
+      if (!Array.isArray(message?.content)) continue
+      for (const block of message.content) {
+        if (!block || typeof block !== 'object' || !Array.isArray(block.content)) continue
+        const lifted = stripNestedCacheControls(block.content)
+        if (lifted != null && block.cache_control == null && !isThinkingNode(block)) {
+          block.cache_control = lifted
+        }
+      }
+    }
+  }
+
+  // 3. Enforce breakpoint budget (<= max), sacrificing lowest-value anchors first.
+  const live = collectCacheEntries(body).filter((entry) => entry.node.cache_control != null)
+  if (live.length > max) {
+    const bySection = (name) => live.filter((entry) => entry.section === name)
+    const nested = bySection('nested')
+    const tools = bySection('tools')
+    const system = bySection('system')
+    const messages = bySection('messages')
+    const root = bySection('body')
+    const messageTail = [...messages, ...root]
+    const staleMessages = messageTail.slice(0, Math.max(0, messageTail.length - 2))
+    const activeMessages = messageTail.slice(Math.max(0, messageTail.length - 2))
+    const dropOrder = [...nested, ...staleMessages, ...tools, ...system, ...activeMessages]
+    for (const entry of dropOrder.slice(0, live.length - max)) {
+      delete entry.node.cache_control
+    }
+  }
+
+  // 4. Fill omitted TTLs (when enabled) and repair any 5m/omitted -> 1h inversion.
+  let short = false
+  for (const { node } of collectCacheEntries(body)) {
+    const control = node.cache_control
+    if (!control) continue
+    if (fillMissing && control.ttl == null) {
+      control.ttl = short ? '5m' : fallback
+    }
+    if (short && control.ttl === '1h') {
+      control.ttl = '5m'
+    }
+    if (control.ttl !== '1h') short = true
+  }
+  return body
+}
+
+/**
+ * Immutable SSOT cache breakpoint auto-repair. Returns the original `body`
+ * reference untouched when all breakpoints already satisfy the constraints.
+ */
+export function repairCacheBreakpoints(
+  body,
+  {
+    limit = 4,
+    fallbackTtl = DEFAULT_CACHE_TTL,
+    fillMissing = false,
+    stripExtraFields = false,
+    liftNested = false,
+  } = {},
+) {
+  if (!body || typeof body !== 'object') return body
+  const max = Number.isInteger(limit) && limit >= 0 ? limit : 4
+  const entries = collectCacheEntries(body)
+  let needsRepair = false
+  let count = 0
+  let short = false
+  for (const { node, section } of entries) {
+    const control = node.cache_control
+    if (control == null) {
+      needsRepair = true
+      break
+    }
+    if (isThinkingNode(node)) {
+      needsRepair = true
+      break
+    }
+    if (liftNested && section === 'nested') {
+      needsRepair = true
+      break
+    }
+    if (!isCleanCacheControl(control, { stripExtraFields })) {
+      needsRepair = true
+      break
+    }
+    if (fillMissing && control.ttl == null) {
+      needsRepair = true
+      break
+    }
+    if (short && control.ttl === '1h') {
+      needsRepair = true
+      break
+    }
+    if (control.ttl !== '1h') short = true
+    if (++count > max) {
+      needsRepair = true
+      break
+    }
+  }
+  if (!needsRepair) return body
+  return repairCacheBreakpointsInPlace(structuredClone(body), {
+    limit: max,
+    fallbackTtl,
+    fillMissing,
+    stripExtraFields,
+    liftNested,
+  })
+}
+
+/** Validate Anthropic/CRAG cache_control breakpoints (budget <= 4, 1h before 5m, no thinking markers). */
+export function validateCacheBreakpoints(body) {
+  let count = 0
+  let short = false
+  const invalid = (message) => {
+    const error = new Error(message)
+    error.status = 400
+    error.body = { type: 'error', error: { type: 'invalid_request_error', code: 'invalid_cache_control', message } }
+    throw error
+  }
+  for (const { node } of collectCacheEntries(body)) {
+    const control = node.cache_control
+    if (control == null) continue
+    if (isThinkingNode(node)) {
+      invalid('Cache breakpoints are not allowed on thinking blocks.')
+    }
+    if (!isCleanCacheControl(control)) {
+      invalid('Cache control must be ephemeral with an optional 5m or 1h TTL.')
+    }
+    if (short && control.ttl === '1h') invalid('Cache TTL must place 1h before 5m (including missing TTL).')
+    if (control.ttl !== '1h') short = true
+    if (++count > 4) invalid('Cache control exceeds four breakpoints.')
+  }
+}
+
+/**
+ * Claude Code 2.1.328+ asks for automatic caching with a top-level
+ * `cache_control`. Our kernels read block markers only, so convert it to the
+ * standard shape: the same policy on the current message tail.
+ *
+ * The conversion is count neutral — the root marker becomes a block marker, it
+ * is not added alongside one — so a body that was inside the four-breakpoint
+ * budget stays inside it. Validation is the caller's business: a native
+ * passthrough validates the caller's markers first, while a hop that rewrites
+ * system blocks must not be judged on markers it is about to drop.
+ *
+ * Safe to call on any body: one without the field is returned unchanged.
+ */
+export function materializeAutomaticCache(body) {
+  if (!body || typeof body !== 'object') return body
+  if (!Object.prototype.hasOwnProperty.call(body, 'cache_control')) return body
+  const { cache_control: control, ...out } = body
+  if (!control || typeof control !== 'object') return out
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (!message || typeof message !== 'object') continue
+    // Supported mid-conversation system turns are also in the cache prefix.
+    // Skipping them could put this 5m marker before their explicit 1h marker.
+    const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content
+    if (!Array.isArray(content)) continue
+    for (let j = content.length - 1; j >= 0; j--) {
+      const block = content[j]
+      if (!block || ['thinking', 'redacted_thinking'].includes(block.type)) continue
+      // An explicit tail policy already caches the entire eligible prefix.
+      if (block.cache_control != null) return out
+      const next = content.slice()
+      next[j] = { ...block, cache_control: { ...control } }
+      out.messages = messages.slice()
+      out.messages[i] = { ...message, content: next }
+      return out
+    }
+  }
+  return out
+}
+
+/**
+ * Only call for a rewritten native body: every surviving marker is Node-owned.
+ * Explicit TTLs stay. A missing TTL takes `ttl`, or 5m once a short marker
+ * precedes it, so filling never puts a 1h after a 5m. Anthropic reads tools,
+ * system, messages, then the root automatic marker at the message tail.
+ */
+export function fillMissingCacheTtl(body, ttl = DEFAULT_CACHE_TTL) {
+  if (!body || typeof body !== 'object') return body
+  const target = normalizeCacheTtl(ttl)
+  let short = false
+  let changed = false
+  const fill = (node) => {
+    const control = node?.cache_control
+    if (!control || control.type !== 'ephemeral') return node
+    if (control.ttl === '1h' || control.ttl === '5m') {
+      if (control.ttl === '5m') short = true
+      return node
+    }
+    const next = short ? '5m' : target
+    if (next !== '1h') short = true
+    changed = true
+    return { ...node, cache_control: { ...control, ttl: next } }
+  }
+  const out = walkCacheNodes(body, fill)
+  return changed ? out : body
 }
 
 const CACHE_TTL_MS = Object.freeze({ '5m': 5 * 60_000, '1h': 60 * 60_000 })
@@ -140,49 +488,41 @@ function mapCacheControl(node, mapFn) {
   return { ...node, cache_control: mapFn(node.cache_control) }
 }
 
-function sanitizeSystemCacheControl(control) {
-  return sanitizePublicCacheControl(control)
-}
-
 /** Drop cache_control fields the public Messages schema rejects (scope, …). */
 export function stripIllegalCacheControlFields(body) {
   if (!body || typeof body !== 'object') return body
-  const out = { ...body }
-  if (out.cache_control) out.cache_control = sanitizePublicCacheControl(out.cache_control)
-  if (Array.isArray(out.system)) {
-    out.system = out.system.map((block) => mapCacheControl(block, sanitizeSystemCacheControl))
-  }
-  if (Array.isArray(out.tools)) {
-    out.tools = out.tools.map((tool) => mapCacheControl(tool, sanitizePublicCacheControl))
-  }
-  if (Array.isArray(out.messages)) {
-    out.messages = out.messages.map((message) => {
-      if (!Array.isArray(message?.content)) return message
-      return {
-        ...message,
-        content: message.content.map((block) => mapCacheControl(block, sanitizePublicCacheControl)),
-      }
-    })
-  }
-  return out
+  return walkCacheNodes(body, (node) => mapCacheControl(node, sanitizePublicCacheControl))
 }
-/** Drop caller cache_control so Node can restamp last + penultimate user. */
+/** Drop caller cache_control (including nested tool_result.content & crag_prompt.blocks). */
 export function removeCacheControlFields(body) {
   if (!body || typeof body !== 'object') return body
   const out = { ...body }
   delete out.cache_control
   const clearNode = (node) => {
     if (!node || typeof node !== 'object') return node
-    const next = { ...node }
-    delete next.cache_control
+    let next = node
+    if (Array.isArray(node.content)) {
+      const content = node.content.map(clearNode)
+      if (content.some((child, i) => child !== node.content[i])) {
+        next = { ...next, content }
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(next, 'cache_control')) {
+      next = next === node ? { ...node } : next
+      delete next.cache_control
+    }
     return next
   }
   if (Array.isArray(out.tools)) out.tools = out.tools.map(clearNode)
   if (Array.isArray(out.system)) out.system = out.system.map(clearNode)
+  if (Array.isArray(out.crag_prompt?.blocks)) {
+    out.crag_prompt = { ...out.crag_prompt, blocks: out.crag_prompt.blocks.map(clearNode) }
+  }
   if (Array.isArray(out.messages)) {
     out.messages = out.messages.map((message) => {
       if (!Array.isArray(message?.content)) return message
-      return { ...message, content: message.content.map(clearNode) }
+      const content = message.content.map(clearNode)
+      return content.some((block, i) => block !== message.content[i]) ? { ...message, content } : message
     })
   }
   return out
@@ -197,29 +537,11 @@ function dropScopeOnNode(node) {
 export function stripCacheScopeFields(body) {
   if (!body || typeof body !== 'object') return body
   let changed = false
-  const map = (node) => {
+  const out = walkCacheNodes(body, (node) => {
     const next = dropScopeOnNode(node)
     if (next !== node) changed = true
     return next
-  }
-  const out = { ...body }
-  if (out.cache_control && Object.prototype.hasOwnProperty.call(out.cache_control, 'scope')) {
-    out.cache_control = dropCacheControlScope(out.cache_control)
-    changed = true
-  }
-  if (Array.isArray(out.system)) out.system = out.system.map(map)
-  if (Array.isArray(out.tools)) out.tools = out.tools.map(map)
-  if (Array.isArray(out.messages)) {
-    out.messages = out.messages.map((message) => {
-      if (!Array.isArray(message?.content)) return message
-      const content = message.content.map(map)
-      if (content.some((block, i) => block !== message.content[i])) {
-        changed = true
-        return { ...message, content }
-      }
-      return message
-    })
-  }
+  })
   return changed ? out : body
 }
 
@@ -236,63 +558,76 @@ export function ephemeralCacheTtl(control) {
   return String(control.ttl || '5m').toLowerCase() === '1h' ? '1h' : '5m'
 }
 
-function downgradePinnedHourToFive() {
-  return { type: 'ephemeral', ttl: '5m' }
-}
-
 function walkCacheNodes(body, mapFn) {
-  const out = { ...body }
-  if (out.cache_control) {
-    const mapped = mapFn({ cache_control: out.cache_control })
-    out.cache_control = mapped?.cache_control
+  const walkBlock = (node) => {
+    if (!node || typeof node !== 'object') return node
+    let next = node
+    if (Array.isArray(node.content)) {
+      const content = node.content.map(walkBlock)
+      if (content.some((child, i) => child !== node.content[i])) {
+        next = { ...node, content }
+      }
+    }
+    return mapFn(next)
   }
+  const out = { ...body }
   if (Array.isArray(out.tools)) out.tools = out.tools.map(mapFn)
-  if (Array.isArray(out.system)) out.system = out.system.map(mapFn)
+  if (Array.isArray(out.system)) out.system = out.system.map(walkBlock)
+  if (Array.isArray(out.crag_prompt?.blocks)) {
+    const blocks = out.crag_prompt.blocks.map(walkBlock)
+    if (blocks.some((block, i) => block !== out.crag_prompt.blocks[i])) {
+      out.crag_prompt = { ...out.crag_prompt, blocks }
+    }
+  }
   if (Array.isArray(out.messages)) {
     out.messages = out.messages.map((message) => {
       if (!Array.isArray(message?.content)) return message
-      const content = message.content.map(mapFn)
+      const content = message.content.map(walkBlock)
       return content.some((block, i) => block !== message.content[i]) ? { ...message, content } : message
     })
+  }
+  if (out.cache_control) {
+    const mapped = mapFn({ cache_control: out.cache_control })
+    out.cache_control = mapped?.cache_control
   }
   return out
 }
 
 /**
- * One TTL per request. Anthropic reads a missing ttl as 5m and rejects a later
- * 1h. If any breakpoint is 5m, every 1h is rewritten to 5m. Never upgrade 5m
- * to 1h: wrap re-adds ttl-less tools after that upgrade and the 1h 400s.
+ * Anthropic accepts 1h followed by 5m, but never the reverse. Missing TTL is
+ * already a valid implicit 5m; the platform default only repairs invalid values.
+ * Evaluate automatic caching last, after tools, system and message markers.
  */
-export function enforceCacheTtlOrder(body) {
+export function enforceCacheTtlOrder(body, ttl = DEFAULT_CACHE_TTL) {
   if (!body || typeof body !== 'object') return body
-  let has5m = false
-  walkCacheNodes(body, (node) => {
-    if (node?.cache_control && ephemeralCacheTtl(node.cache_control) === '5m') has5m = true
-    return node
-  })
-  if (!has5m) return body
+  const fallback = normalizeCacheTtl(ttl)
+  let short = false
   let changed = false
   const fix = (node) => {
-    if (!node?.cache_control || ephemeralCacheTtl(node.cache_control) !== '1h') return node
+    const control = node?.cache_control
+    if (control?.type !== 'ephemeral') return node
+    let target = control.ttl
+    if (target != null && target !== '1h' && target !== '5m') target = fallback
+    if (short && target === '1h') target = '5m'
+    if (target !== '1h') short = true
+    if (target === control.ttl) return node
     changed = true
-    return { ...node, cache_control: downgradePinnedHourToFive() }
+    return { ...node, cache_control: { ...control, ttl: target } }
   }
   const out = walkCacheNodes(body, fix)
   return changed ? out : body
 }
 
-/** Retarget every Node marker to one TTL. Default matches DEFAULT_CACHE_TTL. */
-export function forceEphemeralCacheTtl(body, ttl = DEFAULT_CACHE_TTL) {
-  const target = normalizeCacheTtl(ttl)
+/** Normalize ephemeral TTLs without discarding scope or other marker fields. */
+export function normalizeCacheTtlToBody(body, ttl = DEFAULT_CACHE_TTL) {
   if (!body || typeof body !== 'object') return body
+  const target = normalizeCacheTtl(ttl)
   let changed = false
   const fix = (node) => {
-    if (!node?.cache_control) return node
-    const control = node.cache_control
-    if (control.type && control.type !== 'ephemeral') return node
-    if (control.type === 'ephemeral' && control.ttl === target) return node
+    const control = node?.cache_control
+    if (control?.type !== 'ephemeral' || control.ttl === target) return node
     changed = true
-    return { ...node, cache_control: { ...control, type: 'ephemeral', ttl: target } }
+    return { ...node, cache_control: { ...control, ttl: target } }
   }
   const out = walkCacheNodes(body, fix)
   return changed ? out : body
@@ -357,28 +692,26 @@ export function cacheBreakpointsFromRouting(routing = {}) {
 export function cacheBreakpointsFromRoutingFile(filePath) {
   if (!filePath) return normalizeCacheBreakpoints(null)
   try {
-    return cacheBreakpointsFromRouting(JSON.parse(fs.readFileSync(filePath, 'utf8')))
+    const routing = readJsonParsedCached(filePath)
+    if (!routing) return normalizeCacheBreakpoints(null)
+    return cacheBreakpointsFromRouting(routing)
   } catch {
     return normalizeCacheBreakpoints(null)
   }
 }
 
 /**
- * enforceCacheTtlOrder downgrades a 1h block that lands after a 5m one, so
- * injecting 5m ahead of a caller's 1h breakpoint would silently kill the
- * caller's intent. Inject at the highest tier the body already asks for.
- *
- * Read this from the inbound body: persona rebuilds `system` from a template and
- * drops the caller's blocks, so by outbound time the 1h marker may be gone.
+ * Use the first inbound TTL in wire order. Persona or CLI assembly must not
+ * introduce a later 1h marker after a caller-selected 5m prefix.
  */
 export function highestInboundCacheTtl(body, fallback = DEFAULT_CACHE_TTL) {
-  return bodyRequestsHourCache(body) ? '1h' : normalizeCacheTtl(fallback)
+  return bodyCacheTtl(body) ?? normalizeCacheTtl(fallback)
 }
 
 /**
  * The caller's own system breakpoint, which persona drops when it rebuilds the
- * array. sub2api keeps the last original marker as the closest equivalent
- * boundary; the outbound tail block is that boundary here.
+ * array. Keep the last original marker on the outbound tail block, the closest
+ * equivalent boundary.
  */
 export function callerSystemCacheControl(body) {
   if (!body || typeof body !== 'object' || !Array.isArray(body.system)) return null
@@ -393,8 +726,9 @@ export function callerSystemCacheControl(body) {
 function politeEphemeral(control, ttl) {
   if (!control || typeof control !== 'object') return { type: 'ephemeral', ttl }
   if (control.type && control.type !== 'ephemeral') return null
-  if (String(control.ttl || '').trim()) return control
-  return { ...control, type: 'ephemeral', ttl }
+  const existingTtl = String(control.ttl || '').trim()
+  if (control.type === 'ephemeral' && existingTtl) return control
+  return { ...control, type: 'ephemeral', ttl: existingTtl || ttl }
 }
 
 function stampNode(node, ttl) {
@@ -559,10 +893,11 @@ function dropMessageBreakpoints(messages) {
 function stampMessageTail(messages, idx, ttl) {
   const message = messages[idx]
   if (!message || typeof message !== 'object') return messages
+  const marker = ttl == null ? { type: 'ephemeral' } : { type: 'ephemeral', ttl }
   const content = message.content
   if (typeof content === 'string') {
     const next = messages.slice()
-    next[idx] = { ...message, content: [{ type: 'text', text: content, cache_control: { type: 'ephemeral', ttl } }] }
+    next[idx] = { ...message, content: [{ type: 'text', text: content, cache_control: marker }] }
     return next
   }
   if (!Array.isArray(content) || content.length === 0) return messages
@@ -573,7 +908,7 @@ function stampMessageTail(messages, idx, ttl) {
     break
   }
   if (target < 0) return messages
-  const stamped = stampNode(content[target], ttl)
+  const stamped = ttl == null ? { ...content[target], cache_control: marker } : stampNode(content[target], ttl)
   if (stamped === content[target]) return messages
   const nextContent = content.slice()
   nextContent[target] = stamped
@@ -677,7 +1012,7 @@ export function applyCacheBreakpoints(body, { ttl = DEFAULT_CACHE_TTL, config, i
   if (!cfg.enabled) return body
   const source = inbound && typeof inbound === 'object' ? inbound : body
   const target = highestInboundCacheTtl(source, ttl)
-  let out = body
+  let out = fillMissingCacheTtl(body, target)
   if (cfg.tools_tail) out = injectToolsTailBreakpoint(out, target)
   const caller = cfg.preserve_client ? callerSystemCacheControl(source) : null
   // A template that marks its own boundary (the official agent slot) already has
@@ -690,8 +1025,9 @@ export function applyCacheBreakpoints(body, { ttl = DEFAULT_CACHE_TTL, config, i
       out = injectSystemTailBreakpoint(out, target)
     }
   }
-  out = applyMessageBreakpoints(out, target, cfg.messages)
-  return out
+  const mode = cfg.preserve_client && hasMessageBreakpoint(out.messages) ? 'fill' : cfg.messages
+  out = applyMessageBreakpoints(out, target, mode)
+  return enforceCacheTtlOrder(out, target)
 }
 
 function n(v) {
@@ -699,9 +1035,8 @@ function n(v) {
 }
 
 /**
- * Put cache-creation tokens into the TTL we actually sent.
- * If Anthropic omitted the 5m/1h split, or reported 5m after we sent 1h,
- * reclassify so pricing charges the 1h difference.
+ * Preserve reported cache-write buckets, including legal mixed-TTL requests.
+ * Only an unclassified total (or a delta above the start split) needs a fallback.
  */
 export function applyCacheTtlToUsage(usage, ttl = DEFAULT_CACHE_TTL) {
   if (!usage || typeof usage !== 'object') return usage
@@ -713,9 +1048,20 @@ export function applyCacheTtlToUsage(usage, ttl = DEFAULT_CACHE_TTL) {
   const five = n(out.cache_creation_5m_tokens ?? out.cache_creation?.ephemeral_5m_input_tokens)
   const hour = n(out.cache_creation_1h_tokens ?? out.cache_creation?.ephemeral_1h_input_tokens)
   const create = n(out.cache_creation_input_tokens ?? out.cache_creation_tokens)
-  let total = five + hour
-  if (!total && create) total = create
+  // message_delta can raise the total without resending the message_start split.
+  const total = Math.max(five + hour, create)
   if (!total) return out
+  if (five + hour > 0) {
+    const remainder = total - five - hour
+    out.cache_creation_5m_tokens = five + (target === '5m' ? remainder : 0)
+    out.cache_creation_1h_tokens = hour + (target === '1h' ? remainder : 0)
+    out.cache_creation = {
+      ...out.cache_creation,
+      ephemeral_5m_input_tokens: out.cache_creation_5m_tokens,
+      ephemeral_1h_input_tokens: out.cache_creation_1h_tokens,
+    }
+    return out
+  }
   if (target === '1h') {
     out.cache_creation_1h_tokens = total
     out.cache_creation_5m_tokens = 0

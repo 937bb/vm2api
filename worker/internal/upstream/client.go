@@ -57,7 +57,7 @@ func NewHTTPClient(proxyURL string, proxyRequired bool, timeout time.Duration) (
 	return httpClient, nil
 }
 
-// NewOAuthHTTPClient mirrors Sub2API's Claude OAuth transport: Chrome TLS
+// NewOAuthHTTPClient uses Chrome TLS
 // impersonation over the slot-bound SOCKS5 dialer. SetProxyURL is not used —
 // that made req/v3 TCP-dial the proxy and then SOCKS-CONNECT to the proxy
 // itself (pcap 2026-08-19). The impersonate client must Dial through kinproxy
@@ -347,6 +347,14 @@ func allowedHeader(key string) bool {
 		"content-type",
 		"user-agent",
 		"x-app",
+		"x-claude-code-agent-id",
+		"x-claude-code-agent-type",
+		"x-claude-code-compaction",
+		"x-claude-code-context-compacted",
+		"x-claude-code-parent-agent-id",
+		"x-claude-code-prev-tool-durations",
+		"x-claude-code-prompt-id",
+		"x-claude-code-request-class",
 		"x-claude-code-session-id",
 		"x-client-request-id",
 		"x-stainless-arch",

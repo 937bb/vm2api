@@ -26,7 +26,14 @@ export function normalizeSlotPersonaPreset(
   if (!raw || raw === 'inherit' || raw === 'global' || raw === 'default') {
     return 'inherit'
   }
-  if (raw === 'official_full' || raw === 'full' || raw === 'agent_official') {
+  if (
+    raw === 'official_full' ||
+    raw === 'full' ||
+    raw === 'agent_official' ||
+    raw === 'official_303' ||
+    raw === '303' ||
+    raw === 'official-303'
+  ) {
     return 'official_full'
   }
   if (

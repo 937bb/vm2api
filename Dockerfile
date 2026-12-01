@@ -1,5 +1,7 @@
-# Control plane. Only source is in git: the console and Go helpers build here, and the
-# prebuilt slot payloads come from the release pinned in deploy/payload.json.
+# Control plane. Only source is in git: the console, kin-api-kernel, kin-redact,
+# and kin-scheduler build here; the slot payloads come from deploy/payload.json.
+# Multi-arch OCI index digest (linux/amd64 + linux/arm64), verified against Docker Hub.
+ARG RUST_IMAGE=rust:1.86-bookworm@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web
 RUN npm install -g pnpm@10
@@ -11,12 +13,21 @@ RUN pnpm build
 
 FROM --platform=$BUILDPLATFORM golang:1.25-bookworm AS helpers
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
-WORKDIR /src/worker
-COPY worker/go.mod worker/go.sum ./
-RUN go mod download
-COPY worker/ ./
-RUN go build -buildvcs=false -trimpath -o /out/kin-worker ./cmd/kin-worker \
-  && go build -buildvcs=false -trimpath -o /out/kin-egress ./cmd/kin-egress
+WORKDIR /src
+COPY api-kernel/go.mod api-kernel/go.sum ./api-kernel/
+COPY redact/go.mod redact/go.sum ./redact/
+RUN cd api-kernel && go mod download && cd ../redact && go mod download
+COPY api-kernel/ ./api-kernel/
+COPY redact/ ./redact/
+RUN cd api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel \
+  && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
+
+FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
+WORKDIR /src/scheduler
+COPY scheduler/ ./
+RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler \
+  && mkdir -p /out \
+  && cp target/release/kin-scheduler /out/kin-scheduler
 
 FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS payload
 WORKDIR /src
@@ -26,7 +37,7 @@ RUN node scripts/fetch-payload.mjs --dest /payload
 
 FROM node:22-bookworm-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 \
+  && apt-get install -y --no-install-recommends ca-certificates iptables iproute2 python3 postgresql-client \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
@@ -35,11 +46,13 @@ RUN npm ci --omit=dev
 COPY src ./src
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
+COPY deploy/payload.json ./deploy/payload.json
 COPY docker/kin-os ./docker/kin-os
 COPY docker/kin-kvm ./docker/kin-kvm
 COPY --from=web /src/web/dist ./web/dist
 COPY --from=payload /payload/bin/ /opt/vm2api/image-bin/
 COPY --from=helpers /out/ /opt/vm2api/image-bin/
+COPY --from=scheduler /out/kin-scheduler /opt/vm2api/image-bin/kin-scheduler
 COPY share/wrap-cli /opt/vm2api/image-wrap-cli
 COPY --from=payload /payload/share/wrap-cli/ /opt/vm2api/image-wrap-cli/
 COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
@@ -57,6 +70,10 @@ ENV NODE_ENV=production \
     KIN_EGRESS_BIN=/opt/vm2api/bin/kin-egress \
     KIN_WORKER_BIN=/opt/vm2api/bin/kin-worker \
     KIN_CODEX_KERNEL_BIN=/opt/vm2api/bin/kin-codex-kernel \
-    KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth
+    KIN_OAUTH_AUTH_BIN=/opt/vm2api/bin/kin-oauth-auth \
+    KIN_COMPUTER_BIN=/opt/vm2api/bin/kin-computer \
+    KIN_API_KERNEL_BIN=/opt/vm2api/bin/kin-api-kernel \
+    KIN_REDACT_BIN=/opt/vm2api/bin/kin-redact \
+    KIN_SCHEDULER_BIN=/opt/vm2api/bin/kin-scheduler
 EXPOSE 8787
 ENTRYPOINT ["/usr/local/bin/vm2api-entrypoint"]

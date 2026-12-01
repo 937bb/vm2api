@@ -14,17 +14,35 @@ const FAKE_DOCKER = String.raw`#!/usr/bin/env node
 const fs = require('node:fs')
 const { spawnSync } = require('node:child_process')
 const args = process.argv.slice(2)
-args.push('--compose-file-env', process.env.COMPOSE_FILE || '')
-fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(args) + '\n')
+const recorded = [...args, '--compose-file-env', process.env.COMPOSE_FILE || '']
+if (process.env.DOCKER_DEFAULT_PLATFORM) {
+  recorded.push('--docker-default-platform', process.env.DOCKER_DEFAULT_PLATFORM)
+}
+fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(recorded) + '\n')
 if (args[0] === 'compose') {
   if (args.includes('build') && process.env.FAIL_BUILD === '1') process.exit(1)
+  if (args.includes('config')) {
+    if (process.env.FAIL_CONFIG === '1') process.exit(1)
+    const volumes = process.env.HAS_CRAG_BIND === '1' ? [{ target: '/run/crag-host-machine-id' }] : []
+    console.log(JSON.stringify({ services: { vm2api: { volumes } } }))
+  }
   if (args.includes('up') && process.env.STALE_BACKEND !== '1') {
     fs.writeFileSync(process.env.BOOT_VERSION, 'v1.2.7')
   }
 } else if (args[0] === 'inspect') {
   console.log(process.env.SAME_CONTAINER === '1' ? 'old-id' : 'new-id')
 } else if (args[0] === 'exec') {
-  const result = spawnSync(process.execPath, args.slice(3), { stdio: 'inherit' })
+  const interactive = args[1] === '-i'
+  const fullCmd = args.slice(interactive ? 3 : 2)
+  const cmd = args.slice(interactive ? 4 : 3)
+  if (fullCmd[0] === 'test' && fullCmd[1] === '-f' && String(fullCmd[2]).includes('vm-maintain.mjs')) {
+    process.exit(process.env.HAS_VM_MAINTAIN === '1' ? 0 : 1)
+  }
+  if (cmd.some((part) => String(part).includes('fleet-services.mjs'))) process.exit(0)
+  if (fullCmd[0] === 'node' && String(fullCmd[1]).includes('vm-maintain.mjs')) {
+    process.exit(process.env.FAIL_VM_MAINTAIN === '1' ? 1 : 0)
+  }
+  const result = spawnSync(process.execPath, cmd, { stdio: 'inherit' })
   process.exit(result.status ?? 1)
 } else { process.exit(2) }
 `
@@ -113,6 +131,11 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
             BOOT_VERSION: bootVersion,
             PORT: String(server.address().port),
             VM2API_API_KEY: 'test-key',
+            // The probe paces itself to `KIN_RATE_REFILL` requests per second,
+            // one by default. The fake-bin `sleep` shim only removes the retry
+            // loop's own wait, so a verification that exhausts all 45 attempts
+            // spent ~52s inside that pacing alone and blew the timeout below.
+            KIN_RATE_REFILL: '1000',
             ...env,
           },
           timeout: 20000,
@@ -129,6 +152,10 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
       env: fs.readFileSync(path.join(root, '.env'), 'utf8'),
       version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8'),
       routing: fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'),
+      cragOverlays: fs
+        .readdirSync(root)
+        .filter((file) => file.startsWith('.vm2api-crag-host-machine-id.'))
+        .map((file) => ({ file, content: fs.readFileSync(path.join(root, file), 'utf8') })),
     }
   } finally {
     await new Promise((resolve) => server.close(resolve))
@@ -212,6 +239,42 @@ test('image upgrade pulls the pinned ARM64 release and records VERSION only afte
   assert.ok(result.calls.some((args) => args.includes('pull')))
   assert.ok(!result.calls.some((args) => args.includes('build')))
   assert.equal(result.version, '1.2.7\n')
+  assert.equal(result.cragOverlays.length, 1)
+  const [overlay] = result.cragOverlays
+  assert.match(
+    overlay.content,
+    /source: "\$\{VM2API_CRAG_HOST_ID_FILE:-\/etc\/machine-id\}"\n\s+target: \/run\/crag-host-machine-id\n\s+read_only: true/,
+  )
+  assert.match(overlay.content, /create_host_path: false/)
+  const up = result.calls.find((args) => args.includes('up'))
+  assert.deepEqual(up.at(-1).split(':'), [
+    path.join(result.root, 'docker-compose.yml'),
+    path.join(result.root, 'docker-compose.override.yml'),
+    path.join(result.root, overlay.file),
+  ])
+})
+
+test('image upgrade preserves an existing CRAG machine ID mount and stops on unreadable Compose config', async () => {
+  const existing = await runUpgrade({ source: false, env: { HAS_CRAG_BIND: '1' } })
+  assert.equal(existing.code, 0, existing.stderr)
+  assert.deepEqual(existing.cragOverlays, [])
+
+  const unreadable = await runUpgrade({ source: false, env: { FAIL_CONFIG: '1' } })
+  assert.equal(unreadable.code, 1)
+  assert.ok(!unreadable.calls.some((args) => args.includes('up')))
+  assert.deepEqual(unreadable.cragOverlays, [])
+})
+
+test('compose upgrades ignore host DOCKER_DEFAULT_PLATFORM so ARM64 control images still pull', async () => {
+  const result = await runUpgrade({
+    source: false,
+    arch: 'arm64',
+    env: { DOCKER_DEFAULT_PLATFORM: 'linux/amd64' },
+  })
+  assert.equal(result.code, 0, result.stderr)
+  for (const args of result.calls.filter((row) => row[0] === 'compose')) {
+    assert.ok(!args.includes('--docker-default-platform'), args.join(' '))
+  }
 })
 
 test('ARM64 source upgrade keeps the native override and rejects a missing one before building', async () => {
@@ -224,4 +287,91 @@ test('ARM64 source upgrade keeps the native override and rejects a missing one b
   assert.equal(missing.code, 1)
   assert.match(missing.stderr, /lacks docker-compose.arm64.yml/)
   assert.ok(!missing.calls.some((args) => args[0] === 'compose'))
+})
+
+test('panel upgrade preserves unmigrated SQLite installs instead of flipping them to default Postgres', async () => {
+  const origRun = runUpgrade
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-upgrade-sqlite-'))
+  const bin = path.join(root, 'fake-bin')
+  const log = path.join(root, 'calls.jsonl')
+  const bootVersion = path.join(root, 'boot-version')
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json')
+    if (req.url === '/health') res.end('{"status":"ok"}')
+    else if (req.url === '/api/panel/version')
+      res.end(JSON.stringify({ ok: true, data: { current_tag: fs.readFileSync(bootVersion, 'utf8') } }))
+    else if (req.url === '/api/panel/vms') res.end(JSON.stringify({ ok: true, data: { items: [] } }))
+    else res.writeHead(401).end('{}')
+  })
+  try {
+    assert.equal(typeof origRun, 'function')
+    fs.mkdirSync(bin)
+    fs.mkdirSync(path.join(root, 'data'), { recursive: true })
+    fs.writeFileSync(path.join(root, 'data/kin.db'), 'sqlite-placeholder')
+    fs.writeFileSync(path.join(bin, 'docker'), FAKE_DOCKER, { mode: 0o755 })
+    fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(root, 'VERSION'), '1.4.180\n')
+    fs.writeFileSync(bootVersion, 'v1.4.180')
+    fs.writeFileSync(path.join(root, '.env'), 'VM2API_ADMIN_PASSWORD=keep-me\n')
+    fs.mkdirSync(path.join(root, '.git'))
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { stdout } = await exec(
+      'sh',
+      [
+        script,
+        root,
+        'stack',
+        'vm2api',
+        'old-id',
+        'v1.2.7',
+        'amd64',
+        path.join(root, 'docker-compose.yml'),
+        path.join(root, 'docker-compose.override.yml'),
+      ],
+      {
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          TEST_LOG: log,
+          BOOT_VERSION: bootVersion,
+          PORT: String(server.address().port),
+          VM2API_API_KEY: 'test-key',
+          KIN_RATE_REFILL: '1000',
+        },
+        timeout: 20000,
+      },
+    )
+    assert.match(stdout, /restarted and verified at v1\.2\.7/)
+    const envAfter = fs.readFileSync(path.join(root, '.env'), 'utf8')
+    assert.match(envAfter, /^VM2API_DB_DRIVER=sqlite$/m)
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('panel upgrade runs unified vm-maintain remediation when present and fails if remediation fails', async () => {
+  const okRun = await runUpgrade({ source: false, env: { HAS_VM_MAINTAIN: '1' } })
+  assert.equal(okRun.code, 0, okRun.stderr)
+  const maintainCall = okRun.calls.find(
+    (args) => args[0] === 'exec' && args[2] === 'node' && args.includes('/opt/vm2api/scripts/vm-maintain.mjs'),
+  )
+  assert.ok(maintainCall, 'expected vm-maintain.mjs call after fleet-services.mjs')
+  assert.deepEqual(maintainCall.slice(0, 7), [
+    'exec',
+    'custom-control',
+    'node',
+    '/opt/vm2api/scripts/vm-maintain.mjs',
+    '/opt/vm2api',
+    '--apply',
+    '--components=inventory,config,disk,runtime,circuit',
+  ])
+
+  const failRun = await runUpgrade({
+    source: false,
+    env: { HAS_VM_MAINTAIN: '1', FAIL_VM_MAINTAIN: '1' },
+  })
+  assert.equal(failRun.code, 1)
+  assert.match(failRun.stderr, /VM maintenance\/disk remediation failed/)
 })

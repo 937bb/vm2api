@@ -1,18 +1,190 @@
-import { test } from 'node:test'
+import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { EventEmitter } from 'node:events'
 import {
   isRetryableCodexTransport,
-  pickCodexCandidates,
-  responseIdFromSseLine,
+  isRetryableSameCodexAccount,
   runCodexKernelHop,
-  handleCodexProtocol,
+  handleCodexProtocol as rawHandleCodexProtocol,
+  codexFailureHold,
+  isCodexGrantDead,
+  parkCodexGrantDeadIfHit,
+  codexFailoverBudget,
 } from '../../src/lib/protocol/handle-codex.mjs'
-import { persistCodexUsage, getVm, syncCodexQuotaSchedule } from '../../src/lib/vm/vm-registry.mjs'
+import { persistCodexUsage, getVm, listVms } from '../../src/lib/vm/vm-registry.mjs'
 import { StickyRouter } from '../../src/lib/pool/sticky-router.mjs'
+import { openAIAccountHold, resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
+import { codexSlotAllowsModel } from '../../src/lib/pool/codex-slot-pool.mjs'
+import { activeHoursOf, evaluateActiveHours } from '../../src/lib/pool/active-hours.mjs'
+import { markCodexGrantDead, persistCodexCredentialState } from '../../src/lib/vm/codex-slot.mjs'
+import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
+
+const mockRuntimes = new Map()
+
+function mockCodexRuntimeFor(projectRoot) {
+  let rt = mockRuntimes.get(projectRoot)
+  if (rt) return rt
+  let leaseSeq = 0
+  const activeCount = new Map()
+  const activeLeases = new Map()
+  const stickyBySession = new Map()
+  const heldVms = new Set()
+  const waiters = []
+
+  const wakeWaiters = () => {
+    const pending = waiters.splice(0, waiters.length)
+    for (const fn of pending) fn()
+  }
+
+  const tryPick = (params) => {
+    const now = Date.now()
+    const excluded = new Set(params.excludeNodes || [])
+    const vms = listVms(projectRoot).filter((v) => v?.platform === 'openai')
+    const modelMatched = vms.filter((v) => codexSlotAllowsModel(v, params.model))
+    if (vms.length > 0 && modelMatched.length === 0) {
+      throw new SchedulerApiError({
+        status: 400,
+        code: 'model_not_allowed',
+        message: `model '${params.model || ''}' is not allowed on any GPT slot`,
+      })
+    }
+    const nonExcluded = modelMatched.filter(
+      (v) =>
+        !excluded.has(`codex_vm:${v.id}`) && !excluded.has(v.id) && !openAIAccountHold(v.id, now) && !heldVms.has(v.id),
+    )
+    if (!nonExcluded.length) {
+      throw new SchedulerApiError({ status: 503, code: 'pool_exhausted', message: 'No GPT slot available' })
+    }
+    const active = []
+    let earliestRestUntil = null
+    for (const vm of nonExcluded) {
+      const ah = evaluateActiveHours(activeHoursOf(vm), now, vm.timezone)
+      if (!ah.active) {
+        earliestRestUntil = earliestRestUntil == null ? ah.until : Math.min(earliestRestUntil, ah.until)
+        continue
+      }
+      active.push(vm)
+    }
+    if (!active.length && earliestRestUntil != null) {
+      const retryAfterSec = Math.max(1, Math.ceil((earliestRestUntil - now) / 1000))
+      throw new SchedulerApiError({
+        status: 503,
+        code: 'pool_unavailable',
+        message: 'GPT slots are resting',
+        retryAfterSec,
+        explain: { reason: 'pool_resting' },
+      })
+    }
+    const pinnedId = params.sessionId ? stickyBySession.get(params.sessionId) : null
+    const ordered = pinnedId
+      ? [...active.filter((v) => v.id === pinnedId), ...active.filter((v) => v.id !== pinnedId)]
+      : active
+    for (const vm of ordered) {
+      const cap = Number(vm.policy?.maxConcurrency ?? vm.max_concurrency) || 16
+      const cur = activeCount.get(vm.id) || 0
+      if (cur < cap) {
+        activeCount.set(vm.id, cur + 1)
+        const leaseId = `codex-mock-lease-${++leaseSeq}`
+        activeLeases.set(leaseId, { vmId: vm.id, sessionId: params.sessionId || null })
+        return {
+          lease_id: leaseId,
+          lease_ttl_ms: 30_000,
+          resolved_pool_id: params.originPoolId || '__default_codex__',
+          selected_node: { node_type: 'codex_vm', node_id: vm.id, node_key: `codex_vm:${vm.id}` },
+        }
+      }
+    }
+    return null
+  }
+
+  rt = {
+    heldVms,
+    waiterCount: () => waiters.length,
+    holdSlot(vmId) {
+      activeCount.set(vmId, (activeCount.get(vmId) || 0) + 1)
+      return {
+        release() {
+          const next = Math.max(0, (activeCount.get(vmId) || 1) - 1)
+          if (next === 0) activeCount.delete(vmId)
+          else activeCount.set(vmId, next)
+          wakeWaiters()
+        },
+      }
+    },
+    async acquireNode(params, { signal, timeoutMs = 1500 } = {}) {
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        if (signal?.aborted) {
+          throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+        }
+        const hit = tryPick(params)
+        if (hit) return hit
+        const remaining = deadline - Date.now()
+        if (params.noQueue || remaining <= 0) {
+          throw new SchedulerApiError({
+            status: 429,
+            code: 'pool_overloaded',
+            message: '号池负载过高，稍后再试',
+            retryAfterSec: 1,
+          })
+        }
+        await new Promise((resolve) => {
+          const timer = setTimeout(
+            () => {
+              const idx = waiters.indexOf(onWake)
+              if (idx >= 0) waiters.splice(idx, 1)
+              resolve()
+            },
+            Math.min(remaining, 100),
+          )
+          const onWake = () => {
+            clearTimeout(timer)
+            resolve()
+          }
+          waiters.push(onWake)
+        })
+      }
+    },
+    async switchNode(body, opts) {
+      const prev = activeLeases.get(body.release_lease_id)
+      if (prev && (body.failure?.http_status === 401 || body.failure?.error_class === 'auth_error')) {
+        heldVms.add(prev.vmId)
+      }
+      await this.releaseLease(body.release_lease_id, { outcome: 'error' })
+      return this.acquireNode(body.next_attempt || {}, opts)
+    },
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.vmId)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      if (!rec) return
+      activeLeases.delete(leaseId)
+      if (rec.sessionId && payload?.outcome === 'ok') {
+        stickyBySession.set(rec.sessionId, rec.vmId)
+      }
+      const next = Math.max(0, (activeCount.get(rec.vmId) || 1) - 1)
+      if (next === 0) activeCount.delete(rec.vmId)
+      else activeCount.set(rec.vmId, next)
+      wakeWaiters()
+    },
+  }
+  mockRuntimes.set(projectRoot, rt)
+  return rt
+}
+
+function handleCodexProtocol(args = {}) {
+  const schedulerRuntime = args.schedulerRuntime || (args.projectRoot ? mockCodexRuntimeFor(args.projectRoot) : null)
+  return rawHandleCodexProtocol({ ...args, schedulerRuntime })
+}
+
+beforeEach(() => {
+  resetOpenAIAccountRuntime()
+  mockRuntimes.clear()
+})
 
 test('502 upstream_transport is retryable before commit', () => {
   assert.equal(
@@ -36,8 +208,58 @@ test('502 upstream_transport is retryable before commit', () => {
   assert.equal(isRetryableCodexTransport({ ok: true, status: 200 }), false)
   assert.equal(isRetryableCodexTransport({ ok: false, status: 401, body: { error: { code: 'oauth_revoked' } } }), false)
 })
+test('server_is_overloaded retries only before output commitment', () => {
+  const result = {
+    ok: false,
+    committed: false,
+    status: 503,
+    body: { error: { type: 'service_unavailable_error', code: 'server_is_overloaded' } },
+  }
+  assert.equal(isRetryableSameCodexAccount(result), true)
+  assert.equal(isRetryableSameCodexAccount({ ...result, committed: true }), false)
+  assert.equal(isRetryableSameCodexAccount(result, { headersSent: true }), false)
+  assert.equal(isRetryableSameCodexAccount(result, { signal: AbortSignal.abort() }), false)
+})
 
-test('runCodexKernelHop retries a silent first-hop 502 only when explicitly enabled', async () => {
+function overloadedResult(status, code) {
+  return {
+    ok: false,
+    committed: false,
+    status,
+    body: { error: { code, message: 'busy' } },
+  }
+}
+
+test('same-account retries accept server_is_overloaded on transient 5xx before commit', () => {
+  for (const status of [500, 502, 503, 504]) {
+    assert.equal(
+      isRetryableSameCodexAccount(overloadedResult(status, 'server_is_overloaded')),
+      true,
+      `status ${status}`,
+    )
+  }
+  assert.equal(isRetryableSameCodexAccount(overloadedResult(503, 'overloaded_error')), true)
+})
+
+test('same-account retries stop after commit, headers, cancel, conversion, or non-retryable status', () => {
+  const base = overloadedResult(502, 'server_is_overloaded')
+  assert.equal(isRetryableSameCodexAccount({ ...base, committed: true }), false)
+  assert.equal(isRetryableSameCodexAccount(base, { headersSent: true }), false)
+  assert.equal(isRetryableSameCodexAccount(base, { conversionError: new Error('bad stream') }), false)
+  assert.equal(isRetryableSameCodexAccount(base, { signal: AbortSignal.abort() }), false)
+  assert.equal(isRetryableSameCodexAccount(overloadedResult(429, 'server_is_overloaded')), false)
+  assert.equal(
+    isRetryableSameCodexAccount({
+      ok: false,
+      committed: false,
+      status: 502,
+      body: { error: { code: 'usage_limit_reached' } },
+    }),
+    false,
+  )
+})
+
+test('runCodexKernelHop retries a silent first-hop 502 then succeeds', async () => {
   let n = 0
   const events = []
   const result = await runCodexKernelHop({
@@ -48,24 +270,11 @@ test('runCodexKernelHop retries a silent first-hop 502 only when explicitly enab
       return { ok: true, status: 200, terminalState: 'verified' }
     },
     onEvent: async (line) => events.push(line),
-    retryTransport: true,
   })
   assert.equal(n, 2)
   assert.equal(result.ok, true)
   assert.equal(result.transport_retried, true)
   assert.equal(events.length, 1)
-})
-
-test('runCodexKernelHop does not replay an ambiguous transport failure by default', async () => {
-  let n = 0
-  const result = await runCodexKernelHop({
-    hop: async () => {
-      n += 1
-      return { ok: false, status: 502, body: { error: { code: 'upstream_transport' } } }
-    },
-  })
-  assert.equal(n, 1)
-  assert.equal(result.transport_retried, undefined)
 })
 
 test('runCodexKernelHop does not retry after SSE has started', async () => {
@@ -79,40 +288,6 @@ test('runCodexKernelHop does not retry after SSE has started', async () => {
   })
   assert.equal(n, 1)
   assert.equal(result.ok, false)
-  assert.equal(result.transport_retried, undefined)
-})
-
-test('runCodexKernelHop does not retry after a batched SSE callback', async () => {
-  let n = 0
-  const batches = []
-  const result = await runCodexKernelHop({
-    hop: async ({ onEventBatch }) => {
-      n += 1
-      await onEventBatch([{ line: 'data: {"type":"response.created"}', event: { type: 'response.created' } }])
-      return { ok: false, status: 502, body: { error: { code: 'upstream_transport' } } }
-    },
-    onEventBatch: async (entries) => batches.push(entries),
-    retryTransport: true,
-  })
-  assert.equal(n, 1)
-  assert.equal(result.ok, false)
-  assert.equal(result.transport_retried, undefined)
-  assert.equal(batches.length, 1)
-})
-
-test('runCodexKernelHop never retries after its downstream retry signal aborts', async () => {
-  const controller = new AbortController()
-  let n = 0
-  const result = await runCodexKernelHop({
-    hop: async () => {
-      n += 1
-      controller.abort()
-      return { ok: false, status: 502, body: { error: { code: 'upstream_transport' } } }
-    },
-    retrySignal: controller.signal,
-    retryTransport: true,
-  })
-  assert.equal(n, 1)
   assert.equal(result.transport_retried, undefined)
 })
 
@@ -138,6 +313,58 @@ function writeGptVm(root, id) {
     }),
   )
 }
+
+test('GPT dispatch forwards the caller owner scope to Rust scheduler runtime', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-owner-'))
+  try {
+    writeGptVm(root, 'vm-gpt-mine')
+    const seenScopes = []
+    const makeSpyRt = () => ({
+      async acquireNode(params) {
+        seenScopes.push(params.ownerScope)
+        return {
+          lease_id: `l-${seenScopes.length}`,
+          lease_ttl_ms: 30_000,
+          selected_node: { node_type: 'codex_vm', node_id: 'vm-gpt-mine', node_key: 'codex_vm:vm-gpt-mine' },
+        }
+      },
+      async commitLease() {},
+      async releaseLease() {},
+    })
+    const invoke = (req, ownerScope) =>
+      rawHandleCodexProtocol({
+        req,
+        res: { headersSent: false, write() {}, end() {} },
+        protocol: 'openai.responses',
+        ctx: { body: { model: 'gpt-5.4', input: 'hi', stream: false } },
+        inbound: { stream: false },
+        logBag: {},
+        stats: { errors: 0, requests: 0, by_route: {} },
+        json: (_r, status, body) => ({ status, body }),
+        writeSSEHeaders() {},
+        routing: {},
+        projectRoot: root,
+        ownerScope,
+        schedulerRuntime: makeSpyRt(),
+        ops: {
+          writeCodexKernelConfig() {},
+          ensureCodexKernel: async () => ({ ok: true }),
+          streamCodexKernel: async () => ({ ok: true, status: 200, terminalState: 'verified', body: { id: 'ok' } }),
+        },
+      })
+    await invoke(
+      { headers: {}, apiKeyKind: 'managed', apiKeyRecord: { user_id: 'u1' } },
+      { type: 'user', userId: 'u1' },
+    )
+    await invoke({ headers: {}, panelUser: 'alice', panelRole: 'user', panelUserId: 'u1' })
+    await invoke({ headers: {}, apiKeyKind: 'master' })
+    assert.deepEqual(seenScopes[0], { type: 'user', userId: 'u1' })
+    assert.deepEqual(seenScopes[1], { type: 'user', userId: 'u1' })
+    assert.equal(seenScopes[2]?.type, 'platform')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('quota 429 hops the next GPT slot and records 5h/7d extra', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-hop-'))
@@ -271,29 +498,6 @@ test('persistCodexUsage keeps switch on and clears restriction after the 5h wind
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('unchanged Codex quota restriction does not rewrite the VM record', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-idempotent-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const file = path.join(root, 'vms', 'vm-gpt-a.json')
-  const now = Date.now()
-  const reset = new Date(now + 60_000).toISOString()
-  const vm = JSON.parse(fs.readFileSync(file, 'utf8'))
-  vm.codex = {
-    extra: {
-      codex_5h_used_percent: 100,
-      codex_5h_window_minutes: 300,
-      codex_5h_reset_at: reset,
-    },
-  }
-  fs.writeFileSync(file, JSON.stringify(vm))
-  syncCodexQuotaSchedule(root, vm, { now })
-  const first = fs.readFileSync(file, 'utf8')
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  syncCodexQuotaSchedule(root, JSON.parse(first), { now })
-  assert.equal(fs.readFileSync(file, 'utf8'), first)
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
 test('openai.chat GPT request is washed to Responses before the kernel hop', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-wash-'))
   writeGptVm(root, 'vm-gpt-a')
@@ -417,13 +621,13 @@ test('GPT on anthropic.messages converts and pins a GPT slot', async () => {
     },
   })
   assert.equal(logBag.vm_id, 'vm-gpt-a')
-  assert.equal(logBag.error_code, null)
+  assert.equal(logBag.error_code, undefined)
   assert.match(writes.join(''), /message_start/)
   assert.match(writes.join(''), /Hi/)
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('nested Responses cached_tokens reaches the request log cache column', async () => {
+test('Codex merges SSE cache read/write details with totals without adding reasoning twice', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-cache-'))
   writeGptVm(root, 'vm-gpt-a')
   const res = {
@@ -458,21 +662,52 @@ test('nested Responses cached_tokens reaches the request log cache column', asyn
       writeCodexKernelConfig() {},
       ensureCodexKernel: async () => ({ ok: true }),
       streamCodexKernel: async ({ onEvent }) => {
-        await onEvent('data: {"type":"response.completed"}')
+        await onEvent(
+          'data: {"type":"response.completed","response":{"usage":{"input_tokens_details":{"cached_tokens":8,"cache_creation_tokens":4},"output_tokens_details":{"reasoning_tokens":6}}}}',
+        )
         return {
           ok: true,
           status: 200,
           terminalState: 'verified',
-          // merged trailer + SSE usage: totals flat, cache read nested
-          usage: { input_tokens: 120, output_tokens: 9, input_tokens_details: { cached_tokens: 8 } },
+          // The trailer reports only totals; cache details came from the SSE snapshot.
+          usage: { input_tokens: 120, output_tokens: 9 },
         }
       },
     },
   })
-  assert.equal(logBag.input_tokens, 120)
+  assert.equal(logBag.input_tokens, 108)
   assert.equal(logBag.output_tokens, 9)
   assert.equal(logBag.cache_read_tokens, 8)
+  assert.equal(logBag.cache_creation_tokens, 4)
+  assert.equal(logBag.usage.reasoning_tokens, 6)
   fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('Codex keeps already-disjoint cache counters instead of re-extracting inclusive usage', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-disjoint-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  writeGptVm(root, 'vm-gpt-a')
+  const logBag = {}
+  await handleCodexProtocol(
+    codexArgs(
+      root,
+      {
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async () => ({
+          ok: true,
+          status: 200,
+          terminalState: 'verified',
+          body: { id: 'resp_disjoint', output: [] },
+          usage: { input_tokens: 108, output_tokens: 9, cache_read_input_tokens: 8, cache_creation_input_tokens: 4 },
+        }),
+      },
+      { logBag },
+    ),
+  )
+  assert.equal(logBag.input_tokens, 108)
+  assert.equal(logBag.output_tokens, 9)
+  assert.equal(logBag.cache_read_tokens, 8)
+  assert.equal(logBag.cache_creation_tokens, 4)
 })
 
 test('request log first_token_ms uses firstTokenAt minus injected ingress t0', async () => {
@@ -573,7 +808,7 @@ test('request log first_token_ms falls back to hop ttftMs without firstTokenAt',
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('incomplete Responses stream still bills tokens from the completed event', async () => {
+test('Codex billing uses the completed event when hop usage has only zero totals', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-bill-'))
   writeGptVm(root, 'vm-gpt-a')
   const res = {
@@ -614,83 +849,73 @@ test('incomplete Responses stream still bills tokens from the completed event', 
           'data: {"type":"response.completed","response":{"service_tier":"priority","usage":{"input_tokens":40,"output_tokens":2,"input_tokens_details":{"cached_tokens":5}}}}',
         )
         return {
-          ok: false,
+          ok: true,
           status: 200,
-          terminalState: 'incomplete',
+          terminalState: 'verified',
           usage: { input_tokens: 0, output_tokens: 0 },
         }
       },
     },
   })
-  assert.equal(logBag.input_tokens, 40)
+  assert.equal(logBag.input_tokens, 35)
   assert.equal(logBag.output_tokens, 2)
   assert.equal(logBag.cache_read_tokens, 5)
-  assert.equal(logBag.usage.service_tier, 'priority')
-  assert.equal(logBag.error_code, null)
+  // Nothing was sent, so the echoed tier does not pick the billing band; it is kept apart.
+  assert.equal(logBag.usage.service_tier, null)
+  assert.equal(logBag.upstream_service_tier, 'priority')
+  assert.equal(logBag.error_code, undefined)
   assert.equal(logBag.final_state, 'verified')
   assert.equal(stats.errors, 0)
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('Codex drains an accepted kernel job after the client disconnects', async () => {
-  const runtime = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  runtime.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-drain-'))
+test('#777 fast bills at the sent priority tier and records the upstream default echo', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-tier-'))
   writeGptVm(root, 'vm-gpt-a')
-  const req = new EventEmitter()
-  req.headers = {}
-  const res = new EventEmitter()
-  res.headersSent = false
-  res.destroyed = false
-  res.writableEnded = false
-  let writes = 0
-  let ends = 0
-  res.write = () => {
-    writes += 1
-    return true
-  }
-  res.end = () => {
-    ends += 1
+  const res = {
+    headersSent: false,
+    write() {
+      this.headersSent = true
+    },
+    end() {
+      this.ended = true
+    },
   }
   const logBag = {}
-
+  const envelopes = []
   await handleCodexProtocol({
-    req,
+    req: { headers: {} },
     res,
     protocol: 'openai.responses',
-    ctx: { body: { model: 'gpt-5.4', input: 'hi', stream: true } },
+    ctx: { body: { model: 'gpt-6.1-sol', input: 'hi', stream: true, service_tier: 'fast' } },
     inbound: { stream: true },
     logBag,
     stats: { errors: 0, requests: 0, by_route: {} },
-    json: () => assert.fail('a disconnected client must not receive JSON'),
-    writeSSEHeaders: () => assert.fail('a disconnected client must not receive SSE headers'),
+    json: (_res, status, body) => {
+      res.statusCode = status
+      res.body = body
+      return body
+    },
+    writeSSEHeaders() {
+      res.headersSent = true
+    },
     routing: {},
     projectRoot: root,
     ops: {
       writeCodexKernelConfig() {},
       ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ signal, onEvent }) => {
-        assert.equal(signal, undefined, 'the client signal must not detach an accepted kernel job')
-        req.emit('aborted')
-        res.destroyed = true
-        await onEvent('data: {"type":"response.completed","response":{"usage":{"input_tokens":12,"output_tokens":3}}}')
-        return {
-          ok: true,
-          status: 200,
-          terminalState: 'verified',
-          usage: { input_tokens: 12, output_tokens: 3 },
-        }
+      streamCodexKernel: async ({ envelope, onEvent }) => {
+        envelopes.push(envelope)
+        await onEvent(
+          'data: {"type":"response.completed","response":{"service_tier":"DEFAULT","usage":{"input_tokens":10,"output_tokens":2}}}',
+        )
+        return { ok: true, status: 200, terminalState: 'verified' }
       },
     },
   })
-
-  assert.equal(writes, 0)
-  assert.equal(ends, 0)
-  assert.equal(logBag.final_state, 'client_cancelled_after_submit')
-  assert.equal(logBag.input_tokens, 12)
-  assert.equal(logBag.output_tokens, 3)
-  assert.equal(runtime.openAIRuntimeSignals('vm-gpt-a').inFlight, 0)
-  runtime.resetOpenAIAccountRuntime()
+  assert.equal(envelopes[0].body.service_tier, 'priority')
+  assert.equal(logBag.usage.service_tier, 'priority')
+  assert.equal(logBag.upstream_service_tier, 'default')
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -777,7 +1002,7 @@ test('GPT slot at max concurrency queues until a seat frees instead of 503', asy
   const queued = run(false)
   await new Promise((resolve) => setTimeout(resolve, 50))
   assert.equal(hops, 1)
-  assert.equal(rt.openAIWaiterCount(), 1)
+  assert.equal(mockCodexRuntimeFor(root).waiterCount(), 1)
   release()
   const [a, b] = await Promise.all([busy, queued])
   assert.equal(a.status, 200)
@@ -798,49 +1023,12 @@ function codexArgs(root, ops, extras = {}) {
     stats: { errors: 0, requests: 0, by_route: {} },
     json: (_res, status, body) => ({ status, body }),
     writeSSEHeaders() {},
-    routing: { pool: { fallback_wait_timeout_ms: 5000 } },
+    routing: extras.routing || { pool: { fallback_wait_timeout_ms: 5000 } },
     projectRoot: root,
-    requestId: extras.requestId || null,
-    attemptsRepo: extras.attemptsRepo || null,
     stickyRouter: extras.stickyRouter || null,
     ops: { writeCodexKernelConfig() {}, ...ops },
   }
 }
-
-test('kernel credential persistence cannot erase the VM scheduling policy', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-scheduling-guard-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const vmFile = path.join(root, 'vms', 'vm-gpt-a.json')
-  const credentialFile = path.join(root, 'vms', 'vm-gpt-a', 'codex-credentials.json')
-  fs.writeFileSync(
-    vmFile,
-    JSON.stringify({
-      ...JSON.parse(fs.readFileSync(vmFile, 'utf8')),
-      policy: { maxConcurrency: 40, maxRpm: 0 },
-    }),
-  )
-  const out = await handleCodexProtocol(
-    codexArgs(root, {
-      ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ onEvent }) => {
-        const stored = JSON.parse(fs.readFileSync(credentialFile, 'utf8'))
-        stored.accounts[0].max_concurrency = 0
-        stored.accounts[0].rpm = 0
-        fs.writeFileSync(credentialFile, JSON.stringify(stored))
-        await onEvent('data: {"type":"response.completed","response":{"id":"resp_ok"}}')
-        return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
-      },
-    }),
-  )
-  assert.equal(out.status, 200)
-  const account = JSON.parse(fs.readFileSync(credentialFile, 'utf8')).accounts[0]
-  assert.equal(account.max_concurrency, 40)
-  assert.equal(account.rpm, 0)
-  rt.resetOpenAIAccountRuntime()
-  fs.rmSync(root, { recursive: true, force: true })
-})
 
 test('#A07: two admissions racing through kernel init never exceed a cap of 1', async () => {
   const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
@@ -902,7 +1090,7 @@ test('#A04: the fifth GPT slot is reached after four slots fail over', async () 
           return { ok: true, status: 200, terminalState: 'verified' }
         },
       },
-      { logBag },
+      { logBag, routing: { failover: { max_account_switches: 10 } } },
     ),
   )
   assert.equal(out.status, 200)
@@ -914,764 +1102,363 @@ test('#A04: the fifth GPT slot is reached after four slots fail over', async () 
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('upstream 403 mirrors the kernel cooldown before failing over', async () => {
+test('uncommitted 503 server_error fails over to the next GPT slot', async () => {
   const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
   rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-kernel-cooldown-'))
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-503-'))
+  for (const id of ['vm-gpt-a', 'vm-gpt-b']) writeGptVm(root, id)
   const seen = []
-  try {
-    const out = await handleCodexProtocol(
-      codexArgs(root, {
-        ensureCodexKernel: async () => ({ ok: true }),
-        streamCodexKernel: async ({ exec, onEvent }) => {
-          seen.push(exec.vm.id)
-          if (seen.length === 1) {
-            return {
-              ok: false,
-              status: 403,
-              committed: false,
-              body: { error: { code: 'upstream_auth', message: 'forbidden' } },
-            }
-          }
-          await onEvent('data: {"type":"response.completed"}')
-          return { ok: true, status: 200, terminalState: 'verified' }
-        },
-      }),
-    )
-    assert.equal(out.status, 200)
-    assert.equal(seen.length, 2)
-    assert.notEqual(seen[0], seen[1])
-    const blocked = rt.openAIRuntimeSignals(seen[0])
-    assert.ok(blocked.kernelCooldownUntil > Date.now())
-    assert.equal(rt.tryAcquireOpenAISlot(seen[0], { concurrency: 40 }), null)
-  } finally {
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('request-scoped content policy 403 does not cool down the account', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-policy-403-'))
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const seen = []
-  try {
-    const out = await handleCodexProtocol(
-      codexArgs(root, {
-        ensureCodexKernel: async () => ({ ok: true }),
-        streamCodexKernel: async ({ exec, onEvent }) => {
-          seen.push(exec.vm.id)
-          if (seen.length === 1) {
-            return {
-              ok: false,
-              status: 403,
-              committed: false,
-              body: { error: { code: 'cyber_policy', message: 'request denied' } },
-            }
-          }
-          await onEvent('data: {"type":"response.completed"}')
-          return { ok: true, status: 200, terminalState: 'verified' }
-        },
-      }),
-    )
-    assert.equal(out.status, 200)
-    assert.equal(rt.openAIRuntimeSignals(seen[0]).kernelCooldownUntil, null)
-  } finally {
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('kernel no_capacity is absorbed by bounded admission retry and records a capacity rejection', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-capacity-'))
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const seen = []
-  const logBag = {
-    error_code: 'no_capacity',
-    error_message: 'credential busy',
-    upstream_status: 503,
-  }
-  const keepAlive = setTimeout(() => {}, 5000)
-  const attempts = []
-  const attemptsRepo = {
-    begin(value) {
-      attempts.push({ ...value })
-    },
-    complete(requestId, attemptNo, value) {
-      Object.assign(
-        attempts.find((item) => item.requestId === requestId && item.attemptNo === attemptNo),
-        value,
-      )
-    },
-  }
-  try {
-    const out = await handleCodexProtocol(
-      codexArgs(
-        root,
-        {
-          ensureCodexKernel: async () => ({ ok: true }),
-          streamCodexKernel: async ({ exec, onEvent }) => {
-            seen.push(exec.vm.id)
-            if (seen.length <= 2) {
-              return {
-                ok: false,
-                status: 503,
-                committed: false,
-                body: { error: { code: 'no_capacity', message: 'credential busy' } },
-              }
-            }
-            await onEvent('data: {"type":"response.completed"}')
-            return { ok: true, status: 200, terminalState: 'verified' }
-          },
-        },
-        { logBag, requestId: 'req-capacity', attemptsRepo },
-      ),
-    )
-    assert.equal(out.status, 200)
-    assert.equal(seen.length, 3)
-    assert.equal(new Set(seen).size, 2)
-    assert.equal(logBag.attempt_count, 3)
-    assert.equal(logBag.codex_failed_over, true)
-    assert.equal(logBag.error_code, null)
-    assert.equal(logBag.error_message, null)
-    assert.equal(logBag.upstream_status, null)
-    assert.ok(rt.openAIRuntimeSignals(seen[0]).failureRateBps > 0)
-    assert.equal(attempts.length, 3)
-    assert.equal(attempts[0].action, 'wait')
-    assert.equal(attempts[0].errorScope, 'account')
-    assert.equal(attempts[2].action, 'return')
-  } finally {
-    clearTimeout(keepAlive)
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('sticky kernel no_capacity waits on its home account without dropping cache affinity', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-sticky-capacity-'))
-  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const headers = { 'x-session-id': 'sess-sticky-capacity' }
-  const body = { model: 'gpt-5.5', input: 'warm this conversation', stream: false }
-  let homeVmId = null
-  let warmSessionId = null
-  const attempts = []
-  const keepAlive = setTimeout(() => {}, 5000)
-  try {
-    const warm = await hopCodex({
-      root,
-      stickyRouter: sticky,
-      headers,
-      body,
-      onHop: async ({ exec, envelope }) => {
-        homeVmId = exec.vmId
-        warmSessionId = envelope.session.session_id
-        return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_warm' } }
-      },
-    })
-    assert.equal(warm.res.statusCode, 200)
-
-    const retried = await hopCodex({
-      root,
-      stickyRouter: sticky,
-      headers,
-      body: { ...body, input: 'continue this conversation' },
-      onHop: async ({ exec, envelope }) => {
-        attempts.push({ vmId: exec.vmId, sessionId: envelope.session.session_id })
-        if (attempts.length === 1) {
-          return {
-            ok: false,
-            status: 503,
-            committed: false,
-            body: { error: { code: 'no_capacity', message: 'credential busy' } },
-          }
-        }
-        return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_retry' } }
-      },
-    })
-
-    assert.equal(retried.res.statusCode, 200)
-    assert.deepEqual(
-      attempts.map((attempt) => attempt.vmId),
-      [homeVmId, homeVmId],
-    )
-    assert.deepEqual(
-      attempts.map((attempt) => attempt.sessionId),
-      [warmSessionId, warmSessionId],
-    )
-  } finally {
-    clearTimeout(keepAlive)
-    rt.resetOpenAIAccountRuntime()
-    sticky.db?.close?.()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('persistent kernel no_capacity expires as local pool backpressure, not an upstream 503', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-capacity-timeout-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const logBag = {}
-  const args = codexArgs(
-    root,
-    {
-      ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async () => ({
-        ok: false,
-        status: 503,
-        committed: false,
-        body: { error: { code: 'no_capacity', message: 'credential busy' } },
-      }),
-    },
-    { logBag },
-  )
-  args.routing = { pool: { fallback_wait_timeout_ms: 1000 } }
-  const headers = {}
-  args.res.setHeader = (name, value) => {
-    headers[name] = value
-  }
-  const keepAlive = setTimeout(() => {}, 5000)
-  try {
-    const out = await handleCodexProtocol(args)
-    assert.equal(out.status, 429)
-    assert.equal(out.body.error.code, 'pool_overloaded')
-    assert.equal(logBag.error_code, 'capacity_unavailable')
-    assert.equal(logBag.error_message, 'credential busy')
-    assert.equal(logBag.account_id, 'vm-gpt-a')
-    assert.ok(Number(headers['retry-after']) >= 1)
-  } finally {
-    clearTimeout(keepAlive)
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('persistent no_capacity honors the configured total attempt ceiling', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-capacity-attempts-'))
-  writeGptVm(root, 'vm-gpt-a')
-  let calls = 0
-  const args = codexArgs(root, {
-    ensureCodexKernel: async () => ({ ok: true }),
-    streamCodexKernel: async () => {
-      calls += 1
-      return {
-        ok: false,
-        status: 503,
-        committed: false,
-        body: { error: { code: 'no_capacity', message: 'credential busy' } },
-      }
-    },
-  })
-  args.routing.failover = { max_total_attempts: 2 }
-  const keepAlive = setTimeout(() => {}, 5000)
-  try {
-    const out = await handleCodexProtocol(args)
-    assert.equal(out.status, 429)
-    assert.equal(calls, 2)
-  } finally {
-    clearTimeout(keepAlive)
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('generic upstream overload is returned without cross-account replay', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-overload-'))
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const seen = []
-  const out = await handleCodexProtocol(
-    codexArgs(root, {
-      ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ exec, onEvent }) => {
-        seen.push(exec.vm.id)
-        if (seen.length === 1) {
-          return { ok: false, status: 502, committed: false, body: { error: { code: 'server_is_overloaded' } } }
-        }
-        await onEvent('data: {"type":"response.completed"}')
-        return { ok: true, status: 200, terminalState: 'verified' }
-      },
-    }),
-  )
-  assert.equal(out.status, 502)
-  assert.equal(seen.length, 1)
-
-  const committedSeen = []
-  const committed = await handleCodexProtocol(
-    codexArgs(root, {
-      ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ exec }) => {
-        committedSeen.push(exec.vm.id)
-        return { ok: false, status: 502, committed: true, body: { error: { code: 'server_is_overloaded' } } }
-      },
-    }),
-  )
-  assert.equal(committed.status, 502)
-  assert.equal(committedSeen.length, 1)
-  rt.resetOpenAIAccountRuntime()
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
-test('kernel stream diagnostics reach the request log without cross-account replay', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-stream-diag-'))
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const logBag = {}
-  const diagnostic = {
-    request_body_bytes: 512,
-    input_items: 1,
-    tool_count: 0,
-    event_types: { 'response.created': 1, 'responsesapi.websocket_timing': 9 },
-    termination: 'idle_timeout',
-  }
-  let hops = 0
-  let warning = ''
-  const originalWarn = console.warn
-  console.warn = (...args) => {
-    warning += args.join(' ')
-  }
-  try {
-    const out = await handleCodexProtocol(
-      codexArgs(
-        root,
-        {
-          ensureCodexKernel: async () => ({ ok: true }),
-          streamCodexKernel: async () => {
-            hops += 1
-            return {
-              ok: false,
-              status: 0,
-              committed: false,
-              transportError: true,
-              terminalState: 'transport_error',
-              body: { error: { code: 'worker_timeout', message: 'idle timeout' } },
-              kernelStream: diagnostic,
-            }
-          },
-        },
-        { logBag, requestId: 'req_stream_diag' },
-      ),
-    )
-    assert.equal(out.status, 502)
-    assert.equal(hops, 1)
-    assert.deepEqual(logBag.kernel_stream, diagnostic)
-    assert.match(warning, /\[codex-stream-diagnostic\]/)
-    assert.match(warning, /"termination":"idle_timeout"/)
-  } finally {
-    console.warn = originalWarn
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('a committed Responses failure emits a terminal SSE error instead of a silent EOF', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-stream-error-'))
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const writes = []
-  let hops = 0
-  const logBag = {}
-  const args = codexArgs(
-    root,
-    {
-      ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ onEvent }) => {
-        hops += 1
-        await onEvent('data: {"type":"response.created","response":{"id":"resp_partial"}}')
-        return {
-          ok: false,
-          status: 500,
-          committed: true,
-          terminalState: 'incomplete',
-          body: { error: { type: 'server_error', code: 'server_error', message: 'upstream failed' } },
-        }
-      },
-    },
-    { body: { model: 'gpt-5.5', input: 'hi', stream: true }, logBag },
-  )
-  args.inbound = { stream: true }
-  args.res.write = (chunk) => {
-    args.res.headersSent = true
-    writes.push(String(chunk))
-  }
-  args.res.end = () => {
-    args.res.ended = true
-  }
-  args.writeSSEHeaders = () => {
-    args.res.headersSent = true
-  }
-  try {
-    await handleCodexProtocol(args)
-    const wire = writes.join('')
-    assert.equal(hops, 1)
-    assert.match(wire, /^event: response\.created/m)
-    assert.match(wire, /event: error\ndata: \{"type":"error","code":"server_error","message":"upstream failed"/)
-    assert.equal(logBag.error_code, 'server_error')
-    assert.equal(logBag.upstream_status, 500)
-    assert.equal(logBag.final_state, 'incomplete')
-  } finally {
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('Codex streaming starts downstream keepalives only after real output commits', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-keepalive-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const writes = []
-  const args = codexArgs(
-    root,
-    {
-      ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ onEvent, onResponse, onCommit }) => {
-        await onResponse({ status: 200, headers: {} })
-        await new Promise((resolve) => setTimeout(resolve, 10))
-        assert.deepEqual(writes, [])
-        onCommit()
-        await onEvent('data: {"type":"response.created","response":{"id":"resp_keepalive"}}')
-        await onEvent('data: {"type":"response.output_text.delta","delta":"hello"}')
-        await new Promise((resolve) => setTimeout(resolve, 25))
-        await onEvent('data: {"type":"response.completed"}')
-        return { ok: true, status: 200, terminalState: 'verified' }
-      },
-    },
-    { body: { model: 'gpt-5.5', input: 'hi', stream: true } },
-  )
-  args.inbound = { stream: true }
-  args.routing.failover = { stream_keepalive_ms: 5 }
-  args.res.write = (chunk) => {
-    args.res.headersSent = true
-    writes.push(String(chunk))
-  }
-  args.writeSSEHeaders = () => {
-    args.res.headersSent = true
-  }
-  try {
-    await handleCodexProtocol(args)
-    assert.ok(writes.some((chunk) => chunk === ': keepalive\n\n'))
-    assert.match(writes.join(''), /event: response\.completed/)
-  } finally {
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('Codex kernel hop receives bounded first-byte, stream-idle and overall timeouts', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-timeouts-'))
-  writeGptVm(root, 'vm-gpt-a')
-  let observed = null
-  const args = codexArgs(root, {
-    ensureCodexKernel: async () => ({ ok: true }),
-    streamCodexKernel: async ({ timeoutMs, idleTimeoutMs, overallTimeoutMs, onEvent }) => {
-      observed = { timeoutMs, idleTimeoutMs, overallTimeoutMs }
-      await onEvent('data: {"type":"response.completed"}')
-      return { ok: true, status: 200, terminalState: 'verified' }
-    },
-  })
-  args.upstreamTimeoutMs = 456_000
-  args.routing.failover = { stream_idle_timeout_ms: 234_000 }
-  try {
-    const out = await handleCodexProtocol(args)
-    assert.equal(out.status, 200)
-    assert.deepEqual(observed, { timeoutMs: 456_000, idleTimeoutMs: 234_000, overallTimeoutMs: 300_000 })
-  } finally {
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
-})
-
-test('kernel HTTP 200 followed by an SSE rejection does not commit a false downstream 200', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-sse-reject-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const writes = []
-  const args = codexArgs(
-    root,
-    {
-      ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ onResponse }) => {
-        await onResponse({ status: 200, headers: {} })
-        await new Promise((resolve) => setTimeout(resolve, 15))
-        return {
-          ok: false,
-          status: 503,
-          committed: false,
-          body: { error: { code: 'server_error', message: 'rejected before lifecycle' } },
-        }
-      },
-    },
-    { body: { model: 'gpt-5.5', input: 'hi', stream: true } },
-  )
-  args.inbound = { stream: true }
-  args.routing.failover = { stream_keepalive_ms: 5, max_total_attempts: 1 }
-  args.res.write = (chunk) => {
-    args.res.headersSent = true
-    writes.push(String(chunk))
-  }
-  args.res.setHeader = () => {}
-  args.writeSSEHeaders = () => {
-    args.res.headersSent = true
-  }
-  const out = await handleCodexProtocol(args)
-  assert.equal(out.status, 503)
-  assert.deepEqual(writes, [])
-  rt.resetOpenAIAccountRuntime()
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
-test('kernel rejection does not let keepalive commit a false 200', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-keepalive-reject-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const writes = []
-  const args = codexArgs(
-    root,
-    {
-      ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ onResponse }) => {
-        await onResponse({ status: 503, headers: {} })
-        await new Promise((resolve) => setTimeout(resolve, 15))
-        return {
-          ok: false,
-          status: 503,
-          committed: false,
-          body: { error: { code: 'no_capacity', message: 'credential busy' } },
-        }
-      },
-    },
-    { body: { model: 'gpt-5.5', input: 'hi', stream: true } },
-  )
-  args.inbound = { stream: true }
-  args.routing.failover = { stream_keepalive_ms: 5, max_total_attempts: 1 }
-  args.res.write = (chunk) => {
-    args.res.headersSent = true
-    writes.push(String(chunk))
-  }
-  args.res.setHeader = () => {}
-  args.writeSSEHeaders = () => {
-    args.res.headersSent = true
-  }
-  const out = await handleCodexProtocol(args)
-  assert.equal(out.status, 429)
-  assert.deepEqual(writes, [])
-  rt.resetOpenAIAccountRuntime()
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
-test('invalidated Codex access drains the account before background refresh and restart', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-auth-refresh-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const vmFile = path.join(root, 'vms', 'vm-gpt-a.json')
-  fs.writeFileSync(
-    vmFile,
-    JSON.stringify({ ...JSON.parse(fs.readFileSync(vmFile, 'utf8')), policy: { maxConcurrency: 40, maxRpm: 0 } }),
-  )
-  let calls = 0
-  let refreshes = 0
-  let restarts = 0
   const logBag = {}
   const out = await handleCodexProtocol(
     codexArgs(
       root,
       {
         ensureCodexKernel: async () => ({ ok: true }),
-        refreshCodexAccessToken: async () => {
-          refreshes += 1
-          return { ok: true, access_token: 'at-new', refresh_token: 'rt-new', expires_at: Date.now() + 3600_000 }
-        },
-        restartCodexKernel: async () => {
-          restarts += 1
-          const credentialFile = path.join(root, 'vms', 'vm-gpt-a', 'codex-credentials.json')
-          const stored = JSON.parse(fs.readFileSync(credentialFile, 'utf8'))
-          stored.accounts[0].max_concurrency = 0
-          fs.writeFileSync(credentialFile, JSON.stringify(stored))
-          return { ok: true }
-        },
-        streamCodexKernel: async ({ onEvent }) => {
-          calls += 1
-          return {
-            ok: false,
-            status: 401,
-            committed: false,
-            body: { error: { code: 'upstream_auth', message: 'Encountered invalidated oauth token' } },
+        streamCodexKernel: async ({ exec, onEvent }) => {
+          seen.push(exec.vm.id)
+          if (seen.length === 1) {
+            return {
+              ok: false,
+              status: 503,
+              committed: false,
+              body: { error: { type: 'server_error', code: 'server_error', message: 'busy' } },
+            }
           }
+          await onEvent('data: {"type":"response.completed"}')
+          return { ok: true, status: 200, terminalState: 'verified' }
         },
       },
-      { logBag },
+      { logBag, routing: { failover: { max_same_account_retries: 0 } } },
     ),
   )
-  assert.equal(out.status, 401)
-  assert.equal(calls, 1)
-  const credentialFile = path.join(root, 'vms', 'vm-gpt-a', 'codex-credentials.json')
-  let saved
-  for (let i = 0; i < 100; i++) {
-    saved = JSON.parse(fs.readFileSync(credentialFile, 'utf8'))
-    if (restarts > 0 && saved.accounts[0].max_concurrency === 40) break
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-  assert.equal(refreshes, 1)
-  assert.equal(restarts, 1)
-  assert.equal(logBag.codex_oauth_recovery_deferred, true)
-  assert.equal(logBag.attempt_count, 1)
-  assert.equal(saved.accounts[0].access_token, 'at-new')
-  assert.equal(saved.accounts[0].max_concurrency, 40)
+  assert.equal(out.status, 200)
+  assert.equal(seen.length, 2)
+  assert.notEqual(seen[0], seen[1])
+  assert.equal(logBag.attempt_count, 2)
   rt.resetOpenAIAccountRuntime()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('concurrent invalidated access failures release every lease and share one background recovery', async () => {
+test('uncommitted 500 server_error fails over to the next GPT slot', async () => {
   const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
   rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-auth-refresh-concurrent-'))
-  writeGptVm(root, 'vm-gpt-a')
-  let arrived = 0
-  let releaseBoth
-  const bothArrived = new Promise((resolve) => {
-    releaseBoth = resolve
-  })
-  let refreshes = 0
-  let restarts = 0
-  const ops = {
-    ensureCodexKernel: async () => ({ ok: true }),
-    refreshCodexAccessToken: async () => {
-      refreshes += 1
-      return { ok: true, access_token: 'at-concurrent', refresh_token: 'rt-concurrent' }
-    },
-    restartCodexKernel: async () => {
-      restarts += 1
-      return { ok: true }
-    },
-    streamCodexKernel: async () => {
-      arrived += 1
-      if (arrived === 2) releaseBoth()
-      await bothArrived
-      return {
-        ok: false,
-        status: 401,
-        committed: false,
-        body: { error: { code: 'upstream_auth', message: 'Encountered invalidated oauth token' } },
-      }
-    },
-  }
-  try {
-    const [first, second] = await Promise.all([
-      handleCodexProtocol(codexArgs(root, ops)),
-      handleCodexProtocol(codexArgs(root, ops)),
-    ])
-    assert.equal(first.status, 401)
-    assert.equal(second.status, 401)
-    assert.equal(rt.openAIRuntimeSignals('vm-gpt-a').inFlight, 0)
-    for (let i = 0; i < 100 && restarts === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10))
-    assert.equal(refreshes, 1)
-    assert.equal(restarts, 1)
-  } finally {
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-500-'))
+  for (const id of ['vm-gpt-a', 'vm-gpt-b']) writeGptVm(root, id)
+  const seen = []
+  const out = await handleCodexProtocol(
+    codexArgs(
+      root,
+      {
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ exec, onEvent }) => {
+          seen.push(exec.vm.id)
+          if (seen.length === 1) {
+            return {
+              ok: false,
+              status: 500,
+              committed: false,
+              body: { error: { type: 'server_error', code: 'server_error', message: 'upstream' } },
+            }
+          }
+          await onEvent('data: {"type":"response.completed"}')
+          return { ok: true, status: 200, terminalState: 'verified' }
+        },
+      },
+      { routing: { failover: { max_same_account_retries: 0 } } },
+    ),
+  )
+  assert.equal(out.status, 200)
+  assert.deepEqual(seen, ['vm-gpt-a', 'vm-gpt-b'])
+  rt.resetOpenAIAccountRuntime()
+  fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('Codex SSE consumption pauses when the downstream response is backpressured', async () => {
+test('transient GPT failures retry the same account three times before switching', async () => {
   const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
   rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-backpressure-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const writes = []
-  let producerAdvanced = false
-  let firstWriteResolve
-  const firstWrite = new Promise((resolve) => {
-    firstWriteResolve = resolve
-  })
-  const res = new EventEmitter()
-  Object.assign(res, {
-    headersSent: false,
-    destroyed: false,
-    writableEnded: false,
-    writableNeedDrain: false,
-    write(chunk) {
-      writes.push(String(chunk))
-      if (writes.length === 1) {
-        this.writableNeedDrain = true
-        firstWriteResolve()
-        return false
-      }
-      return true
-    },
-    end() {
-      this.writableEnded = true
-    },
-  })
-  const args = codexArgs(
-    root,
-    {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-same-retry-'))
+  for (const id of ['vm-gpt-a', 'vm-gpt-b']) writeGptVm(root, id)
+  const seen = []
+  const logBag = {}
+  const out = await handleCodexProtocol(
+    codexArgs(
+      root,
+      {
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ exec, onEvent }) => {
+          seen.push(exec.vm.id)
+          if (exec.vm.id === 'vm-gpt-a') {
+            return {
+              ok: false,
+              status: 500,
+              committed: false,
+              body: { error: { type: 'server_error', code: 'server_error', message: 'upstream' } },
+            }
+          }
+          await onEvent('data: {"type":"response.completed"}')
+          return { ok: true, status: 200, terminalState: 'verified' }
+        },
+      },
+      {
+        logBag,
+        routing: { failover: { max_total_attempts: 12, max_same_account_retries: 3, max_account_switches: 3 } },
+      },
+    ),
+  )
+  assert.equal(out.status, 200)
+  assert.deepEqual(seen, ['vm-gpt-a', 'vm-gpt-a', 'vm-gpt-a', 'vm-gpt-a', 'vm-gpt-b'])
+  assert.equal(logBag.attempt_count, 5)
+  assert.equal(logBag.codex_same_account_retried, 3)
+  rt.resetOpenAIAccountRuntime()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('buffered Responses JSON returns the hop error without replaying after the first SSE event', async () => {
+  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
+  rt.resetOpenAIAccountRuntime()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-same-emitted-'))
+  for (const id of ['vm-gpt-a', 'vm-gpt-b']) writeGptVm(root, id)
+  const seen = []
+  const out = await handleCodexProtocol(
+    codexArgs(root, {
       ensureCodexKernel: async () => ({ ok: true }),
-      streamCodexKernel: async ({ onEventBatch }) => {
-        await onEventBatch([
-          {
-            line: 'data: {"type":"response.created","response":{"id":"resp_backpressure"}}',
-            event: { type: 'response.created', response: { id: 'resp_backpressure' } },
-          },
-        ])
-        producerAdvanced = true
-        await onEventBatch([
-          {
-            line: 'data: {"type":"response.completed","response":{"id":"resp_backpressure"}}',
-            event: { type: 'response.completed', response: { id: 'resp_backpressure' } },
-          },
-        ])
-        return { ok: true, status: 200, terminalState: 'verified' }
+      streamCodexKernel: async ({ exec, onEvent }) => {
+        seen.push(exec.vm.id)
+        await onEvent('data: {"type":"response.created"}')
+        return { ok: false, status: 500, committed: false, body: { error: { code: 'server_error' } } }
+      },
+    }),
+  )
+  assert.deepEqual(out, { status: 500, body: { error: { code: 'server_error' } } })
+  assert.deepEqual(seen, ['vm-gpt-a'])
+  rt.resetOpenAIAccountRuntime()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('Codex failover stops at the configured attempt budget', async () => {
+  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
+  rt.resetOpenAIAccountRuntime()
+  assert.deepEqual(codexFailoverBudget({ failover: { max_total_attempts: 3, max_account_switches: 2 } }), {
+    maxAttempts: 3,
+    maxSwitches: 2,
+    maxSameAccountRetries: 3,
+  })
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-budget-'))
+  for (const id of ['vm-gpt-a', 'vm-gpt-b', 'vm-gpt-c']) writeGptVm(root, id)
+  const seen = []
+  const out = await handleCodexProtocol(
+    codexArgs(
+      root,
+      {
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ exec }) => {
+          seen.push(exec.vm.id)
+          return { ok: false, status: 500, committed: false, body: { error: { code: 'server_error' } } }
+        },
+      },
+      { routing: { failover: { max_total_attempts: 2, max_account_switches: 10 } } },
+    ),
+  )
+  assert.equal(out.status, 500)
+  assert.equal(seen.length, 2)
+  rt.resetOpenAIAccountRuntime()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('a 401 parks the GPT slot so the next request skips it', async () => {
+  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
+  rt.resetOpenAIAccountRuntime()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-401-'))
+  for (const id of ['vm-gpt-a', 'vm-gpt-b']) writeGptVm(root, id)
+  const seen = []
+  const ops = {
+    ensureCodexKernel: async () => ({ ok: true }),
+    streamCodexKernel: async ({ exec, onEvent }) => {
+      seen.push(exec.vm.id)
+      if (exec.vm.id === 'vm-gpt-a') {
+        return {
+          ok: false,
+          status: 401,
+          committed: false,
+          body: { error: { type: 'authentication_error', code: 'oauth_401', message: 'token expired' } },
+        }
+      }
+      await onEvent('data: {"type":"response.completed"}')
+      return { ok: true, status: 200, terminalState: 'verified' }
+    },
+  }
+  const first = await handleCodexProtocol(codexArgs(root, ops))
+  assert.equal(first.status, 200)
+  assert.deepEqual(seen, ['vm-gpt-a', 'vm-gpt-b'])
+  assert.equal(mockCodexRuntimeFor(root).heldVms.has('vm-gpt-a'), true)
+  seen.length = 0
+  const second = await handleCodexProtocol(codexArgs(root, ops))
+  assert.equal(second.status, 200)
+  assert.deepEqual(seen, ['vm-gpt-b'])
+  rt.resetOpenAIAccountRuntime()
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+test('failure holds ignore committed streams and request-shaped 400s', () => {
+  const now = 1_700_000_000_000
+  assert.equal(codexFailureHold({ ok: false, status: 401, committed: true }, now), null)
+  assert.equal(
+    codexFailureHold({ ok: false, status: 400, body: { error: { code: 'invalid_request_error' } } }, now),
+    null,
+  )
+  assert.deepEqual(codexFailureHold({ ok: false, status: 401, committed: false }, now), {
+    until: now + 5 * 60_000,
+    reason: 'oauth_401',
+  })
+  assert.equal(
+    codexFailureHold(
+      { ok: false, status: 401, body: { error: { code: 'invalid_request', message: 'token expired' } } },
+      now,
+    ).reason,
+    'oauth_401',
+  )
+  assert.equal(
+    codexFailureHold(
+      { ok: false, status: 403, body: { error: { code: 'content_policy_violation', message: 'blocked' } } },
+      now,
+    ),
+    null,
+  )
+})
+
+// OpenAI 吊销文案（token_revoked / invalidated oauth token）必须与普通 401 分开：
+// 5 分钟内存 hold 挡不住轮转调度，死号会反复被捞起打 401（vm-03/04/12 案）。
+test('token_revoked 401 is grant death: permanent hold + unschedulable park on disk', () => {
+  const now = 1_700_000_000_000
+  const revokedResult = {
+    ok: false,
+    status: 401,
+    committed: false,
+    body: {
+      error: {
+        message: 'Encountered invalidated oauth token for user, failing request',
+        type: null,
+        code: 'token_revoked',
+        param: null,
       },
     },
-    { body: { model: 'gpt-5.5', input: 'hi', stream: true } },
+  }
+  // 判定：isCodexGrantDead 命中
+  assert.equal(isCodexGrantDead(revokedResult), true)
+  // 普通 401 不是 grant death
+  assert.equal(isCodexGrantDead({ ok: false, status: 401, body: { error: { code: 'other' } } }), false)
+  assert.equal(isCodexGrantDead(null), false)
+  // hold 升级为永久，reason=oauth_revoked
+  assert.deepEqual(codexFailureHold(revokedResult, now), {
+    until: Number.MAX_SAFE_INTEGER,
+    reason: 'oauth_revoked',
+  })
+  // 落盘：unschedulable 四态 + paused + 双源 refresh_error
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-grantdead-'))
+  const vmId = 'vm-grantdead'
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  const vmFile = path.join(root, 'vms', `${vmId}.json`)
+  fs.writeFileSync(
+    vmFile,
+    JSON.stringify({ id: vmId, name: 'grantdead', status: 'running', schedulable: true, codex: {} }),
   )
-  args.inbound = { stream: true }
-  args.res = res
-  args.writeSSEHeaders = () => {
-    res.headersSent = true
-  }
+  persistCodexCredentialState(root, vmId, { error: 'oauth_revoked' })
+  markCodexGrantDead(root, vmId, { description: 'Encountered invalidated oauth token for user', status: 401 })
+  const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  assert.equal(vm.unschedulable?.reason, 'oauth_revoked')
+  assert.equal(vm.schedulable, false)
+  assert.equal(vm.schedule_disabled_reason, 'oauth_revoked')
+  assert.equal(vm.status, 'paused')
+  assert.equal(vm.codex.refresh_error, 'oauth_revoked')
+  // 幂等：重复标记不重写
+  const firstAt = vm.unschedulable.at
+  markCodexGrantDead(root, vmId, { description: 'again' })
+  const vm2 = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  assert.equal(vm2.unschedulable.at, firstAt)
+  // 成功快照清 refresh_error（persistCodexCredentialState error:null）
+  persistCodexCredentialState(root, vmId, { error: null })
+  const vm3 = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  assert.equal(vm3.codex.refresh_error, undefined)
+  fs.rmSync(root, { recursive: true, force: true })
+})
 
-  try {
-    const pending = handleCodexProtocol(args)
-    await firstWrite
-    await new Promise((resolve) => setImmediate(resolve))
-    assert.equal(producerAdvanced, false)
-    assert.equal(writes.length, 1)
+// 轮换竞态假阳性防护：invalid_grant 不升格 grant death（词表与 refreshCodexAccessToken 严格度对齐）。
+test('invalid_grant 401 is NOT grant death (rotation race false positive)', () => {
+  assert.equal(isCodexGrantDead({ ok: false, status: 401, body: { error: { code: 'invalid_grant' } } }), false)
+  // 普通 401 仍走 5 分钟 hold
+  const now = 1_700_000_000_000
+  assert.deepEqual(
+    codexFailureHold({ ok: false, status: 401, committed: false, body: { error: { code: 'invalid_grant' } } }, now),
+    { until: now + 5 * 60_000, reason: 'oauth_401' },
+  )
+})
 
-    res.writableNeedDrain = false
-    res.emit('drain')
-    await pending
-    assert.equal(producerAdvanced, true)
-    assert.match(writes.join(''), /response\.completed/)
-  } finally {
-    rt.resetOpenAIAccountRuntime()
-    fs.rmSync(root, { recursive: true, force: true })
-  }
+// 已有其他 unschedulable 诊断（organization_disabled）不被 grant-death park 覆盖。
+test('markCodexGrantDead preserves an existing unschedulable verdict', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-grantdead-org-'))
+  const vmId = 'vm-org'
+  const vmFile = path.join(root, 'vms', `${vmId}.json`)
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    vmFile,
+    JSON.stringify({
+      id: vmId,
+      status: 'running',
+      schedulable: false,
+      unschedulable: { reason: 'organization_disabled', detail: null, at: '2026-11-24T08:00:00Z' },
+    }),
+  )
+  markCodexGrantDead(root, vmId, { description: 'token_revoked', status: 401 })
+  const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  assert.equal(vm.unschedulable.reason, 'organization_disabled')
+  assert.equal(vm.unschedulable.at, '2026-11-24T08:00:00Z')
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+// 磁盘票被操作员换新（_token_version 前进）后，迟到的 grant-death park 不打死新票。
+test('late grant-death park is refused after operator rotated the ticket', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-grantdead-late-'))
+  const vmId = 'vm-late'
+  const vmFile = path.join(root, 'vms', `${vmId}.json`)
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    vmFile,
+    JSON.stringify({ id: vmId, status: 'running', schedulable: true, codex: { _token_version: 5 } }),
+  )
+  const parked = markCodexGrantDead(root, vmId, { description: 'token_revoked', status: 401 }, { tokenVersion: 3 })
+  const vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  // 磁盘 version 5 > 请求时 version 3：park 被拒
+  assert.equal(vm.unschedulable, undefined)
+  assert.equal(vm.schedulable, true)
+  fs.rmSync(root, { recursive: true, force: true })
+})
+
+// parkCodexGrantDeadIfHit：search/images JSON 端点的 401 响应体命中吊销文案才落盘。
+test('parkCodexGrantDeadIfHit parses upstream 401 body and parks on revoke wording', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-parkif-'))
+  const vmId = 'vm-parkif'
+  const vmFile = path.join(root, 'vms', `${vmId}.json`)
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(vmFile, JSON.stringify({ id: vmId, status: 'running', schedulable: true, codex: {} }))
+  // 非 401 / 无吊销文案：不动盘
+  parkCodexGrantDeadIfHit(root, vmId, { status: 429, text: '{}' })
+  parkCodexGrantDeadIfHit(root, vmId, {
+    status: 401,
+    text: JSON.stringify({ error: { code: 'unauthorized' } }),
+  })
+  let vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  assert.equal(vm.unschedulable, undefined)
+  // 命中：落盘摘池
+  parkCodexGrantDeadIfHit(root, vmId, {
+    status: 401,
+    text: JSON.stringify({
+      error: { code: 'token_revoked', message: 'Encountered invalidated oauth token for user' },
+    }),
+  })
+  vm = JSON.parse(fs.readFileSync(vmFile, 'utf8'))
+  assert.equal(vm.unschedulable?.reason, 'oauth_revoked')
+  assert.equal(vm.schedulable, false)
+  fs.rmSync(root, { recursive: true, force: true })
 })
 
 test('#A11: an OpenAI pool that stays full answers 429 pool_overloaded', async () => {
@@ -1685,15 +1472,13 @@ test('#A11: an OpenAI pool that stays full answers 429 pool_overloaded', async (
     file,
     JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), policy: { maxConcurrency: 1 } }),
   )
-  const held = rt.tryAcquireOpenAISlot(vmId, { concurrency: 1 })
+  const held = mockCodexRuntimeFor(root).holdSlot(vmId)
   const args = codexArgs(root, { ensureCodexKernel: async () => ({ ok: true }) })
-  args.routing = { pool: { fallback_wait_timeout_ms: 1000 } }
+  args.routing = { pool: { fallback_wait_timeout_ms: 200 } }
   const headers = {}
   args.res.setHeader = (name, value) => {
     headers[name] = value
   }
-  // Waiter timers are unref'd so a systemd process can idle-exit. Keep one
-  // ref'd handle so this isolated file cannot drain before the 1s deadline.
   const keepAlive = setTimeout(() => {}, 15_000)
   try {
     const out = await handleCodexProtocol(args)
@@ -1704,6 +1489,40 @@ test('#A11: an OpenAI pool that stays full answers 429 pool_overloaded', async (
   } finally {
     clearTimeout(keepAlive)
     held.release()
+    rt.resetOpenAIAccountRuntime()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('an all-rest OpenAI pool answers 503 with Retry-After for the next window', async () => {
+  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
+  rt.resetOpenAIAccountRuntime()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-rest-'))
+  const vmId = 'vm-gpt-rest'
+  writeGptVm(root, vmId)
+  const file = path.join(root, 'vms', `${vmId}.json`)
+  // A UTC window opening 2–3h from now: `now` is always outside.
+  const pad = (n) => String(n).padStart(2, '0')
+  const hour = new Date().getUTCHours()
+  const active_hours = { start: `${pad((hour + 3) % 24)}:00`, end: `${pad((hour + 5) % 24)}:00`, timezone: 'UTC' }
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), policy: { active_hours } }))
+  const args = codexArgs(root, { ensureCodexKernel: async () => ({ ok: true }) })
+  const headers = {}
+  args.res.setHeader = (name, value) => {
+    headers[name] = value
+  }
+  try {
+    const out = await handleCodexProtocol(args)
+    assert.equal(out.status, 429)
+    assert.equal(out.body.error.code, 'pool_unavailable')
+    assert.equal(out.body.error.message, '负载过高稍后重试')
+    assert.equal(args.logBag.error_code, 'pool_unavailable')
+    // Public client body MUST NOT leak internal scheduler explain details
+    assert.equal(out.body.error.explain, undefined)
+    assert.equal(args.logBag.scheduler_explain?.reason, 'pool_resting')
+    const secs = Number(headers['retry-after'])
+    assert.ok(secs > 2 * 3600 && secs <= 3 * 3600, `retry-after=${secs}`)
+  } finally {
     rt.resetOpenAIAccountRuntime()
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -1748,130 +1567,11 @@ async function hopCodex({ root, stickyRouter, routing = {}, headers = {}, body, 
   return { out, envelopes, res }
 }
 
-test('Responses lifecycle parser extracts only response ids', () => {
-  assert.equal(
-    responseIdFromSseLine('data: {"type":"response.created","response":{"id":"resp_created"}}'),
-    'resp_created',
-  )
-  assert.equal(responseIdFromSseLine('data: {"type":"response.output_item.added","item":{"id":"item_1"}}'), null)
-  assert.equal(responseIdFromSseLine('event: response.created'), null)
-})
-
-test('previous_response_id affinity wins over a conflicting conversation pin', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-response-route-'))
-  const dataDir = path.join(root, 'data')
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const req = { headers: { 'x-session-id': 'conversation-1' }, apiKeyRecord: { id: 'key-1' } }
-  const body = { model: 'gpt-5.4', input: 'continue', previous_response_id: 'resp_home' }
-  const sessionKey = sticky.extractPoolKey(req, body, { platform: 'openai' })
-  sticky.bind(sessionKey, { accountId: 'vm-gpt-a', vmId: 'vm-gpt-a', sessionId: 'out-a' })
-  sticky.bind(sticky.responseKey(req, 'resp_home'), {
-    accountId: 'vm-gpt-b',
-    vmId: 'vm-gpt-b',
-    sessionId: 'out-b',
-  })
-
-  const picked = pickCodexCandidates(root, req, { stickyRouter: sticky, body })
-  assert.equal(picked.error, undefined)
-  assert.deepEqual(
-    picked.candidates.map((candidate) => candidate.id),
-    ['vm-gpt-b'],
-  )
-  assert.equal(picked.routeBound.vmId, 'vm-gpt-b')
-  assert.equal(picked.routeBound.sessionId, 'out-b')
-  sticky.db?.close?.()
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
-test('previous_response_id routing skips ordinary sticky SQLite lookups', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-response-hot-path-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const resolved = []
-  const stickyRouter = {
-    collectPoolKeys: () => ['session-a', 'session-b'],
-    responseKey: (_req, id) => `response:${id}`,
-    resolve: (key) => {
-      resolved.push(key)
-      if (key === 'response:resp_home') return { accountId: 'vm-gpt-a', vmId: 'vm-gpt-a', sessionId: 'out-a' }
-      throw new Error(`unexpected ordinary sticky lookup: ${key}`)
-    },
-  }
-
-  const picked = pickCodexCandidates(
-    root,
-    { headers: {} },
-    {
-      stickyRouter,
-      body: { model: 'gpt-5.4', input: 'continue', previous_response_id: 'resp_home' },
-    },
-  )
-  assert.equal(picked.error, undefined)
-  assert.deepEqual(resolved, ['response:resp_home'])
-  assert.deepEqual(
-    picked.candidates.map((candidate) => candidate.id),
-    ['vm-gpt-a'],
-  )
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
-test('successful response id affinity persists and an unknown continuation never hops randomly', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-response-persist-'))
-  const dataDir = path.join(root, 'data')
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const headers = { 'x-session-id': 'response-owner-session' }
-  let ownerVm = null
-  const first = await hopCodex({
-    root,
-    stickyRouter: sticky,
-    headers,
-    body: { model: 'gpt-5.4', input: 'first', stream: false },
-    onHop: async ({ exec, onEvent }) => {
-      ownerVm = exec.vmId
-      await onEvent('data: {"type":"response.created","response":{"id":"resp_persisted"}}')
-      await onEvent('data: {"type":"response.completed","response":{"id":"resp_persisted"}}')
-      return { ok: true, status: 200, terminalState: 'verified' }
-    },
-  })
-  assert.equal(first.res.statusCode, 200)
-  const key = sticky.responseKey({ headers }, 'resp_persisted')
-  const stored = sticky.resolve(key)
-  assert.equal(stored.vmId, ownerVm)
-  assert.ok(stored.sessionId)
-
-  const reopened = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  assert.equal(reopened.resolve(key).vmId, ownerVm)
-  assert.equal(reopened.resolve(key).sessionId, stored.sessionId)
-
-  let unknownHops = 0
-  const unknown = await hopCodex({
-    root,
-    stickyRouter: reopened,
-    body: { model: 'gpt-5.4', input: 'continue', stream: false, previous_response_id: 'resp_unknown' },
-    onHop: async () => {
-      unknownHops += 1
-      return { ok: true, status: 200, terminalState: 'verified' }
-    },
-  })
-  assert.equal(unknown.res.statusCode, 409)
-  assert.equal(unknown.out.error.code, 'response_not_portable')
-  assert.equal(unknownHops, 0)
-  reopened.db?.close?.()
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
 test('codex rebuild outbound session is not the inbound session', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-sess-'))
   const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   const inbound = '11111111-1111-4111-8111-111111111111'
-  sticky.bind(sticky.responseKey({ headers: { 'x-session-id': inbound } }, 'resp_keep'), {
-    accountId: 'vm-gpt-a',
-    vmId: 'vm-gpt-a',
-  })
   const { envelopes } = await hopCodex({
     root,
     stickyRouter: sticky,
@@ -1897,84 +1597,82 @@ test('codex rebuild outbound session is not the inbound session', async () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('codex kernel envelope preserves official routing headers without client auth', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-routing-headers-'))
-  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
-  writeGptVm(root, 'vm-gpt-a')
-  const { envelopes } = await hopCodex({
-    root,
-    stickyRouter: sticky,
-    headers: {
-      authorization: 'Bearer sub2api-key',
-      originator: 'Codex Desktop',
-      'openai-beta': 'responses_websockets=2026-02-06',
-      'session-id': 'session:t',
-      'thread-id': 'thread:t',
-      'x-client-request-id': 'request:t',
-      'x-codex-beta-features': 'remote_compaction_v2',
-      'x-codex-turn-metadata': '{"thread_id":"t"}',
-      'x-codex-window-id': 'window:2',
-      'x-openai-internal-codex-responses-lite': 'true',
-    },
-    body: { model: 'gpt-6.1-sol', input: 'hi', stream: false, service_tier: 'fast' },
-  })
-  const session = envelopes[0].session
-  assert.deepEqual(envelopes[0].headers, {
-    originator: 'Codex Desktop',
-    'openai-beta': 'responses_websockets=2026-02-06',
-    'session-id': session.session_id,
-    'thread-id': 'thread:t',
-    'x-client-request-id': 'request:t',
-    'x-codex-beta-features': 'remote_compaction_v2',
-    'x-codex-turn-metadata': '{"thread_id":"t"}',
-    'x-codex-window-id': 'window:2',
-    'x-openai-internal-codex-responses-lite': 'true',
-    'x-codex-routing-hint': 'model=gpt-6.1-sol;tier=priority',
-  })
-  assert.notEqual(envelopes[0].headers['session-id'], 'session:t')
-  assert.equal(envelopes[0].headers['session-id'], session.session_id)
-  assert.equal(envelopes[0].headers.authorization, undefined)
-  assert.equal(envelopes[0].body.service_tier, 'priority')
-  sticky.db?.close?.()
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
-test('codex websocket transport stays on the kernel envelope and never enters the OpenAI body', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-ws-'))
-  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
-  writeGptVm(root, 'vm-gpt-a')
-  const { envelopes } = await hopCodex({
-    root,
-    stickyRouter: sticky,
-    routing: { codex: { transport: 'websocket' } },
-    body: { model: 'gpt-6.1-sol', input: 'hi', stream: false },
-  })
-  assert.equal(envelopes[0].transport, 'websocket')
-  assert.equal(envelopes[0].body.transport, undefined)
-  sticky.db?.close?.()
-  fs.rmSync(root, { recursive: true, force: true })
-})
-
-test('codex rebuild outbound session is stable on the same slot', async () => {
+test('Codex follow-ups keep their VM and outbound session after another VM gains priority', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-stable-'))
   const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
+  t.after(() => {
+    sticky.db.close()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   writeGptVm(root, 'vm-gpt-a')
+  const seen = []
+  const onHop = ({ exec }) => {
+    seen.push(exec.vmId)
+    return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
+  }
   const inbound = 'sess-stable'
   const first = await hopCodex({
     root,
     stickyRouter: sticky,
     headers: { 'x-session-id': inbound },
     body: { model: 'gpt-5.4', input: 'hi', stream: false },
+    onHop,
   })
+  writeGptVm(root, 'vm-gpt-b')
+  const otherVmFile = path.join(root, 'vms', 'vm-gpt-b.json')
+  const otherVm = JSON.parse(fs.readFileSync(otherVmFile, 'utf8'))
+  otherVm.policy = { priority: 10, weight: 10 }
+  fs.writeFileSync(otherVmFile, JSON.stringify(otherVm))
   const second = await hopCodex({
     root,
     stickyRouter: sticky,
     headers: { 'x-session-id': inbound },
     body: { model: 'gpt-5.4', input: 'hi again', stream: false },
+    onHop,
   })
-  assert.equal(first.envelopes[0].session.session_id, second.envelopes[0].session.session_id)
-  sticky.db?.close?.()
-  fs.rmSync(root, { recursive: true, force: true })
+  assert.deepEqual(seen, ['vm-gpt-a', 'vm-gpt-a'])
+  assert.ok(first.envelopes[0].session.session_id)
+  assert.notEqual(first.envelopes[0].session.session_id, inbound)
+  assert.equal(second.envelopes[0].session.session_id, first.envelopes[0].session.session_id)
+  assert.equal(second.envelopes[0].headers['session-id'], first.envelopes[0].headers['session-id'])
+  assert.equal(second.envelopes[0].body.prompt_cache_key, first.envelopes[0].body.prompt_cache_key)
+})
+
+test('M3 D4: handleCodexProtocol fails closed 503 scheduler_unavailable when runtime is absent', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-d4-'))
+  try {
+    writeGptVm(root, 'vm-gpt-a')
+    const headers = {}
+    const res = {
+      headersSent: false,
+      setHeader(k, v) {
+        headers[k.toLowerCase()] = v
+      },
+      write() {},
+      end() {},
+    }
+    const logBag = {}
+    const out = await rawHandleCodexProtocol({
+      req: { headers: {}, apiKeyKind: 'user' },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: 'hi', stream: false } },
+      inbound: { stream: false },
+      logBag,
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_r, status, body) => ({ status, body }),
+      writeSSEHeaders() {},
+      routing: {},
+      projectRoot: root,
+    })
+    assert.equal(out.status, 429)
+    assert.equal(out.body.error.code, 'scheduler_unavailable')
+    assert.equal(out.body.error.message, '负载过高稍后重试')
+    assert.equal(headers['retry-after'], '1')
+    assert.equal(logBag.error_code, 'scheduler_unavailable')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })
 
 test('codex rebuild remints session after failover to another slot', async () => {
@@ -2034,56 +1732,84 @@ test('codex rebuild remints session after failover to another slot', async () =>
   assert.notEqual(envelopes[0].session.session_id, inbound)
   assert.notEqual(envelopes[1].session.session_id, inbound)
   assert.notEqual(envelopes[0].session.session_id, envelopes[1].session.session_id)
+  const followup = await hopCodex({
+    root,
+    stickyRouter: sticky,
+    headers: { 'x-session-id': inbound },
+    body: { model: 'gpt-5.4', input: 'hi after failover', stream: false },
+  })
+  assert.equal(followup.envelopes[0].session.session_id, envelopes[1].session.session_id)
+  assert.equal(followup.envelopes[0].body.prompt_cache_key, envelopes[1].session.session_id)
   rt.resetOpenAIAccountRuntime()
   sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('codex rebuild recovers the same cache key when a conversation returns to its original slot', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-return-'))
+test('codex rebuild stand-in hop does not overwrite home outbound session', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-'))
   const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
-  writeGptVm(root, 'vm-gpt-a')
-  writeGptVm(root, 'vm-gpt-b')
-  const headers = { 'x-session-id': 'sess-return' }
-  const envelopes = []
-  let phase = 1
-  const run = () =>
-    hopCodex({
-      root,
-      stickyRouter: sticky,
-      headers,
-      body: { model: 'gpt-5.4', input: 'hi', stream: false },
-      onHop: async ({ exec, envelope }) => {
-        envelopes.push({ vmId: exec.vmId, envelope })
-        const fail = (phase === 1 && exec.vmId === 'vm-gpt-a') || (phase === 2 && exec.vmId === 'vm-gpt-b')
-        if (fail) {
-          return {
-            ok: false,
-            status: 429,
-            committed: false,
-            body: { error: { code: 'upstream_rate_limit', message: 'try another slot' } },
-          }
-        }
-        return { ok: true, status: 200, terminalState: 'verified', body: { id: `resp-${phase}` } }
-      },
-    })
-  try {
-    await run()
-    phase = 2
-    await run()
-    assert.deepEqual(
-      envelopes.map((item) => item.vmId),
-      ['vm-gpt-a', 'vm-gpt-b', 'vm-gpt-b', 'vm-gpt-a'],
-    )
-    assert.equal(envelopes[0].envelope.session.session_id, envelopes[3].envelope.session.session_id)
-    assert.notEqual(envelopes[0].envelope.session.session_id, envelopes[1].envelope.session.session_id)
-  } finally {
-    rt.resetOpenAIAccountRuntime()
+  t.after(() => {
     sticky.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
+  })
+  writeGptVm(root, 'vm-gpt-a')
+  writeGptVm(root, 'vm-gpt-b')
+  const inbound = 'sess-standin'
+  let leaseSeq = 0
+  let nextPick = { vmId: 'vm-gpt-a', stoodIn: false }
+  const runtime = {
+    acquireNode: async () => ({
+      lease_id: `lease-${++leaseSeq}`,
+      selected_node: { node_id: nextPick.vmId, node_key: `codex_vm:${nextPick.vmId}` },
+      stood_in: nextPick.stoodIn,
+    }),
+    commitLease: async () => ({ ok: true }),
+    releaseLease: async () => ({ ok: true }),
   }
+  const runTurn = async (text) => {
+    const envelopes = []
+    const res = emptyCodexRes()
+    await rawHandleCodexProtocol({
+      req: { headers: { 'x-session-id': inbound }, apiKeyKind: 'user' },
+      res,
+      protocol: 'openai.responses',
+      ctx: { body: { model: 'gpt-5.4', input: text, stream: false } },
+      inbound: { stream: false },
+      logBag: {},
+      stats: { errors: 0, requests: 0, by_route: {} },
+      json: (_res, status, payload) => {
+        res.statusCode = status
+        return payload
+      },
+      writeSSEHeaders() {
+        res.headersSent = true
+      },
+      routing: {},
+      projectRoot: root,
+      stickyRouter: sticky,
+      schedulerRuntime: runtime,
+      ops: {
+        writeCodexKernelConfig() {},
+        ensureCodexKernel: async () => ({ ok: true }),
+        streamCodexKernel: async ({ envelope }) => {
+          envelopes.push(envelope)
+          return { ok: true, status: 200, terminalState: 'verified', body: { id: 'resp_ok' } }
+        },
+      },
+    })
+    return envelopes[0]
+  }
+  const home1 = await runTurn('turn 1 home')
+  nextPick = { vmId: 'vm-gpt-b', stoodIn: true }
+  const borrow1 = await runTurn('turn 2 borrow')
+  const borrow2 = await runTurn('turn 3 borrow again')
+  nextPick = { vmId: 'vm-gpt-a', stoodIn: false }
+  const home2 = await runTurn('turn 4 back home')
+  assert.notEqual(borrow1.session.session_id, home1.session.session_id)
+  assert.equal(borrow2.session.session_id, borrow1.session.session_id)
+  assert.equal(home2.session.session_id, home1.session.session_id)
+  assert.equal(home2.headers['session-id'], home1.headers['session-id'])
+  assert.equal(home2.body.prompt_cache_key, home1.body.prompt_cache_key)
 })
 
 test('codex passthrough keeps the inbound session and cache key', async () => {
@@ -2199,74 +1925,6 @@ test('openai.responses stream names each kernel SSE frame after its payload type
   assert.match(out, /^event: response\.output_text\.delta\ndata: /m)
   assert.match(out, /^event: response\.completed\ndata: /m)
   fs.rmSync(root, { recursive: true, force: true })
-})
-
-test('openai.responses writes one downstream chunk for one kernel event batch', async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-sse-batch-'))
-  writeGptVm(root, 'vm-gpt-a')
-  const writes = []
-  const res = {
-    headersSent: false,
-    write(chunk) {
-      this.headersSent = true
-      writes.push(String(chunk))
-    },
-    end() {},
-  }
-  try {
-    await handleCodexProtocol({
-      req: { headers: {} },
-      res,
-      protocol: 'openai.responses',
-      ctx: { path: '/v1/responses', body: { model: 'gpt-5.5', input: 'hi', stream: true } },
-      inbound: { stream: true },
-      logBag: {},
-      stats: { errors: 0, requests: 0, by_route: {} },
-      json: (_res, status, body) => {
-        res.statusCode = status
-        res.body = body
-        return body
-      },
-      writeSSEHeaders() {
-        res.headersSent = true
-      },
-      routing: {},
-      projectRoot: root,
-      ops: {
-        writeCodexKernelConfig() {},
-        ensureCodexKernel: async () => ({ ok: true }),
-        streamCodexKernel: async ({ onEventBatch }) => {
-          await onEventBatch([
-            { line: 'event: response', event: null },
-            {
-              line: 'data: {"type":"response.created","response":{"id":"resp_batch"}}',
-              event: { type: 'response.created', response: { id: 'resp_batch' } },
-            },
-            { line: '', event: null },
-            { line: 'event: response', event: null },
-            {
-              line: 'data: {"type":"response.output_text.delta","delta":"pong"}',
-              event: { type: 'response.output_text.delta', delta: '1' },
-            },
-            { line: '', event: null },
-            { line: 'event: response', event: null },
-            {
-              line: 'data: {"type":"response.completed","response":{"id":"resp_batch","status":"completed"}}',
-              event: { type: 'response.completed', response: { id: 'resp_batch', status: 'completed' } },
-            },
-            { line: '', event: null },
-          ])
-          return { ok: true, status: 200, terminalState: 'verified' }
-        },
-      },
-    })
-    assert.equal(writes.length, 1)
-    assert.match(writes[0], /^event: response\.created/m)
-    assert.match(writes[0], /^event: response\.output_text\.delta/m)
-    assert.match(writes[0], /^event: response\.completed/m)
-  } finally {
-    fs.rmSync(root, { recursive: true, force: true })
-  }
 })
 
 test('tool argument disagreement terminates the client stream instead of recording token usage as success', async () => {

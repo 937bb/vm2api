@@ -65,25 +65,26 @@
   },
   "pool": {
     "strategy": "balanced",
-    "manual_schedule_wins": true,
+    "max_subagents_per_session": null,
+    "max_primary_sessions": null,
     "queue_max": 50,
-    "seat_grace_ms": 30000,
-    "seat_budget_reserve_pct": 0.02,
     "fallback_wait_timeout_ms": 30000,
-    "sticky_wait_timeout_ms": 45000,
     "worker_health_ttl_ms": 5000,
-    "heartbeat_stale_ms": 15000,
     "circuit_failure_threshold": 3,
     "circuit_open_ms": 30000
   },
   "failover": {
     "max_total_attempts": 12,
-    "max_account_switches": 10,
-    "max_same_account_retries": 1,
+    "max_account_switches": 3,
+    "max_same_account_retries": 3,
     "same_account_retry_delay_ms": 500,
     "total_retry_deadline_ms": 120000,
     "stream_idle_timeout_ms": 180000,
+    "queue_keepalive_delay_ms": 60000,
     "eager_tool_streaming": true
+  },
+  "websocket": {
+    "enabled": true
   },
   "inference": {
     "engine": "rust",
@@ -93,6 +94,11 @@
   "codex": {
     "enabled": true,
     "catalog_client_version": "auto",
+    "user_agent": "auto",
+    "upstream_transport": "prefer_websocket",
+    "websocket": { "enabled": true },
+    "client_features": { "enabled": false },
+    "analytics": { "enabled": false },
     "protocols": {
       "openai.responses": { "mode": "native", "enabled": true },
       "openai.chat": { "mode": "convert", "enabled": true },
@@ -113,25 +119,71 @@
     "quota": {
       "limit_5h": 1,
       "limit_7d": 1,
-      "max_concurrency": 40,
-      "max_rpm": 60,
+      "max_concurrency": 2,
+      "max_rpm": 0,
       "max_sessions": 0
+    },
+    "model_mappings": {
+      "codex-auto-review": "gpt-6-luna"
+    }
+  },
+  "gemini": {
+    "enabled": true,
+    "protocols": {
+      "google.gemini": { "mode": "native", "enabled": true },
+      "anthropic.messages": { "mode": "convert", "enabled": true },
+      "openai.chat": { "mode": "convert", "enabled": true },
+      "openai.responses": { "mode": "convert", "enabled": true },
+      "google.gemini.session": { "mode": "native", "enabled": true }
+    },
+    "pool": {
+      "strategy": "balanced",
+      "accounts_per_daemon": 50,
+      "daemon_fault_isolation": true,
+      "max_concurrency_per_account": 20,
+      "max_sessions_per_account": 20,
+      "min_warm_slots": 1,
+      "session_idle_ttl_secs": 600,
+      "max_queue": 32,
+      "queue_timeout_ms": 10000,
+      "timeout_ms": 120000,
+      "first_byte_timeout_ms": 90000,
+      "idle_timeout_ms": 15000,
+      "circuit_failure_threshold": 3,
+      "circuit_open_ms": 30000,
+      "eligibility_probe_interval_secs": 180
+    },
+    "sticky": {
+      "enabled": true,
+      "ttl_seconds": 3600
+    },
+    "failover": {
+      "max_account_switches": 3,
+      "quota_cooldown_ms": 60000,
+      "account_cooldown_ms": 300000
+    },
+    "shm": {
+      "require_shm": true,
+      "request_mb": 4,
+      "response_mb": 16
     }
   },
 
   "compatibility": {
     "persona_preset": "official_full",
+    "craggemini_persona_preset": "official_full",
     "overlay_preset": "off",
     "persona_park": false,
     "cache_ttl": "1h",
-    "min_max_tokens": { "enabled": true, "value": 128 }
+    "crag_strict_passthrough": false,
+    "min_max_tokens": { "enabled": true, "value": 128, "mode": "floor" }
   },
   "official_cc": {
     "enabled": true,
     "wipe": true,
     "apply_seed": true,
     "reconcile_fingerprint": true,
-    "sync_telemetry": true,
+    "sync_telemetry": false,
     "hello_prompt": "hello",
     "timeout_ms": 240000,
     "memory": "500m",
@@ -140,7 +192,7 @@
   },
 
   "usage_probe": {
-    "enabled": true,
+    "enabled": false,
     "interval_sec": 60,
     "stale_sec": 300,
     "run_on_start": true,
@@ -148,7 +200,7 @@
     "timeout_ms": 60000
   },
   "health_probe": {
-    "enabled": true,
+    "enabled": false,
     "interval_sec": 600,
     "cache_ttl_sec": 900,
     "max_stale_sec": 900,
@@ -158,13 +210,58 @@
     "intercept_warmup": true,
     "fail_closed": true,
     "run_on_start": true,
+    "anthropic": {
+      "enabled": false,
+      "interval_sec": 600,
+      "cache_ttl_sec": 900,
+      "all_models": false,
+      "models": ["claude-haiku-4-5"],
+      "probe_all_slots": false,
+      "prompt": "hello",
+      "max_tokens": 64,
+      "timeout_ms": 60000,
+      "outbound_mode": "official",
+      "vm_ids": []
+    },
+    "openai": {
+      "enabled": false,
+      "interval_sec": 600,
+      "cache_ttl_sec": 900,
+      "all_models": false,
+      "models": [],
+      "probe_all_slots": false,
+      "prompt": "hello",
+      "max_tokens": 64,
+      "timeout_ms": 60000,
+      "vm_ids": []
+    },
+    "google": {
+      "enabled": false,
+      "interval_sec": 3600,
+      "cache_ttl_sec": 5400,
+      "all_models": false,
+      "models": [],
+      "prompt": "hello",
+      "timeout_ms": 60000
+    },
     "real": {
       "model": "claude-haiku-4-5",
       "prompt": "hello",
       "max_tokens": 64,
       "timeout_ms": 60000,
       "outbound_mode": "official",
-      "vm_ids": []
+      "vm_ids": [],
+      "openai_model": ""
+    },
+    "gemini": {
+      "enabled": false,
+      "interval_sec": 3600,
+      "cache_ttl_sec": 5400,
+      "all_models": false,
+      "models": [],
+      "model": "",
+      "prompt": "hello",
+      "timeout_ms": 60000
     },
     "match": {
       "max_tokens": 32,
@@ -209,13 +306,18 @@
       "enabled": false,
       "bot_token": "",
       "chat_id": ""
+    },
+    "wecom": {
+      "enabled": false,
+      "webhook": "",
+      "mention_all": false
     }
   },
   "vm": {
     "default_runtime": "docker",
     "memory": "512m",
     "vcpus": 2,
-    "disk_gb": 20,
+    "disk_gb": 1,
     "cpu_model": "host",
     "smbios": {
       "manufacturer": "Dell Inc.",

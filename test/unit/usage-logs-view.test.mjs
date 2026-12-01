@@ -151,13 +151,12 @@ test('muting follows RequestLogStore: settings default, explicit list, include_m
   assert.deepEqual(classes(settings, { exclude_error_class: 'quota' }), ['auth', 'ok'])
 })
 
-test('summary cache hit rate counts Claude writes and keeps Codex input inclusive on both summary paths', () => {
+test('summary cache hit rate counts Claude writes and Codex disjoint input on both summary paths', () => {
   const db = freshDb()
   seed(db, [
     { input_tokens: 20, cache_read_tokens: 80_000, cache_creation_tokens: 20_000 },
-    { via: 'codex-kernel', model: 'gpt-5.4', input_tokens: 100, cache_read_tokens: 80 },
+    { via: 'codex-kernel', model: 'gpt-5.4', input_tokens: 20, cache_read_tokens: 80 },
   ])
-  // Claude prompt 100020 + Codex prompt 100 (cached already inside input).
   const want = 80_080 / 100_120
   const sqlPath = new UsageLogsView(db).summary({})
   const scanPath = new UsageLogsView(db, { mutedErrorClasses: ['auth', 'quota'] }).summary({})
@@ -278,20 +277,108 @@ test('row badges: via only when non-default, context1m from long_context, fast/p
   assert.equal(logs.find((r) => r.id === plain.id).context1mApplied, null)
 })
 
+test('legacy Gemini tier-suffix rows stored with model_mismatch=1 are normalized to match in view and filter', () => {
+  const db = freshDb()
+  const [tierBare, tierDowngrade, crossModel] = seed(db, [
+    {
+      model: 'gemini-4-neon-high',
+      requested_model: 'gemini-4-neon-high',
+      upstream_model: 'gemini-4-neon',
+      model_mismatch: 1,
+    },
+    {
+      model: 'gemini-4-neon-high',
+      requested_model: 'gemini-4-neon-high',
+      upstream_model: 'gemini-4-neon-low',
+      model_mismatch: 1,
+    },
+    {
+      model: 'gemini-4-hydrogen-high',
+      requested_model: 'gemini-4-hydrogen-high',
+      upstream_model: 'gemini-4-neon',
+      model_mismatch: 1,
+    },
+  ])
+  const view = new UsageLogsView(db)
+  const all = view.listBatch({}).logs
+  const byId = (id) => all.find((r) => r.id === id)
+  assert.equal(byId(tierBare.id).modelMismatch, 0)
+  assert.equal(
+    byId(tierBare.id).specialSettings.some((s) => s.key === 'mismatch'),
+    false,
+  )
+  assert.equal(byId(tierDowngrade.id).modelMismatch, 1)
+  assert.equal(
+    byId(tierDowngrade.id).specialSettings.some((s) => s.key === 'mismatch'),
+    true,
+  )
+  assert.equal(byId(crossModel.id).modelMismatch, 1)
+
+  const filteredIds = view.listBatch({ model_mismatch: true }).logs.map((r) => r.id)
+  assert.equal(filteredIds.includes(tierBare.id), false)
+  assert.equal(filteredIds.includes(tierDowngrade.id), true)
+  assert.equal(filteredIds.includes(crossModel.id), true)
+})
+
+test('request settings show sent Priority or Ultrafast and the upstream echo separately', () => {
+  const db = freshDb()
+  const [ultrafast, priority, unechoed] = seed(db, [
+    { protocol: 'openai.responses', service_tier: 'ultrafast', upstream_service_tier: 'default' },
+    { protocol: 'openai.responses', service_tier: 'priority', upstream_service_tier: 'priority' },
+    { protocol: 'openai.responses', service_tier: 'priority' },
+  ])
+  const logs = new UsageLogsView(db).listBatch({}).logs
+  const row = (id) => logs.find((r) => r.id === id)
+  const echo = (id) => row(id).specialSettings.find((s) => s.key === 'upstream_service_tier')
+  assert.equal(row(ultrafast.id).specialSettings.find((s) => s.key === 'ultrafast')?.label, 'Ultrafast')
+  assert.equal(row(ultrafast.id).upstreamServiceTier, 'default')
+  assert.equal(echo(ultrafast.id)?.label, '上游档位回显')
+  assert.equal(echo(ultrafast.id)?.value, 'default')
+  assert.equal(echo(priority.id)?.value, 'priority')
+  assert.equal(echo(unechoed.id), undefined)
+})
+
 test('overview splits today/yesterday-same-time in the requested zone', () => {
   const db = freshDb()
   const now = Date.parse('2026-03-10T04:00:00Z') // 12:00 in Shanghai
   seed(db, [
     { created_at: '2026-03-09T02:00:00.000Z', total_cost: 1 }, // yesterday 10:00 local
     { created_at: '2026-03-09T06:00:00.000Z', total_cost: 2 }, // yesterday 14:00 local, after same-time
-    { created_at: '2026-03-09T17:00:00.000Z', total_cost: 4, status: 500, error_code: 'upstream_error' },
-    { created_at: '2026-03-10T03:59:30.000Z', total_cost: 8, session_id: 's-live', outbound_session_id: 'out-live' },
+    {
+      created_at: '2026-03-09T17:00:00.000Z',
+      total_cost: 4,
+      status: 500,
+      error_code: 'upstream_error',
+      input_tokens: 10,
+      output_tokens: 4,
+      cache_read_tokens: 6,
+      cache_creation_tokens: 2,
+      cache_creation_5m_tokens: 2,
+    },
+    {
+      created_at: '2026-03-10T03:59:30.000Z',
+      total_cost: 8,
+      session_id: 's-live',
+      outbound_session_id: 'out-live',
+      input_tokens: 1,
+      output_tokens: 1,
+      cache_creation_tokens: 3,
+      cache_creation_1h_tokens: 3,
+    },
   ])
   const view = new UsageLogsView(db)
   const sh = view.overview({ tz: 'Asia/Shanghai', now })
   assert.equal(sh.todayRequests, 2)
   assert.equal(sh.todayCost, 12)
   assert.equal(sh.todayErrors, 1)
+  assert.equal(sh.todayInputTokens, 11)
+  assert.equal(sh.todayOutputTokens, 5)
+  assert.equal(sh.todayCacheReadTokens, 6)
+  assert.equal(sh.todayCacheCreationTokens, 5)
+  assert.equal(sh.todayCacheCreation5mTokens, 2)
+  assert.equal(sh.todayCacheCreation1hTokens, 3)
+  assert.equal(sh.todayTokens, 27)
+  assert.equal(sh.todayCacheHitRate, 6 / 22)
   assert.equal(sh.yesterdayRequests, 1)
   assert.equal(sh.yesterdayCost, 1)
   assert.equal(sh.rpm, 1)
@@ -302,7 +389,7 @@ test('overview splits today/yesterday-same-time in the requested zone', () => {
   assert.equal(utc.yesterdayRequests, 1)
 })
 
-test('active sessions and session suggestions group by outbound session, owner-scoped, newest first', () => {
+test('active sessions group by caller session, owner-scoped, newest first; suggestions stay per outbound session', () => {
   const db = freshDb()
   const now = Date.now()
   const iso = (ago) => new Date(now - ago).toISOString()
@@ -331,21 +418,18 @@ test('active sessions and session suggestions group by outbound session, owner-s
   ])
   const view = new UsageLogsView(db)
   const active = view.activeSessions({ owner_user_id: 'u1', now })
-  assert.equal(active.total, 2)
+  assert.equal(active.total, 1)
   assert.deepEqual(
     active.sessions.map((s) => [s.sessionId, s.clientSessionId, s.requests]),
-    [
-      ['abc-1b', 'client-1', 1],
-      ['abc-1', 'client-1', 2],
-    ],
+    [['client-1', 'client-1', 3]],
   )
-  assert.equal(active.sessions[1].lastStatus, 200)
-  assert.equal(active.sessions[1].keyName, 'alice-key')
-  assert.equal(view.activeSessions({ now }).total, 3)
+  assert.equal(active.sessions[0].lastStatus, 200)
+  assert.equal(active.sessions[0].keyName, 'alice-key')
+  assert.equal(view.activeSessions({ now }).total, 2)
   assert.deepEqual(view.sessionSuggestions({ q: 'abc', owner_user_id: 'u1' }), ['abc-1b', 'abc-1', 'abc-3'])
   assert.deepEqual(view.sessionSuggestions({ q: 'abc-2' }), ['abc-2'])
   assert.deepEqual(view.sessionSuggestions({ q: 'client' }), [])
-  assert.equal(view.overview({ now }).activeSessions, 3)
+  assert.equal(view.overview({ now }).activeSessions, 2)
 })
 
 test('active sessions never resolve the last row from another tenant sharing the session id', () => {
@@ -403,4 +487,57 @@ test('tenant error collection hides other users and anonymous ingress failures',
   const all = repo.windowStats().error_collection
   assert.equal(all.recent.length, 3)
   assert.deepEqual(all.ingress_hits.map((h) => h.ip).sort(), ['198.51.100.7', '203.0.113.9'])
+})
+
+test('active sessions flag one-off (single request, no tools) apart without merging, and list them last', () => {
+  const db = freshDb()
+  const now = Date.now()
+  const iso = (ago) => new Date(now - ago).toISOString()
+  seed(db, [
+    { created_at: iso(1_000), outbound_session_id: 'side-1', api_key_id: 'k1', has_tools: 0 },
+    { created_at: iso(2_000), outbound_session_id: 'side-2', api_key_id: 'k1', has_tools: 0 },
+    { created_at: iso(50_000), outbound_session_id: 'main-1', api_key_id: 'k1', has_tools: 1 },
+    { created_at: iso(40_000), outbound_session_id: 'two-1', api_key_id: 'k1', has_tools: 0 },
+    { created_at: iso(30_000), outbound_session_id: 'two-1', api_key_id: 'k1', has_tools: 0 },
+  ])
+  const active = new UsageLogsView(db).activeSessions({ now })
+  assert.equal(active.total, 4)
+  assert.equal(active.oneOffTotal, 2)
+  assert.deepEqual(
+    active.sessions.map((s) => [s.sessionId, s.oneOff]),
+    [
+      ['two-1', false],
+      ['main-1', false],
+      ['side-1', true],
+      ['side-2', true],
+    ],
+  )
+})
+
+test('failed_only filter matches committed HTTP 200 failed terminals without altering exclude_status_200 (#1213)', () => {
+  const db = freshDb()
+  const rows = seed(db, [
+    { status: 200, final_state: 'verified' },
+    { status: 200, final_state: null },
+    { status: 200, final_state: 'rejected', error_code: 'slot_busy' },
+    { status: 200, final_state: 'incomplete' },
+    { status: 200, final_state: 'failed', error_code: 'gemini_tool_call_required' },
+    { status: 529, final_state: 'rejected', error_code: 'slot_busy' },
+  ])
+  const view = new UsageLogsView(db)
+  const ids = (f) =>
+    view
+      .listBatch(f)
+      .logs.map((r) => r.id)
+      .sort()
+
+  // exclude_status_200 stays pure HTTP status filtering.
+  assert.deepEqual(ids({ exclude_status_200: true }), [rows[5].id])
+
+  // failed_only includes non-2xx AND committed 200 rows whose final_state is not verified,
+  // while leaving verified and legacy unrecorded-terminal 200 rows out.
+  assert.deepEqual(ids({ failed_only: true }), [rows[2].id, rows[3].id, rows[4].id, rows[5].id].sort())
+
+  // Combining status_code=200 + failed_only isolates committed 200 streaming failures.
+  assert.deepEqual(ids({ status_code: '200', failed_only: true }), [rows[2].id, rows[3].id, rows[4].id].sort())
 })

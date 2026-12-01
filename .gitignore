@@ -20,13 +20,18 @@ hypervisor/*.env
 /bin/
 /web/dist/
 /share/crag/
+/share/gemini/
 /share/wrap-cli/*
+/share/wrap-cli-releases/
 !/share/wrap-cli/kin-kernel
 !/share/wrap-cli/SAMPLE.json
 .workflow/
 __pycache__/
 crates/
-patches/
+!/scheduler/crates/
+/scheduler/target/
+patches/*
+!/patches/kernel-6.12/
 .local/
 /local-src/
 /skills/
@@ -35,8 +40,6 @@ patches/
 !src/config/gateway-v2.example.json
 
 # local / editor / agent trees — never publish
-.DS_Store
-._*
 .claude/
 .cursor/
 .pi/
@@ -56,6 +59,10 @@ patches/
 /tmp/
 /AGENTS.md
 /docs/benchmarks.zip
+/docs/benchmarks/*
+!/docs/benchmarks/README.md
+!/docs/benchmarks/2026-09-09-clean-suite.md
+!/docs/benchmarks/2026-09-09-clean-suite/
 /worker/bin/
 /issues/
 /plan/
@@ -67,7 +74,14 @@ patches/
 /src/lib/oauth/auth.js
 /docs/auto-mode
 /docs/jev.md
-
+/docs/AFO_INTEGRATION.md
 .omp
 /dist/
 share/wrap-cli/dist/
+
+# Generated local signing credentials
+/crack/keys.json
+
+# macOS filesystem metadata
+.DS_Store
+._*

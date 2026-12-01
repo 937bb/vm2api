@@ -11,7 +11,7 @@ export { isOfficialClaudeUa, isUnofficialClaudeEntrypointUa, CLAUDE_CLI_UA_RE } 
  * and never come from inbound — only VM fingerprint + defaults.
  * Never stores Authorization / x-api-key / cookies.
  *
- * context-1m-2025-08-07 (sub2api OAuth):
+ * context-1m-2025-08-07 (OAuth):
  *   - Official Claude Code: pass if matrix betas.pass_context_1m or fallback whitelist
  *   - Inbound trailing [1m] (e.g. claude-sonnet-5[1m]) injects the beta when allowed
  *   - Bare unofficial/mimic: never inject or replay
@@ -37,7 +37,10 @@ const KEEP = [
   'x-stainless-helper-method',
   'x-claude-code-session-id',
   'x-claude-code-request-class',
+  'x-claude-code-sandy-plover',
+  'x-claude-code-agent-id',
   'x-claude-code-agent-type',
+  'x-claude-code-parent-agent-id',
   'x-claude-code-prev-tool-durations',
   'x-claude-code-compaction',
   'x-claude-code-context-compacted',
@@ -62,7 +65,10 @@ const DEVICE_HEADER_KEYS = [
   'x-stainless-helper-method',
   'x-claude-code-session-id',
   'x-claude-code-request-class',
+  'x-claude-code-sandy-plover',
+  'x-claude-code-agent-id',
   'x-claude-code-agent-type',
+  'x-claude-code-parent-agent-id',
   'x-claude-code-prev-tool-durations',
   'x-claude-code-compaction',
   'x-claude-code-context-compacted',
@@ -71,7 +77,9 @@ const DEVICE_HEADER_KEYS = [
 ]
 const CONDITIONAL_HEADERS = [
   'x-claude-code-request-class',
+  'x-claude-code-agent-id',
   'x-claude-code-agent-type',
+  'x-claude-code-parent-agent-id',
   'x-claude-code-prev-tool-durations',
   'x-claude-code-compaction',
   'x-claude-code-context-compacted',
@@ -90,6 +98,7 @@ const DEFAULTS = {
   'x-stainless-retry-count': '0',
   'x-stainless-timeout': '600',
   'anthropic-dangerous-direct-browser-access': 'true',
+  'x-claude-code-sandy-plover': '[]',
 }
 
 /** Betas that must not be replayed for unofficial clients. */
@@ -106,7 +115,6 @@ function lowerHeaders(h = {}) {
 
 /**
  * Remove specific beta tokens from a comma-separated anthropic-beta header.
- * Mirrors sub2api stripBetaToken.
  */
 export function stripBetaTokens(header, dropSet = REPLAY_DROP_BETAS) {
   if (!header || typeof header !== 'string') return header
@@ -195,8 +203,8 @@ function headersEqual(a = {}, b = {}) {
   return JSON.stringify(a) === JSON.stringify(b)
 }
 
-export function storeAccountHeaders(homeDir, reqHeaders = {}) {
-  if (!homeDir) return { stored: false }
+export function storeAccountHeaders(homeDir, reqHeaders = {}, opts = {}) {
+  if (!homeDir || opts?.officialTraffic !== true) return { stored: false }
   const extracted = extractClaudeCodeHeaders(reqHeaders)
   if (!isOfficialClaudeUa(extracted['user-agent'] || '')) return { stored: false }
   // Real Claude Code always sends anthropic-beta. Probe/mimic official UA
@@ -277,11 +285,13 @@ function slotDeviceHeaders(identity = {}) {
   }
 }
 
-/** VM characteristics are the only fingerprint. Official inbound may pass protocol betas. */
+/** VM characteristics are the only fingerprint. Only strictly verified officialTraffic may pass protocol betas. */
 export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, homeDir = '', model = '', opts = {}) {
   const incoming = extractClaudeCodeHeaders(reqHeaders)
-  const official = isOfficialClaudeUa(incoming['user-agent'] || '')
-  if (official) storeAccountHeaders(homeDir, reqHeaders)
+  const official = opts?.officialTraffic === true
+  if (official && isOfficialClaudeUa(incoming['user-agent'] || '')) {
+    storeAccountHeaders(homeDir, reqHeaders, { officialTraffic: true })
+  }
   const stored = loadStoredHeaders(homeDir) || {}
   const device = slotDeviceHeaders(identity)
   const want1m = opts.want1m === true || hasClaudeCode1mSuffix(model)
@@ -296,7 +306,7 @@ export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, h
     }
     return applyReplayBetaPolicy(base, model, true, want1m)
   }
-  // Unofficial: ignore inbound protocol / UA. Stored CLI betas fill gaps; VM fingerprint wins.
+  // Unofficial (including bare spoofed claude-cli UA): ignore inbound protocol / UA / conditional headers.
   const base = {
     ...DEFAULTS,
     ...stored,
@@ -309,14 +319,23 @@ export function resolveVmCharacteristicHeaders(identity = {}, reqHeaders = {}, h
 /**
  * Protocol betas: official empty → DefaultBetaHeader; unofficial → FullClaudeCodeMimicryBetas.
  * VM identity overwrites UA / stainless / session. Stored file keeps protocol only.
- * Official inbound omitted anthropic-beta so probes do not wipe stored CLI betas.
+ * Never trusts bare User-Agent; requires explicit verified `opts.officialTraffic === true`.
  */
 export function resolveCrsHeaders(reqHeaders = {}, homeDir = '', identity = null, model = '', opts = {}) {
   const want1m = opts.want1m === true || hasClaudeCode1mSuffix(model)
-  if (identity) return resolveVmCharacteristicHeaders(identity, reqHeaders, homeDir, model, { want1m })
+  const official = opts?.officialTraffic === true
+  if (identity) {
+    return resolveVmCharacteristicHeaders(identity, reqHeaders, homeDir, model, {
+      ...opts,
+      want1m,
+      officialTraffic: official,
+    })
+  }
   const incoming = extractClaudeCodeHeaders(reqHeaders)
-  if (isOfficialClaudeUa(incoming['user-agent'] || '')) {
-    storeAccountHeaders(homeDir, reqHeaders)
+  if (official) {
+    if (isOfficialClaudeUa(incoming['user-agent'] || '')) {
+      storeAccountHeaders(homeDir, reqHeaders, { officialTraffic: true })
+    }
     return applyReplayBetaPolicy({ ...DEFAULTS, ...protocolHeadersOnly(incoming) }, model, true, want1m)
   }
   const stored = loadStoredHeaders(homeDir) || {}

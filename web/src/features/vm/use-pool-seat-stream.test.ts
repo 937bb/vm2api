@@ -5,9 +5,20 @@ import {
   mergeProxyVm,
   mergeSeatSnapshot,
   parseSseFrames,
+  isLiveSeatQueryKey,
 } from './use-pool-seat-stream'
 
 describe('seat stream frames', () => {
+  it('recognizes the caches the seat stream writes', () => {
+    expect(isLiveSeatQueryKey(['panel', 'vms'])).toBe(true)
+    expect(isLiveSeatQueryKey(['panel', 'dashboard'])).toBe(true)
+    expect(isLiveSeatQueryKey(['panel', 'dashboard', 'extra'])).toBe(true)
+    expect(isLiveSeatQueryKey(['panel', 'vm', 'vm-1'])).toBe(true)
+    expect(isLiveSeatQueryKey(['panel', 'vm', 'vm-1', 'seed'])).toBe(false)
+    expect(isLiveSeatQueryKey(['panel', 'vms', 'create-options'])).toBe(false)
+    expect(isLiveSeatQueryKey(['panel', 'usage'])).toBe(false)
+  })
+
   it('keeps a frame split across chunks until its blank line arrives', () => {
     const first = parseSseFrames('event: seats\ndata: {"seats":')
     expect(first.frames).toEqual([])
@@ -48,6 +59,7 @@ describe('seat snapshot merge', () => {
       seats_used: 0,
       seats_max: 2,
       seats_grace: 0,
+      seat_sessions: [],
       queue_depth: 0,
       conc_waiting: 0,
       inflight: 0,
@@ -55,20 +67,42 @@ describe('seat snapshot merge', () => {
     expect(nextCodex).toBe(codex)
   })
 
-  it('applies live seat, grace and queue counts', () => {
+  it('applies live seat, grace, queue counts and the sessions holding those slots', () => {
     const live = {
-      seats_used: 3,
+      seats_used: 1,
       seats_max: 4,
       seats_grace: 1,
       queue_depth: 2,
       conc_waiting: 1,
-      inflight: 2,
+      inflight: 0,
+      sessions: [
+        {
+          index: 0,
+          session_id: '01a17519-60b0-7218-9d67-d31c47ceedbc',
+          state: 'held',
+          inflight: 0,
+          held_until: 9,
+        },
+      ],
     }
     const [next] = mergeSeatSnapshot([claude], snap({ 'vm-1': live }))
-    expect(next).toMatchObject(live)
+    const { sessions, ...counts } = live
+    expect(next).toMatchObject({ ...counts, seat_sessions: sessions })
   })
 
   it('keeps the row identity when nothing changed', () => {
+    const seated = {
+      ...claude,
+      seat_sessions: [
+        {
+          index: 0,
+          session_id: 'sess-a',
+          state: 'active',
+          inflight: 1,
+          held_until: null,
+        },
+      ],
+    } as Vm
     const live = {
       seats_used: 2,
       seats_max: 2,
@@ -76,9 +110,37 @@ describe('seat snapshot merge', () => {
       queue_depth: 3,
       conc_waiting: 2,
       inflight: 1,
+      sessions: seated.seat_sessions ?? undefined,
     }
-    const [next] = mergeSeatSnapshot([claude], snap({ 'vm-1': live }))
-    expect(next).toBe(claude)
+    const [next] = mergeSeatSnapshot([seated], snap({ 'vm-1': live }))
+    expect(next).toBe(seated)
+  })
+
+  it('updates the root even when only its child counts or limit change', () => {
+    const session = {
+      index: 0,
+      session_id: 'root',
+      state: 'active',
+      inflight: 1,
+      subagents_running: 1,
+      subagents_queued: 0,
+      subagents_max: 1,
+    }
+    const vm = { ...claude, seat_sessions: [session] }
+    for (const field of [
+      'subagents_running',
+      'subagents_queued',
+      'subagents_max',
+    ] as const) {
+      const updated = { ...session, [field]: 2 }
+      const [next] = mergeSeatSnapshot(
+        [vm],
+        snap({
+          'vm-1': { ...claude, sessions: [updated] },
+        } as PoolSeatSnapshot['seats'])
+      )
+      expect(next.seat_sessions).toEqual([updated])
+    }
   })
 })
 
@@ -144,4 +206,22 @@ describe('global queue merge', () => {
       queue_max: 50,
     })
   })
+})
+
+it('does not clear Gemini request counts using an unrelated worker seat stream', () => {
+  const gemini = {
+    id: 'gemini-1',
+    gemini: { id: 'gemini-1' },
+    seats_max: 10,
+    seats_used: 4,
+    inflight: 4,
+  } as Vm
+  const result = mergeSeatSnapshot([gemini], {
+    seats: {},
+    global_queue_depth: 0,
+    queue_max: 50,
+    ts: 1,
+  })
+  expect(result[0]).toBe(gemini)
+  expect(result[0].inflight).toBe(4)
 })

@@ -1,9 +1,15 @@
 /**
- * Downstream SSE keepalive aligned with sub2api:
+ * Downstream SSE keepalive:
  *   - default: event: ping
  *   - official Claude Code ≥ 2.1.193: empty content_block_delta so the CLI
  *     parser does not treat comment/ping as a dead stream
  * Used only toward the client. Upstream idle is the worker interval timeout.
+ *
+ * `arm()` covers an upstream attempt: the first ping waits one interval so a
+ * fast failure can still return a real HTTP status and switch slots.
+ * `armAfter(delay)` covers the queue before that attempt. The first byte is
+ * held until the delay so a short seat wait can still finish as 429/529.
+ * After that byte, pings continue across retries until `stop()`.
  */
 
 export const CLAUDE_CODE_NOOP_DELTA_KEEPALIVE_MIN_VERSION = '2.1.193'
@@ -12,6 +18,7 @@ export const DEFAULT_STREAM_KEEPALIVE_MS = 10_000
 const DELTA_FOR_BLOCK = Object.freeze({
   text: 'text_delta',
   tool_use: 'input_json_delta',
+  server_tool_use: 'input_json_delta',
   thinking: 'thinking_delta',
 })
 
@@ -69,6 +76,11 @@ export function observeKeepaliveEvent(state, event) {
   const next = { ...state }
   const type = String(event.type || '')
   const index = Number(event.index)
+  if (type === 'message_start' || type === 'message_delta') {
+    next.blockIndex = -1
+    next.deltaType = ''
+    return next
+  }
   if (type === 'content_block_start') {
     const deltaType = keepaliveDeltaTypeForContentBlock(event.content_block?.type)
     if (Number.isInteger(index) && deltaType) {
@@ -82,8 +94,7 @@ export function observeKeepaliveEvent(state, event) {
   }
   if (type === 'content_block_delta') {
     const deltaType = String(event.delta?.type || '')
-    if (Number.isInteger(index) && FIELD_FOR_DELTA[deltaType]) {
-      next.blockIndex = index
+    if (Number.isInteger(index) && index === next.blockIndex && FIELD_FOR_DELTA[deltaType]) {
       next.deltaType = deltaType
     }
     return next
@@ -130,7 +141,7 @@ export function resolveKeepaliveChunk({ protocol = 'anthropic.messages', userAge
 }
 
 /**
- * @param {{ intervalMs?: number, userAgent?: string, protocol?: string, write: (chunk: string) => void | boolean }} opts
+ * @param {{ intervalMs?: number, userAgent?: string, protocol?: string, write: (chunk: string) => void }} opts
  */
 export function createDownstreamKeepalive({
   intervalMs = DEFAULT_STREAM_KEEPALIVE_MS,
@@ -142,19 +153,36 @@ export function createDownstreamKeepalive({
   let state = { blockIndex: -1, deltaType: '', done: false }
   let lastWriteAt = 0
   let timer = null
+  let holdTimer = null
   let armed = false
+  let written = false
+  let attemptActive = false
+  // True between a named `event:` line and its terminating blank line so a
+  // keepalive beat never splits an in-flight SSE frame in half.
+  let inFrame = false
+  // Queue delay elapsed. The first byte is allowed even between attempts.
+  let queueReleased = false
 
   const markWrite = () => {
     lastWriteAt = Date.now()
   }
 
+  const due = () => {
+    if (!armed || state.done || inFrame || interval <= 0) return false
+    if (written) return Date.now() - lastWriteAt >= interval
+    // Inside an attempt the first ping still waits one interval: a fast
+    // upstream failure can change HTTP status and move to another slot.
+    if (attemptActive) return lastWriteAt > 0 && Date.now() - lastWriteAt >= interval
+    return queueReleased
+  }
+
   const beat = () => {
-    if (!armed || state.done || interval <= 0) return
-    if (Date.now() - lastWriteAt < interval) return
+    if (!due()) return
     if (typeof write !== 'function') return
     try {
-      const written = write(resolveKeepaliveChunk({ protocol, userAgent, state }))
-      if (written !== false) markWrite()
+      write(resolveKeepaliveChunk({ protocol, userAgent, state }))
+      written = true
+      markWrite()
     } catch {
       stop()
     }
@@ -171,29 +199,78 @@ export function createDownstreamKeepalive({
       clearInterval(timer)
       timer = null
     }
+    if (holdTimer) {
+      clearTimeout(holdTimer)
+      holdTimer = null
+    }
+    attemptActive = false
     state = { ...state, done: true }
   }
 
   const arm = () => {
     if (state.done || interval <= 0) return
+    attemptActive = true
     armed = true
-    markWrite()
+    if (!written) markWrite()
     start()
   }
 
-  const observeActivity = () => {
+  // The attempt ended. Keep pinging only after the queue delay has already
+  // produced a byte; until then a short failure can still be an HTTP status.
+  const endAttempt = () => {
+    attemptActive = false
+    inFrame = false
+    state = { ...state, blockIndex: -1, deltaType: '' }
+  }
+
+  /**
+   * Hold the first queue byte for delayMs. `0` writes immediately.
+   * Later idle pings use the same interval as an in-attempt keepalive.
+   */
+  const armAfter = (delayMs) => {
+    if (state.done || interval <= 0) return
+    const delay = Math.max(0, Number(delayMs) || 0)
     armed = true
-    markWrite()
+    start()
+    if (delay === 0) {
+      queueReleased = true
+      beat()
+      return
+    }
+    holdTimer = setTimeout(() => {
+      holdTimer = null
+      queueReleased = true
+      beat()
+    }, delay)
+    holdTimer.unref?.()
   }
 
   const observeLine = (line) => {
-    observeActivity()
-    const event = parseSseDataLine(line)
+    armed = true
+    written = true
+    markWrite()
+    const raw = String(line ?? '')
+    const trimmed = raw.trim()
+    if (trimmed === '' || /\r?\n\r?\n$/.test(raw)) {
+      inFrame = false
+    } else if (trimmed.startsWith('event:')) {
+      inFrame = true
+    }
+    const event = parseSseDataLine(raw)
     if (event) {
       state = observeKeepaliveEvent(state, event)
       if (state.done) stop()
     }
   }
 
-  return { start, stop, arm, observeActivity, observeLine, beat, getState: () => ({ ...state, armed, lastWriteAt }) }
+  return {
+    start,
+    stop,
+    arm,
+    armAfter,
+    endAttempt,
+    observeLine,
+    beat,
+    getState: () => ({ ...state, armed, inFrame, lastWriteAt, written, attemptActive, queueReleased }),
+  }
 }

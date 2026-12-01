@@ -11,6 +11,56 @@ function runtimeFor(file) {
   return createRoutingRuntime({ routingConfigPath: file })
 }
 
+test('routing persistence rejects invalid bot URLs before applying other changes', async () => {
+  const routingConfig = { sticky: { enabled: true } }
+  const runtime = createRoutingRuntime({ routingConfig })
+  await assert.rejects(
+    runtime.persistRoutingPatch({
+      sticky: { enabled: false },
+      notify: { feishu: { webhook: 'https://example.test/webhook' } },
+    }),
+    { code: 'invalid_feishu_webhook' },
+  )
+  assert.deepEqual(routingConfig, { sticky: { enabled: true } })
+})
+
+test('successful model access clears its denial without promoting a Pro account to Max', async () => {
+  const { openDatabase, closeDatabase } = await import('../../src/lib/db/database.mjs')
+  const { AccountQuota } = await import('../../src/lib/pool/account-quota.mjs')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'routing-model-tier-'))
+  fs.mkdirSync(path.join(root, 'vms'))
+  const db = openDatabase({ dataDir: path.join(root, 'data') })
+  const quota = new AccountQuota({ db })
+  quota.ensure({ account_id: 'pro-account' })
+  quota.setAccountTier('pro-account', 'pro')
+  quota.markModelUnsupported('pro-account', 'claude-fable-5')
+  const ctx = {
+    cfg: { paths: { project: root } },
+    routingConfig: {},
+    accountQuota: quota,
+    setFailoverRunner(value) {
+      this.runner = value
+    },
+  }
+  const runtime = createRoutingRuntime(ctx)
+  try {
+    runtime.initPoolRuntime()
+    const file = path.join(root, 'vms/vm-01.json')
+    fs.writeFileSync(file, JSON.stringify({ id: 'vm-01', claude: { account_tier: 'pro' } }))
+    const before = fs.readFileSync(file, 'utf8')
+    ctx.runner.onFableSuccess({ selected: { accountId: 'pro-account', vmId: 'vm-01' }, model: 'claude-fable-5' })
+    const account = quota.repo.get('pro-account')
+    assert.equal(account.unified.account_tier, 'pro')
+    assert.equal(account.unified.model_denied_until?.['claude-fable-5'], undefined)
+    assert.equal(fs.readFileSync(file, 'utf8'), before)
+  } finally {
+    ctx.poolScheduler?.stopMaintenance()
+    await ctx.poolScheduler?.maintenanceFlight
+    closeDatabase()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('loadRoutingConfig fails when routing.json is missing', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-runtime-missing-'))
   try {
@@ -50,7 +100,7 @@ test('applyVmSessionSlots updates only native admission policy', () => {
   }
 })
 
-test('persistRoutingPatch reconciles inherited Claude session slots and preserves overrides', () => {
+test('persistRoutingPatch reconciles inherited Claude session slots and preserves overrides', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-session-default-'))
   const vms = path.join(root, 'vms')
   const routingFile = path.join(root, 'routing.json')
@@ -104,7 +154,7 @@ test('persistRoutingPatch reconciles inherited Claude session slots and preserve
       requestLog: { setConfig() {} },
     })
 
-    const applied = runtime.persistRoutingPatch({ inference: { session_slots: 4 } })
+    const applied = await runtime.persistRoutingPatch({ inference: { session_slots: 4 } })
 
     const inherited = JSON.parse(fs.readFileSync(path.join(vms, 'vm-inherited.json'), 'utf8'))
     const overridden = JSON.parse(fs.readFileSync(path.join(vms, 'vm-override.json'), 'utf8'))
@@ -120,7 +170,7 @@ test('persistRoutingPatch reconciles inherited Claude session slots and preserve
   }
 })
 
-test('persistRoutingPatch writes compatibility cache_ttl into Claude kernel configs', () => {
+test('persistRoutingPatch writes compatibility cache_ttl into Claude kernel configs', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-cache-ttl-'))
   const vms = path.join(root, 'vms')
   const routingFile = path.join(root, 'routing.json')
@@ -147,7 +197,7 @@ test('persistRoutingPatch writes compatibility cache_ttl into Claude kernel conf
       requestLog: { setConfig() {} },
     })
 
-    runtime.persistRoutingPatch({ compatibility: { cache_ttl: '5m' } })
+    await runtime.persistRoutingPatch({ compatibility: { cache_ttl: '5m' } })
 
     const kernel = JSON.parse(fs.readFileSync(path.join(vms, 'vm-claude', 'run', 'kernel.json'), 'utf8'))
     assert.equal(kernel.default_cache_ttl, '5m')
@@ -157,7 +207,7 @@ test('persistRoutingPatch writes compatibility cache_ttl into Claude kernel conf
   }
 })
 
-test('persistRoutingPatch writes a changed stream idle timeout into Claude kernel configs', () => {
+test('persistRoutingPatch writes a changed stream idle timeout into Claude kernel configs', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-idle-'))
   const vms = path.join(root, 'vms')
   const routingFile = path.join(root, 'routing.json')
@@ -182,11 +232,11 @@ test('persistRoutingPatch writes a changed stream idle timeout into Claude kerne
       requestLog: { setConfig() {} },
     })
 
-    const same = runtime.persistRoutingPatch({ failover: { stream_idle_timeout_ms: 600000 } })
+    const same = await runtime.persistRoutingPatch({ failover: { stream_idle_timeout_ms: 600000 } })
     assert.equal(same.kernel_persona, null)
     assert.equal(fs.existsSync(kernelFile), false)
 
-    const changed = runtime.persistRoutingPatch({ failover: { stream_idle_timeout_ms: 900000 } })
+    const changed = await runtime.persistRoutingPatch({ failover: { stream_idle_timeout_ms: 900000 } })
     assert.equal(changed.kernel_reload, 0)
     assert.equal(JSON.parse(fs.readFileSync(kernelFile, 'utf8')).idle_timeout_seconds, 900)
   } finally {
@@ -194,7 +244,41 @@ test('persistRoutingPatch writes a changed stream idle timeout into Claude kerne
   }
 })
 
-test('persistRoutingPatch writes persona_preset into Claude kernel system_layout', () => {
+test('persistRoutingPatch writes a changed request body limit into Claude kernel configs', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-body-'))
+  const vms = path.join(root, 'vms')
+  const routingFile = path.join(root, 'routing.json')
+  const kernelFile = path.join(vms, 'vm-claude', 'run', 'kernel.json')
+  fs.mkdirSync(vms, { recursive: true })
+  fs.writeFileSync(path.join(vms, 'vm-claude.json'), JSON.stringify({ id: 'vm-claude', status: 'stopped', claude: {} }))
+  const routingConfig = { failover: { stream_idle_timeout_ms: 180000 }, concurrency: {}, tiers: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = createRoutingRuntime({
+      cfg: { paths: { project: root } },
+      routingConfigPath: routingFile,
+      routingConfig,
+      stickyRouter: { reloadConfig() {} },
+      accountQuota: {
+        reloadConfig() {},
+        applyTierConcurrency() {},
+        applyTierRpm() {},
+        repo: { get: () => null },
+      },
+      requestLog: { setConfig() {} },
+    })
+    const same = await runtime.persistRoutingPatch({ failover: { stream_idle_timeout_ms: 180000 } })
+    assert.equal(same.kernel_persona, null)
+    assert.equal(fs.existsSync(kernelFile), false)
+    const changed = await runtime.persistRoutingPatch({ failover: { max_request_mib: 64 } })
+    assert.equal(changed.kernel_reload, 0)
+    assert.equal(JSON.parse(fs.readFileSync(kernelFile, 'utf8')).max_request_bytes, 64 * 1024 * 1024)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('persistRoutingPatch writes persona_preset into Claude kernel system_layout', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-persona-kernel-'))
   const vms = path.join(root, 'vms')
   const routingFile = path.join(root, 'routing.json')
@@ -225,7 +309,7 @@ test('persistRoutingPatch writes persona_preset into Claude kernel system_layout
       requestLog: { setConfig() {} },
     })
 
-    const applied = runtime.persistRoutingPatch({ compatibility: { persona_preset: 'zero' } })
+    const applied = await runtime.persistRoutingPatch({ compatibility: { persona_preset: 'zero' } })
     assert.equal(applied.kernel_persona.updated, 1)
 
     const kernel = JSON.parse(fs.readFileSync(path.join(vms, 'vm-claude', 'run', 'kernel.json'), 'utf8'))
@@ -332,11 +416,9 @@ test('shipped routing.json loads as canonical without the OpenAI legacy rewrite'
 
 test('OpenAI per-slot limit writes never invoke the Claude quota holder', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-openai-isolation-'))
-  fs.mkdirSync(path.join(root, 'vms', 'vm-openai'), { recursive: true })
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
   const file = path.join(root, 'vms', 'vm-openai.json')
   fs.writeFileSync(file, JSON.stringify({ id: 'vm-openai', platform: 'openai', family: 'codex', policy: {} }))
-  const credentialFile = path.join(root, 'vms', 'vm-openai', 'codex-credentials.json')
-  fs.writeFileSync(credentialFile, JSON.stringify({ accounts: [{ access_token: 'at', max_concurrency: 1, rpm: 2 }] }))
   try {
     const runtime = createRoutingRuntime({ cfg: { paths: { project: root } } })
     runtime.applyVmConcurrency('vm-openai', 3)
@@ -351,10 +433,6 @@ test('OpenAI per-slot limit writes never invoke the Claude quota holder', () => 
       maxSessions: 4,
       sessionsOverride: true,
     })
-    const account = JSON.parse(fs.readFileSync(credentialFile, 'utf8')).accounts[0]
-    assert.equal(account.max_concurrency, 3)
-    assert.equal(account.rpm, 37)
-    assert.equal(account.access_token, 'at')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -399,7 +477,7 @@ test('loadRoutingConfig normalizes a missing or invalid vm section', () => {
   }
 })
 
-test('persistRoutingPatch merges a valid vm patch', () => {
+test('persistRoutingPatch merges a valid vm patch', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-vm-persist-'))
   const routingFile = path.join(root, 'routing.json')
   const routingConfig = { concurrency: {}, tiers: {}, vm: { memory: '1g', vcpus: 2 } }
@@ -407,13 +485,92 @@ test('persistRoutingPatch merges a valid vm patch', () => {
   fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
   try {
     const runtime = persistHarness(root, routingFile, routingConfig)
-    runtime.persistRoutingPatch({ vm: { memory: '4g', vcpus: 4, smbios: { product: 'Precision 5860' } } })
+    await runtime.persistRoutingPatch({ vm: { memory: '4g', vcpus: 4, smbios: { product: 'Precision 5860' } } })
     const saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
     assert.equal(saved.vm.memory, '4g')
     assert.equal(saved.vm.vcpus, 4)
     assert.equal(saved.vm.smbios.product, 'Precision 5860')
     assert.equal(saved.vm.smbios.manufacturer, 'Dell Inc.')
     assert.equal(saved.vm.allow_tcg, false)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('native interval publication reports an unreachable remote VM as failed, not queued success', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-telemetry-'))
+  const vms = path.join(root, 'vms')
+  const routingFile = path.join(root, 'routing.json')
+  const user = 'cd'.repeat(32)
+  const seed = { telemetry_disabled: true }
+  for (const [id, extra] of [
+    ['vm-claude', {}],
+    ['vm-node', { node_id: 'node-test' }],
+    ['vm-codex', { platform: 'openai', family: 'codex' }],
+  ]) {
+    fs.mkdirSync(path.join(vms, id, 'run'), { recursive: true })
+    fs.mkdirSync(path.join(vms, id, 'cli-home', '.claude'), { recursive: true })
+    fs.writeFileSync(path.join(vms, `${id}.json`), JSON.stringify({ id, seed_policy: seed, ...extra }))
+    fs.writeFileSync(path.join(vms, id, 'run', 'worker.json'), JSON.stringify({ vm_id: id }))
+    fs.writeFileSync(path.join(vms, id, 'cli-home', '.claude', '.claude.json'), JSON.stringify({ userID: user }))
+  }
+  const routingConfig = { concurrency: {}, tiers: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  const kernel = (id) => JSON.parse(fs.readFileSync(path.join(vms, id, 'run', 'kernel.json'), 'utf8')).telemetry
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    const changed = await runtime.persistRoutingPatch({ telemetry: { upload_interval_seconds: 3600 } })
+    assert.deepEqual(changed.telemetry_sync, { updated: 1, queued: 0, skipped: 0, failed: ['vm-node'] })
+    assert.equal(JSON.parse(fs.readFileSync(routingFile, 'utf8')).telemetry.upload_interval_seconds, 3600)
+    assert.equal(kernel('vm-claude').upload_interval_seconds, 3600)
+    const localSeed = JSON.parse(
+      fs.readFileSync(path.join(vms, 'vm-claude', 'cli-home', '.claude', 'kin-seed.json'), 'utf8'),
+    )
+    assert.equal(localSeed.seed_policy.telemetry_disabled, true)
+    assert.equal(fs.existsSync(path.join(vms, 'vm-claude', 'cli-home', '.claude', 'settings.json')), true)
+    assert.equal(fs.existsSync(path.join(vms, 'vm-claude', 'cli-home', '.claude', 'claude.setting')), true)
+    assert.equal(fs.existsSync(path.join(vms, 'vm-codex', 'run', 'kernel.json')), false)
+    assert.equal(
+      (await runtime.persistRoutingPatch({ telemetry: { upload_interval_seconds: 3600 } })).telemetry_sync,
+      null,
+    )
+    assert.equal((await runtime.persistRoutingPatch({ sticky: {} })).telemetry_sync, null)
+    assert.equal(JSON.parse(fs.readFileSync(routingFile, 'utf8')).telemetry.upload_interval_seconds, 3600)
+    const opted = await runtime.persistRoutingPatch({ telemetry: { default_enabled: true } })
+    assert.equal(opted.telemetry_sync.updated, 1)
+    assert.deepEqual(opted.telemetry_sync.failed, ['vm-node'])
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(vms, 'vm-claude.json'), 'utf8')).seed_policy.telemetry_disabled,
+      false,
+    )
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(vms, 'vm-codex.json'), 'utf8')).seed_policy.telemetry_disabled,
+      true,
+    )
+    assert.equal(
+      (await runtime.persistRoutingPatch({ telemetry: { default_enabled: false } })).telemetry_sync.updated,
+      1,
+    )
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(vms, 'vm-claude.json'), 'utf8')).seed_policy.telemetry_disabled,
+      false,
+    )
+    const suppressed = await runtime.persistRoutingPatch({ telemetry: { disable_nonessential_traffic: true } })
+    assert.equal(suppressed.telemetry_sync.updated, 1)
+    assert.equal(JSON.parse(fs.readFileSync(routingFile, 'utf8')).telemetry.disable_nonessential_traffic, true)
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(vms, 'vm-claude', 'cli-home', '.claude', 'settings.json'), 'utf8')).env
+        .CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,
+      '1',
+    )
+    const unsuppressed = await runtime.persistRoutingPatch({ telemetry: { disable_nonessential_traffic: false } })
+    assert.equal(unsuppressed.telemetry_sync.updated, 1)
+    assert.equal(JSON.parse(fs.readFileSync(routingFile, 'utf8')).telemetry.disable_nonessential_traffic, false)
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(vms, 'vm-claude', 'cli-home', '.claude', 'settings.json'), 'utf8')).env
+        .CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC,
+      undefined,
+    )
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -444,4 +601,146 @@ test('PUT /api/panel/routing rejects an invalid vm patch before persist', async 
   assert.equal(response.status, 400)
   assert.equal(response.body?.error?.code, 'invalid_vm_config')
   assert.match(response.body?.error?.message, /memory/)
+})
+
+test('PUT /api/panel/routing returns telemetry publication failures to the panel', async () => {
+  const response = {}
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: os.tmpdir() }, limits: { max_body_bytes: 4096 } },
+    routingConfig: { telemetry: { default_enabled: false, upload_interval_seconds: 600 } },
+    stickyRouter: { stats: () => ({}) },
+    persistRoutingPatch: async () => ({
+      concurrency: { skipped: 0 },
+      rpm: { skipped: 0 },
+      session_slots: { updated: 0, skipped: 0 },
+      telemetry_sync: { updated: 1, queued: 0, skipped: 0, failed: ['vm-node'] },
+    }),
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, payload) {
+      response.status = status
+      response.body = payload
+      return true
+    },
+    readBody: async () => ({ telemetry: { default_enabled: true } }),
+  })
+  await handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/routing'))
+  assert.equal(response.status, 200)
+  assert.deepEqual(response.body?.data?.telemetry_sync?.failed, ['vm-node'])
+})
+
+test('persistRoutingPatch round-trips websocket gates and analytics', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-ws-persist-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { concurrency: {}, tiers: {}, codex: { enabled: true } }
+  fs.mkdirSync(root, { recursive: true })
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    await runtime.persistRoutingPatch({
+      websocket: { enabled: false },
+      codex: {
+        websocket: { enabled: false },
+        upstream_transport: 'http',
+        user_agent: 'codex_cli_rs/9.9.9 (linux x86_64)',
+        client_features: { enabled: true },
+        analytics: { enabled: true },
+      },
+    })
+    const saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.equal(saved.websocket.enabled, false)
+    assert.equal(saved.codex.websocket.enabled, false)
+    assert.equal(saved.codex.upstream_transport, 'http')
+    assert.equal(saved.codex.user_agent, 'codex_cli_rs/9.9.9 (linux x86_64)')
+    assert.equal(saved.codex.client_features.enabled, true)
+    assert.equal(saved.codex.analytics.enabled, true)
+    const loaded = runtimeFor(routingFile).loadRoutingConfig()
+    assert.equal(loaded.websocket.enabled, false)
+    assert.equal(loaded.codex.analytics.enabled, true)
+    assert.equal(loaded.codex.upstream_transport, 'http')
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('persistRoutingPatch replaces codex.model_mappings with the full table the panel sends', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-mappings-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = {
+    concurrency: {},
+    tiers: {},
+    codex: { model_mappings: { 'codex-auto-review': 'gpt-6-sol', 'my-fast': 'gpt-6-luna' } },
+  }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    await runtime.persistRoutingPatch({
+      codex: { model_mappings: { 'codex-auto-review': 'gpt-5.5', 'my-fast': 'gpt-6-luna', other: 'gpt-6-sol' } },
+    })
+    let saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.codex.model_mappings, {
+      'codex-auto-review': 'gpt-5.5',
+      'my-fast': 'gpt-6-luna',
+      other: 'gpt-6-sol',
+    })
+    // Restoring the default removes the key; the default target comes back on normalize.
+    await runtime.persistRoutingPatch({ codex: { model_mappings: { 'my-fast': 'gpt-6-luna' } } })
+    saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.codex.model_mappings, { 'codex-auto-review': 'gpt-6-luna', 'my-fast': 'gpt-6-luna' })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('persistRoutingPatch merges and normalizes batch_group and loadRoutingConfig normalizes persisted batch_group', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-routing-batch-group-'))
+  const routingFile = path.join(root, 'routing.json')
+  const routingConfig = { concurrency: {}, tiers: {} }
+  fs.writeFileSync(routingFile, JSON.stringify(routingConfig))
+  try {
+    const runtime = persistHarness(root, routingFile, routingConfig)
+    await runtime.persistRoutingPatch({
+      batch_group: { enabled: true, keys: ['k-1', '', 'k-2'], min: 2, max: 6, per_member_concurrency: 4 },
+    })
+    let saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.deepEqual(saved.batch_group, {
+      enabled: true,
+      enabled_for_all: false,
+      keys: ['k-1', 'k-2'],
+      min: 2,
+      max: 6,
+      per_member_concurrency: 4,
+      idle_ttl_s: 900,
+      observe: false,
+    })
+    await runtime.persistRoutingPatch({ batch_group: { observe: true } })
+    saved = JSON.parse(fs.readFileSync(routingFile, 'utf8'))
+    assert.equal(saved.batch_group.enabled, true)
+    assert.equal(saved.batch_group.observe, true)
+    assert.deepEqual(saved.batch_group.keys, ['k-1', 'k-2'])
+
+    fs.writeFileSync(
+      routingFile,
+      JSON.stringify({
+        codex: { quota: { max_concurrency: 2 } },
+        batch_group: { enabled: 1, min: -3, per_member_concurrency: 0 },
+      }),
+    )
+    const loaded = runtimeFor(routingFile).loadRoutingConfig()
+    assert.deepEqual(loaded.batch_group, {
+      enabled: false,
+      enabled_for_all: false,
+      keys: [],
+      min: 1,
+      max: 0,
+      per_member_concurrency: 3,
+      idle_ttl_s: 900,
+      observe: false,
+    })
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

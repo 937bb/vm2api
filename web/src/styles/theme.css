@@ -81,34 +81,33 @@
   --status-none-bg: oklch(0.932 0.007 258);
 
   /* 账号等级轴：与状态轴正交。蓝 = Pro，紫 = Max。
-     surface 是整卡底色（与中性 card 差 ~7%，够分辨、不抢状态色）；
-     border 只做 1px；fg 给数字与 badge 文字；实测最低 5.47:1。 */
-  --tier-pro-surface: oklch(0.972 0.014 252);
+     border 只做 1px 行首色条；fg 给数字与 badge 文字；实测最低 5.47:1。 */
   --tier-pro-surface-hover: oklch(0.952 0.02 252);
   --tier-pro-border: oklch(0.8 0.075 252);
   --tier-pro-fg: oklch(0.475 0.142 252);
   --tier-pro-badge-bg: oklch(0.93 0.03 252);
-  --tier-pro-muted: oklch(0.505 0.045 252);
   /* 实心身份 badge。淡底淡字的 pill 在一屏 12 张卡里根本认不出来，
      等级是分类信息，得能被扫到。 */
   --tier-pro-solid: oklch(0.645 0.183 252);
   --tier-pro-solid-fg: oklch(0.16 0.03 252);
-  --tier-max-surface: oklch(0.973 0.017 308);
   --tier-max-surface-hover: oklch(0.953 0.024 308);
   --tier-max-border: oklch(0.775 0.115 308);
   --tier-max-fg: oklch(0.47 0.175 308);
   --tier-max-badge-bg: oklch(0.934 0.036 308);
-  --tier-max-muted: oklch(0.5 0.05 308);
   --tier-max-solid: oklch(0.585 0.284 308);
   --tier-max-solid-fg: oklch(0.99 0.005 308);
   /* GPT / Codex：绿相，和 Pro 蓝 / Max 紫正交。 */
-  --tier-codex-surface: oklch(0.972 0.018 155);
   --tier-codex-surface-hover: oklch(0.952 0.026 155);
   --tier-codex-border: oklch(0.78 0.09 155);
   --tier-codex-fg: oklch(0.42 0.12 155);
-  --tier-codex-muted: oklch(0.5 0.045 155);
   --tier-codex-solid: oklch(0.62 0.16 155);
   --tier-codex-solid-fg: oklch(0.16 0.03 155);
+  /* Gemini：青蓝相，和 Pro 蓝 / Max 紫 / Codex 绿正交。 */
+  --tier-gemini-surface-hover: oklch(0.952 0.024 215);
+  --tier-gemini-border: oklch(0.76 0.095 215);
+  --tier-gemini-fg: oklch(0.42 0.13 215);
+  --tier-gemini-solid: oklch(0.58 0.145 215);
+  --tier-gemini-solid-fg: oklch(0.99 0.005 215);
   /* 调用形式标签（类型列）。Console 用 Anthropic 品牌的陶土橙实心块——它是
      线上绝大多数槽的形式，也是要被一眼认出来的那一类；深色字压在橙底上 6:1。
      OAuth 复用 tier-pro 蓝；API 是白：浅色主题下白底需要描边才成立。 */
@@ -117,10 +116,6 @@
   --lane-api-bg: oklch(1 0 0);
   --lane-api-border: oklch(0.78 0.006 258);
   --lane-api-fg: oklch(0.2 0.01 258);
-  /* 无凭证槽位的卡边框。全局 --border 是为表格与输入框调的，套在卡片上
-     只有 1.26 对比度，卡几乎从页面上消失；等级卡有 1.8+ 的彩色边框撑着，
-     中性卡需要单独提一档才和它们并排成立。 */
-  --tier-none-border: oklch(0.888 0.004 258);
 
   /* 三级文字：用于「累计消耗」这类字段标签。比 muted-foreground 再退一档，
      但仍是正文尺寸，所以照样守 4.5:1（实测 4.95）。 */
@@ -230,35 +225,33 @@
   --status-bad-bg: var(--pink-1);
   --status-none-bg: oklch(0.325 0.01 258);
 
-  --tier-pro-surface: oklch(0.207 0.026 252);
   --tier-pro-surface-hover: oklch(0.238 0.032 252);
   --tier-pro-border: oklch(0.475 0.105 252);
   --tier-pro-fg: oklch(0.8 0.104 252);
   --tier-pro-badge-bg: oklch(0.315 0.052 252);
-  --tier-pro-muted: oklch(0.745 0.032 252);
   --tier-pro-solid: oklch(0.645 0.183 252);
   --tier-pro-solid-fg: oklch(0.15 0.02 252);
-  --tier-max-surface: oklch(0.212 0.032 308);
   --tier-max-surface-hover: oklch(0.243 0.038 308);
   --tier-max-border: oklch(0.49 0.135 308);
   --tier-max-fg: oklch(0.8 0.126 308);
   --tier-max-badge-bg: oklch(0.325 0.06 308);
-  --tier-max-muted: oklch(0.745 0.038 308);
   --tier-max-solid: oklch(0.585 0.284 308);
   --tier-max-solid-fg: oklch(0.99 0.005 308);
-  --tier-codex-surface: oklch(0.207 0.03 155);
   --tier-codex-surface-hover: oklch(0.238 0.038 155);
   --tier-codex-border: oklch(0.46 0.11 155);
   --tier-codex-fg: oklch(0.82 0.11 155);
-  --tier-codex-muted: oklch(0.745 0.035 155);
   --tier-codex-solid: oklch(0.72 0.16 155);
   --tier-codex-solid-fg: oklch(0.14 0.03 155);
+  --tier-gemini-surface-hover: oklch(0.238 0.036 215);
+  --tier-gemini-border: oklch(0.46 0.115 215);
+  --tier-gemini-fg: oklch(0.82 0.11 215);
+  --tier-gemini-solid: oklch(0.72 0.145 215);
+  --tier-gemini-solid-fg: oklch(0.14 0.03 215);
   --lane-console-bg: oklch(0.68 0.13 41);
   --lane-console-fg: oklch(0.16 0.03 41);
   --lane-api-bg: oklch(1 0 0 / 12%);
   --lane-api-border: oklch(1 0 0 / 65%);
   --lane-api-fg: oklch(0.98 0 0);
-  --tier-none-border: oklch(1 0 0 / 15%);
 
   --text-tertiary: oklch(0.655 0.011 258);
   --hairline: oklch(1 0 0 / 11%);

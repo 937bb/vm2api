@@ -20,6 +20,7 @@ import {
   CRS_AGENT_PROMPT_REQUIRED,
   CRS_EMPTY_IDENTITY_TEXT,
   CRS_OFFICIAL_AGENT_PROMPT,
+  CRS_OFFICIAL_CLI_SYSTEM,
   CRS_OFFICIAL_SYSTEM,
   DEFAULT_CACHE_CONTROL_TTL,
   DEFAULT_PERSONA_MODE,
@@ -29,6 +30,7 @@ import {
   wrapMandatoryConstraint,
 } from '../../src/lib/identity/crs-persona.mjs'
 import { DEFAULT_AGENT_STANDING } from '../../src/lib/identity/persona-template.mjs'
+import { OFFICIAL_303_HARNESS } from '../../src/lib/identity/official-profiles.mjs'
 
 const SETTINGS_RADIOS = Object.freeze(['rewrite', 'official_prompt', 'overwrite', 'zero', 'none'])
 
@@ -53,14 +55,21 @@ function firstUser(out) {
 }
 
 function envText(out) {
-  const sys = Array.isArray(out.system) ? out.system : []
-  return String(sys[3]?.text || '')
+  return envTextAt(out)
 }
 
 function envTextAt(out) {
   const sys = Array.isArray(out.system) ? out.system : []
   const block = sys.find((b) => String(b?.text || '').includes('# Environment'))
   return String(block?.text || '')
+}
+
+/** Template presets write Environment as a role=system message, not a top-level system block. */
+function roleSystemEnv(out) {
+  const message = (out.messages || []).find(
+    (m) => m?.role === 'system' && String(m.content || '').startsWith('# Environment'),
+  )
+  return String(message?.content || '')
 }
 
 function persistSettings(file, compatibility) {
@@ -109,10 +118,10 @@ test('settings save rewrite/official_prompt/overwrite/zero/none hot-reads withou
     persistSettings(file, { persona_inject: 'rewrite', persona_park: true, persona_agent: 'default' })
     const rewrite = applyFromSettings(file)
     assert.equal(rewrite.system.length, 4)
-    assert.equal(rewrite.system[1].text, CRS_OFFICIAL_SYSTEM)
-    assert.equal(rewrite.system[2].text, CRS_AGENT_EXPANSION)
-    assert.deepEqual(rewrite.system[2].cache_control, AGENT_EXPANSION_CACHE_CONTROL)
-    assert.ok(!rewrite.system[2].text.includes('# Doing tasks'))
+    assert.equal(rewrite.system[0].text, CRS_OFFICIAL_SYSTEM)
+    assert.equal(rewrite.system[1].text, CRS_AGENT_EXPANSION)
+    assert.deepEqual(rewrite.system[1].cache_control, AGENT_EXPANSION_CACHE_CONTROL)
+    assert.ok(!rewrite.system[1].text.includes('# Doing tasks'))
     assert.match(envText(rewrite), /Timezone: America\/Los_Angeles/)
     assert.ok(!envText(rewrite).includes('You have been invoked'))
     assert.ok(!envText(rewrite).includes('# Text output'))
@@ -124,20 +133,19 @@ test('settings save rewrite/official_prompt/overwrite/zero/none hot-reads withou
 
     persistSettings(file, { persona_inject: 'official_prompt', persona_park: true })
     const official = applyFromSettings(file)
-    assert.equal(official.system.length, 3)
-    assert.equal(official.system[1].text, CRS_OFFICIAL_SYSTEM)
-    assert.match(official.system[2].text, /^# Environment\n - Timezone: /)
+    assert.equal(official.system.length, 2)
+    assert.equal(official.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
     assert.ok(!official.system.some((b) => String(b?.text || '').includes(DEFAULT_AGENT_STANDING)))
     assert.ok(!official.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
-    assert.ok(!official.system.some((b) => b?.text === CRS_OFFICIAL_AGENT_PROMPT))
-    assert.equal(envTextAt(official), '# Environment\n - Timezone: America/Los_Angeles')
+    assert.equal(envTextAt(official), '')
+    assert.equal(roleSystemEnv(official), '')
     assert.match(firstUser(official), /MANDATORY constraints for this turn/)
 
     persistSettings(file, { persona_inject: 'overwrite' })
     const overwrite = applyFromSettings(file)
-    assert.equal(overwrite.system[2].text, CRS_OFFICIAL_AGENT_PROMPT)
-    assert.ok(overwrite.system[2].text.includes('# Doing tasks'))
-    assert.deepEqual(overwrite.system[2].cache_control, { type: 'ephemeral', ttl: DEFAULT_CACHE_CONTROL_TTL })
+    assert.equal(overwrite.system[1].text, CRS_OFFICIAL_AGENT_PROMPT)
+    assert.ok(overwrite.system[1].text.includes('# Doing tasks'))
+    assert.deepEqual(overwrite.system[1].cache_control, { type: 'ephemeral', ttl: DEFAULT_CACHE_CONTROL_TTL })
     assert.match(envText(overwrite), /You have been invoked/)
     assert.match(envText(overwrite), /Timezone: America\/Los_Angeles/)
     assert.match(envText(overwrite), /OS Version: Linux 6\.8\.0-51-generic/)
@@ -145,12 +153,11 @@ test('settings save rewrite/official_prompt/overwrite/zero/none hot-reads withou
 
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'default' })
     const zero = applyFromSettings(file)
-    assert.equal(zero.system.length, 4)
+    assert.equal(zero.system.length, 1)
     assert.match(zero.system[0].text, /x-anthropic-billing-header:/)
-    assert.match(zero.system[0].text, /prompt_version=<You are Anthropic Claude Agent SDK\.>/)
-    assert.equal(zero.system[1].text, CRS_EMPTY_IDENTITY_TEXT)
-    assert.equal(zero.system[2].text, CRS_EMPTY_IDENTITY_TEXT)
-    assert.equal(envTextAt(zero), '# Environment\n - Timezone: America/Los_Angeles')
+    assert.match(zero.system[0].text, /prompt_version=<You are Claude Code, Anthropic's official CLI for Claude\.>/)
+    assert.ok(!zero.system.some((b) => b?.text === CRS_EMPTY_IDENTITY_TEXT))
+    assert.ok(!JSON.stringify(zero).includes('# Environment'))
     assert.ok(!zero.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
     assert.ok(!firstUser(zero).includes('MANDATORY constraints for this turn'))
 
@@ -165,11 +172,11 @@ test('settings save rewrite/official_prompt/overwrite/zero/none hot-reads withou
 test('switching back to rewrite restores short expansion after overwrite', () => {
   withRouting((file) => {
     persistSettings(file, { persona_inject: 'overwrite', persona_park: true })
-    assert.equal(applyFromSettings(file).system[2].text, CRS_OFFICIAL_AGENT_PROMPT)
+    assert.equal(applyFromSettings(file).system[1].text, CRS_OFFICIAL_AGENT_PROMPT)
     persistSettings(file, { persona_inject: 'rewrite' })
     const back = applyFromSettings(file)
-    assert.equal(back.system[2].text, CRS_AGENT_EXPANSION)
-    assert.deepEqual(back.system[2].cache_control, AGENT_EXPANSION_CACHE_CONTROL)
+    assert.equal(back.system[1].text, CRS_AGENT_EXPANSION)
+    assert.deepEqual(back.system[1].cache_control, AGENT_EXPANSION_CACHE_CONTROL)
     assert.ok(!envText(back).includes('You have been invoked'))
   })
 })
@@ -178,29 +185,27 @@ test('persona_agent does not change zero; leftover rewrite agent does not flip d
   withRouting((file) => {
     persistSettings(file, { persona_inject: 'rewrite', persona_agent: 'rewrite' })
     const def = applyFromSettings(file)
-    assert.equal(def.system[2].text, CRS_AGENT_EXPANSION)
-    assert.ok(!def.system[2].text.includes('# Doing tasks'))
+    assert.equal(def.system[1].text, CRS_AGENT_EXPANSION)
+    assert.ok(!def.system[1].text.includes('# Doing tasks'))
 
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'default' })
     const zeroDefault = applyFromSettings(file)
-    assert.equal(zeroDefault.system.length, 4)
+    assert.equal(zeroDefault.system.length, 1)
     assert.match(zeroDefault.system[0].text, /prompt_version=</)
-    assert.equal(zeroDefault.system[1].text, CRS_EMPTY_IDENTITY_TEXT)
-    assert.equal(zeroDefault.system[2].text, CRS_EMPTY_IDENTITY_TEXT)
 
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'rewrite' })
     const full = applyFromSettings(file)
-    assert.equal(full.system.length, 4)
+    assert.equal(full.system.length, 1)
     assert.ok(!full.system.some((b) => b?.text === CRS_OFFICIAL_AGENT_PROMPT))
 
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'minimal' })
     const min = applyFromSettings(file)
-    assert.equal(min.system.length, 4)
+    assert.equal(min.system.length, 1)
     assert.ok(!min.system.some((b) => b?.text === CRS_AGENT_PROMPT_MINIMAL))
 
     persistSettings(file, { persona_inject: 'zero', persona_agent: 'required' })
     const req = applyFromSettings(file)
-    assert.equal(req.system.length, 4)
+    assert.equal(req.system.length, 1)
     assert.ok(!req.system.some((b) => b?.text === CRS_AGENT_PROMPT_REQUIRED))
   })
 })
@@ -216,7 +221,7 @@ test('persona_expansion never drops agent+env; official_tools restores 4 blocks'
     persistSettings(file, { persona_expansion: 'official_tools' })
     const four = applyFromSettings(file)
     assert.equal(four.system.length, 4)
-    assert.equal(four.system[2].text, CRS_AGENT_EXPANSION)
+    assert.equal(four.system[1].text, CRS_AGENT_EXPANSION)
   })
 })
 
@@ -230,7 +235,7 @@ test('persona_park checkbox writes and is hot-read', () => {
   })
 })
 
-test('official Claude Code inbound is unchanged for every settings radio', () => {
+test('official Claude Code inbound follows the settings radio unless passthrough is on', () => {
   const official = {
     system: [
       {
@@ -245,9 +250,11 @@ test('official Claude Code inbound is unchanged for every settings radio', () =>
   withRouting((file) => {
     for (const radio of SETTINGS_RADIOS) {
       persistSettings(file, { persona_inject: radio })
+      const kept = applyCrsUnofficialPersona(official, { routingFile: file, headers, officialClient: true })
+      assert.equal(kept.system[0].text, official.system[0].text)
+      assert.equal(kept.system.length, 1)
       const out = applyCrsUnofficialPersona(official, { routingFile: file, headers })
-      assert.equal(out.system[0].text, official.system[0].text)
-      assert.equal(out.system.length, 1)
+      assert.notEqual(JSON.stringify(out.system ?? null), JSON.stringify(official.system))
     }
   })
 })
@@ -274,11 +281,13 @@ test('zero agent aliases match settings radio values', () => {
   assert.equal(normalizePersonaAgent('required'), 'required')
 })
 
-test('official_prompt attaches caller agent and keeps leftover overlay', () => {
+test('official_prompt puts standing before the 303 harness when enabled and moves leftover into the first user turn', () => {
   withRouting((file) => {
     persistSettings(file, {
       persona_inject: 'official_prompt',
       persona_park: true,
+      persona_block_presets: { official: { harness: true } },
+      persona_env_presets: { official: true },
       agent_standing_presets: { official: true },
     })
     const withAgent = applyFromSettings(file, {
@@ -286,9 +295,10 @@ test('official_prompt attaches caller agent and keeps leftover overlay', () => {
       system: [{ type: 'text', text: CRS_OFFICIAL_AGENT_PROMPT }],
     })
     assert.equal(withAgent.system.length, 4)
-    assert.equal(withAgent.system[2].text, `${DEFAULT_AGENT_STANDING}\n${CRS_OFFICIAL_AGENT_PROMPT}`)
-    assert.deepEqual(withAgent.system[2].cache_control, { type: 'ephemeral', ttl: '1h', scope: 'global' })
-    assert.match(envTextAt(withAgent), /^# Environment\n - Timezone: /)
+    assert.equal(withAgent.system[2].text, `${DEFAULT_AGENT_STANDING}\n${OFFICIAL_303_HARNESS}`)
+    assert.deepEqual(withAgent.system[2].cache_control, { type: 'ephemeral', scope: 'global' })
+    assert.equal(JSON.stringify(withAgent).includes(CRS_OFFICIAL_AGENT_PROMPT.slice(0, 60)), false)
+    assert.match(roleSystemEnv(withAgent), /^# Environment\n/)
 
     const withLeftover = applyFromSettings(file, {
       ...UNOFFICIAL,
@@ -296,9 +306,13 @@ test('official_prompt attaches caller agent and keeps leftover overlay', () => {
     })
     assert.equal(withLeftover.system.length, 4)
     assert.ok(!withLeftover.system.some((b) => b?.text === CRS_AGENT_EXPANSION))
-    assert.ok(!withLeftover.system.some((b) => b?.text === '你是一个高速收费员。'))
-    assert.equal(withLeftover.messages[1].role, 'system')
-    assert.equal(withLeftover.messages[1].content, wrapMandatoryConstraint('你是一个高速收费员。'))
-    assert.match(envTextAt(withLeftover), /^# Environment/)
+    assert.ok(!withLeftover.system.some((b) => String(b?.text || '').includes('你是一个高速收费员。')))
+    assert.ok(
+      firstUser(withLeftover).endsWith(
+        `<system-reminder>\n你是一个高速收费员。\n</system-reminder>\n${UNOFFICIAL.messages[0].content}`,
+      ),
+    )
+    assert.match(firstUser(withLeftover), /MANDATORY constraints for this turn/)
+    assert.match(roleSystemEnv(withLeftover), /^# Environment/)
   })
 })

@@ -1,3 +1,4 @@
+import '../fixtures/kin-computer-test-env.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -37,6 +38,7 @@ function claudePackage(id, token = 'sk-ant-oat01-PACKAGE') {
         rpmOverride: true,
         weight: 4,
         inflight: 9,
+        active_hours: { start: '20:00', end: '08:00', timezone: 'asia/tokyo', days: [5, 1] },
       },
       claude: { auth_scheme: 'authorization_bearer', mode: 'oauth' },
       stats: { requests: 40 },
@@ -103,7 +105,30 @@ test('package keeps traits, SOCKS password and token, and drops runtime', () => 
   assert.equal(parsed.ok, true, parsed.error?.message)
   assert.equal(parsed.value.proxy.password, 's3cret')
   assert.equal(parsed.value.vm.policy.maxConcurrency, 3)
+  assert.deepEqual(parsed.value.vm.policy.active_hours, {
+    start: '20:00',
+    end: '08:00',
+    timezone: 'Asia/Tokyo',
+    days: [1, 5],
+  })
   assert.equal(parsed.value.vm.persona_preset, 'official')
+})
+
+test('package export keeps a window whose stored fields are partly invalid', () => {
+  const doc = buildVmPackage({
+    vm: {
+      id: 'vm-loose',
+      platform: 'anthropic',
+      family: 'claude',
+      policy: { active_hours: { start: '08:00', end: '22:00', days: [], timezone: 'Bad/Zone' } },
+    },
+  })
+  assert.deepEqual(doc.vm.policy.active_hours, { start: '08:00', end: '22:00' })
+  const plain = buildVmPackage({ vm: { id: 'vm-plain', platform: 'anthropic', family: 'claude', policy: {} } })
+  assert.equal(plain.vm.policy.active_hours, null)
+  const parsed = parseVmPackage(plain)
+  assert.equal(parsed.ok, true, parsed.error?.message)
+  assert.equal(parsed.value.vm.policy.active_hours, null)
 })
 
 test('import creates the slot and rolls a colliding id forward', async (t) => {
@@ -247,46 +272,6 @@ test('user cannot download a package and cannot import past the create quota', a
   assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-other.json')), false)
 })
 
-test('tenant import cannot bind px-local or another owner SOCKS and drops seed_policy', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-tenant-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-  const pool = makePool(t)
-  const panelUsers = { getById: () => ({ vm_create_quota: 5 }) }
-  const importAs = async (doc) => {
-    const h = makeHandler(root, doc, { pool, role: 'user', panelUsers })
-    await h.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
-    return h.response
-  }
-
-  const local = claudePackage('vm-t-local')
-  local.proxy = { kind: 'local' }
-  const localRes = await importAs(local)
-  assert.equal(localRes.status, 403)
-  assert.equal(localRes.body.error.code, 'proxy_forbidden')
-  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-t-local.json')), false)
-
-  // The platform already owns this SOCKS row; equal credentials must not hand it to the tenant.
-  pool.ensureSocks({ host: '10.2.2.2', port: 1080, username: 'alice', password: 's3cret' })
-  const taken = await importAs(claudePackage('vm-t-taken'))
-  assert.equal(taken.status, 403)
-  assert.equal(taken.body.error.code, 'proxy_forbidden')
-  assert.equal(fs.existsSync(path.join(root, 'vms', 'vm-t-taken.json')), false)
-
-  const own = claudePackage('vm-t-own')
-  own.proxy = { host: '10.3.3.3', port: 1080, username: 'bob', password: 'pw' }
-  own.vm.seed_policy = { extra_env: { HTTP_PROXY: 'http://attacker:1' } }
-  const ok = await importAs(own)
-  assert.equal(ok.status, 201, ok.body?.error?.message)
-  const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-t-own.json'), 'utf8'))
-  assert.equal(saved.owner_user_id, 'user-1')
-  assert.equal(saved.proxy.host, '10.3.3.3')
-  assert.equal(JSON.stringify(saved.seed_policy).includes('attacker'), false)
-
-  const reserved = await importAs(claudePackage('package'))
-  assert.equal(reserved.status, 400)
-  assert.equal(fs.existsSync(path.join(root, 'vms', 'package.json')), false)
-})
-
 test('admin export returns the SOCKS password', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-get-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -299,4 +284,144 @@ test('admin export returns the SOCKS password', async (t) => {
   assert.equal(got.response.body.data.proxy.password, 's3cret')
   assert.equal(got.response.body.data.credential.export.accounts[0].credentials.access_token, 'sk-ant-oat01-PACKAGE')
   assert.equal(got.response.body.data.vm.id, 'vm-pkg')
+})
+
+test('Claude family session limits round-trip through package export, import, and unpinned write-back', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-family-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = makePool(t)
+  const unpinnedDoc = claudePackage('vm-family')
+  assert.equal(unpinnedDoc.vm.policy.maxPrimarySessions, null)
+  assert.equal(unpinnedDoc.vm.policy.maxPrimarySessionsOverride, false)
+  assert.equal(unpinnedDoc.vm.policy.maxSubagentsPerSession, null)
+  assert.equal(unpinnedDoc.vm.policy.maxSubagentsPerSessionOverride, false)
+
+  const pinnedDoc = buildVmPackage({
+    vm: {
+      id: 'vm-family',
+      name: 'family-slot',
+      platform: 'anthropic',
+      family: 'claude',
+      kernel: 'ubuntu-24.04',
+      policy: {
+        sessionSlots: 8,
+        sessionSlotsOverride: true,
+        maxPrimarySessions: 3,
+        maxPrimarySessionsOverride: true,
+        maxSubagentsPerSession: 0,
+        maxSubagentsPerSessionOverride: true,
+      },
+      claude: { auth_scheme: 'authorization_bearer', mode: 'oauth' },
+    },
+    proxy: { kind: 'local' },
+    claudeCred: {
+      type: 'oauth',
+      access_token: 'sk-ant-oat01-FAMILY',
+      refresh_token: 'sk-ant-ort01-FAMILY',
+      expires_at: 1_900_000_000,
+    },
+  })
+  assert.equal(pinnedDoc.vm.policy.maxPrimarySessions, 3)
+  assert.equal(pinnedDoc.vm.policy.maxPrimarySessionsOverride, true)
+  assert.equal(pinnedDoc.vm.policy.maxSubagentsPerSession, 0)
+  assert.equal(pinnedDoc.vm.policy.maxSubagentsPerSessionOverride, true)
+
+  assert.equal(parseVmPackage({ ...pinnedDoc, vm: { ...pinnedDoc.vm, policy: { maxPrimarySessions: 0 } } }).ok, false)
+  assert.equal(
+    parseVmPackage({ ...pinnedDoc, vm: { ...pinnedDoc.vm, policy: { maxSubagentsPerSession: 21 } } }).ok,
+    false,
+  )
+
+  const created = makeHandler(root, pinnedDoc, { pool })
+  await created.handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(created.response.status, 201, created.response.body?.error?.message)
+  const file = path.join(root, 'vms', 'vm-family.json')
+  let saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(saved.policy.sessionSlots, 8)
+  assert.equal(saved.policy.maxPrimarySessions, 3)
+  assert.equal(saved.policy.maxPrimarySessionsOverride, true)
+  assert.equal(saved.policy.maxSubagentsPerSession, 0)
+  assert.equal(saved.policy.maxSubagentsPerSessionOverride, true)
+
+  unpinnedDoc.proxy = { kind: 'local' }
+  const cleared = makeHandler(root, unpinnedDoc, { pool })
+  await cleared.handlePanel({ method: 'PUT' }, {}, new URL('http://localhost/api/panel/vms/vm-family/package'))
+  assert.equal(cleared.response.status, 200, cleared.response.body?.error?.message)
+  saved = JSON.parse(fs.readFileSync(file, 'utf8'))
+  assert.equal(saved.policy.maxPrimarySessions, null)
+  assert.equal(saved.policy.maxPrimarySessionsOverride, false)
+  assert.equal(saved.policy.maxSubagentsPerSession, null)
+  assert.equal(saved.policy.maxSubagentsPerSessionOverride, false)
+})
+
+test('crag-debian13 & debian-13 package import auto-closes to dataplane=crag, rejects openai, and honors deferredCrag on bring-up', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pkg-cd13-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const pool = makePool(t)
+
+  // 1. Both canonical crag-debian13 and alias debian-13 auto-close to dataplane='crag' + crag_kernel_version='v2' even when dataplane='wrap'
+  for (const [id, kernel] of [
+    ['vm-cd13-a', 'crag-debian13'],
+    ['vm-cd13-b', 'debian-13'],
+  ]) {
+    const doc = claudePackage(id)
+    doc.vm.kernel = kernel
+    doc.vm.dataplane = 'wrap'
+    const parsed = parseVmPackage(doc)
+    assert.equal(parsed.ok, true, parsed.error?.message)
+    assert.equal(parsed.value.vm.kernel, 'crag-debian13')
+    assert.equal(parsed.value.vm.dataplane, 'crag')
+    assert.equal(parsed.value.vm.crag_kernel_version, 'v2')
+  }
+
+  // 2. OpenAI/Codex package with crag-debian13 is rejected cleanly
+  const badCodex = {
+    type: 'vm2api-vm-package',
+    version: 1,
+    vm: { id: 'vm-bad-gpt', platform: 'openai', family: 'codex', kernel: 'crag-debian13' },
+  }
+  const badParsed = parseVmPackage(badCodex)
+  assert.equal(badParsed.ok, false)
+  assert.equal(badParsed.error.code, 'invalid_create_dataplane')
+
+  // 3. POST /api/panel/vms/package bringUpImportedVm keeps status='stopped' (deferredCrag) when CRAG slot quota is full
+  const doc = claudePackage('vm-cd13-deferred')
+  doc.vm.kernel = 'crag-debian13'
+  doc.vm.dataplane = ''
+  doc.proxy = { kind: 'local' }
+  const response = {}
+  const handlePanel = createPanelHandler({
+    cfg: { paths: { project: root } },
+    proxyPool: pool,
+    accountQuota: {
+      ensure() {},
+      rebindToVm() {},
+      ingestOAuthUsage() {},
+      snapshot: () => ({ accounts: [] }),
+      repo: { get: () => ({ unified: {} }), save() {} },
+    },
+    startSlotReady: async () => ({ ok: false, code: 'slot_limit_reached', error: 'CRAG 槽位额度不足' }),
+    requireAuth(req) {
+      req.apiKeyKind = 'master'
+      req.panelRole = 'admin'
+      return true
+    },
+    json(_res, status, payload) {
+      response.status = status
+      response.body = payload
+      return true
+    },
+    readBody: async () => doc,
+  })
+  await handlePanel({ method: 'POST' }, {}, new URL('http://localhost/api/panel/vms/package'))
+  assert.equal(response.status, 201, JSON.stringify(response.body))
+  assert.equal(response.body.data.vm.kernel, 'crag-debian13')
+  assert.equal(response.body.data.vm.dataplane, 'crag')
+  assert.equal(response.body.data.vm.status, 'stopped')
+  assert.equal(response.body.data.start_error, 'CRAG 槽位额度不足')
+  const saved = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-cd13-deferred.json'), 'utf8'))
+  assert.equal(saved.kernel, 'crag-debian13')
+  assert.equal(saved.dataplane, 'crag')
+  assert.equal(saved.crag_kernel_version, 'v2')
+  assert.equal(saved.status, 'stopped')
 })

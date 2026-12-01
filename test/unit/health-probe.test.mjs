@@ -11,6 +11,10 @@ import {
   formatHealthSse,
   healthUnavailableError,
   selectHealthProbeTargets,
+  selectHealthProbeTargetsForModel,
+  canonicalHealthModelKey,
+  listPlatformCatalogModels,
+  resolvePlatformProbeModels,
   createHealthProbeMonitor,
   hasCachedMessage,
   HEALTH_REAL_HEADER,
@@ -19,7 +23,7 @@ import {
   DEFAULT_HEALTH_PROBE,
 } from '../../src/lib/admin/health-probe.mjs'
 
-// The cache/intercept switch ships off, so the intercept cases opt in.
+// The cache switch ships off. Intercept cases opt in.
 const cfg = normalizeHealthProbeConfig({ enabled: true })
 
 const unofficial = { 'user-agent': 'Go-http-client/2.0' }
@@ -52,9 +56,9 @@ function cachedSnap(extra = {}) {
   }
 }
 
-test('probe cache is on by default and can be turned off', () => {
-  assert.equal(DEFAULT_HEALTH_PROBE.enabled, true)
-  assert.equal(normalizeHealthProbeConfig().enabled, true)
+test('probe cache ships off and can be turned on', () => {
+  assert.equal(DEFAULT_HEALTH_PROBE.enabled, false)
+  assert.equal(normalizeHealthProbeConfig().enabled, false)
   assert.equal(normalizeHealthProbeConfig({ enabled: false }).enabled, false)
   // Off means a third-party hello runs a real probe instead of a replay.
   assert.equal(
@@ -71,6 +75,9 @@ test('probe cache is on by default and can be turned off', () => {
 test('normalize fills defaults and clamps', () => {
   const n = normalizeHealthProbeConfig({ interval_sec: 5, real: { outbound_mode: 'rewrite', max_tokens: 0 } })
   assert.equal(n.interval_sec, 30)
+  assert.equal(n.probe_all_slots, false)
+  assert.equal(n.concurrency, 1)
+  assert.equal(normalizeHealthProbeConfig({ probe_all_slots: true, concurrency: 99 }).concurrency, 1)
   assert.equal(n.real.outbound_mode, 'official')
   assert.equal(n.real.prompt, 'hello')
   assert.equal(n.real.max_tokens, 64)
@@ -118,10 +125,10 @@ test('cache_model overrides the cached response model', () => {
   assert.equal(msg.id, cachedBody.id)
 })
 
-test('NewAPI-shaped hi + 16 tokens matches', () => {
+test('hi + 16 tokens matches', () => {
   assert.equal(isHealthShape(unofficial, hiBody, cfg), true)
   assert.equal(isHealthShape(unofficial, { ...hiBody, max_tokens: 64 }, cfg), false)
-  // NewAPI omits stream (Go omitempty) and Accept; must replay JSON, not SSE.
+  // Omitted stream (Go omitempty) and Accept must replay JSON, not SSE.
   assert.equal(isClientStream(hiBody, unofficial), false)
   assert.equal('stream' in hiBody, false)
 })
@@ -142,8 +149,31 @@ test('official Claude Code is never a health shape', () => {
   assert.equal(isHealthShape(headers, body, cfg), false)
 })
 
-test('official UA skipped even without official body', () => {
-  assert.equal(isHealthShape({ 'user-agent': 'claude-cli/2.1.241 (external, sdk-cli)' }, hiBody, cfg), false)
+test('V13: bare official UA spoof is NOT skipped; complete verified CC headers or officialTraffic=true are skipped', () => {
+  assert.equal(isHealthShape({ 'user-agent': 'claude-cli/2.1.241 (external, sdk-cli)' }, hiBody, cfg), true)
+  assert.equal(
+    isHealthShape({ 'user-agent': 'claude-cli/2.1.241 (external, sdk-cli)' }, hiBody, cfg, 'anthropic.messages', {
+      officialTraffic: true,
+    }),
+    false,
+  )
+  const fullHeaders = {
+    'user-agent': 'claude-cli/2.1.321 (external, sdk-cli)',
+    'x-app': 'cli',
+    'anthropic-version': '2023-06-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+    'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14',
+    'x-stainless-lang': 'js',
+    'x-stainless-os': 'Linux',
+    'x-stainless-arch': 'x64',
+    'x-stainless-runtime': 'node',
+    'x-stainless-runtime-version': 'v26.12.1',
+    'x-stainless-package-version': '0.128.0',
+    'x-stainless-retry-count': '0',
+    'x-stainless-timeout': '600',
+    'x-claude-code-session-id': '11111111-2222-4333-8444-555555555555',
+  }
+  assert.equal(isHealthShape(fullHeaders, hiBody, cfg), false)
 })
 
 test('bypass header skips match', () => {
@@ -329,6 +359,122 @@ test('selectHealthProbeTargets uses summary credential flags', () => {
   assert.deepEqual(selectHealthProbeTargets(vms, pinned), [])
 })
 
+test('selectHealthProbeTargets skips slots outside their working window', () => {
+  const now = Date.parse('2026-09-17T12:00:00.000Z')
+  const vms = [
+    {
+      id: 'vm-rest',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      active_hours: { start: '20:00', end: '08:00', timezone: 'UTC' },
+    },
+    {
+      id: 'vm-day',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      active_hours: { start: '08:00', end: '20:00', timezone: 'UTC' },
+    },
+  ]
+  assert.deepEqual(
+    selectHealthProbeTargets(vms, cfg, now).map((v) => v.id),
+    ['vm-day'],
+  )
+})
+
+for (const dataplane of ['crag', 'wrap']) {
+  test(`${dataplane} setup-token import recovers from an empty probe snapshot without another probe`, async () => {
+    const vm = { id: 'vm-01', status: 'running', dataplane, platform: 'anthropic', claude: {} }
+    let probeCalls = 0
+    const monitor = createHealthProbeMonitor({
+      config: { enabled: true, fail_closed: true, real: { vm_ids: [vm.id] } },
+      listTargets: () => [vm],
+      runChat: async () => {
+        probeCalls += 1
+      },
+    })
+    await monitor.runRealProbe()
+    assert.equal(monitor.rawSnapshot().error, 'no_schedulable_credential')
+    assert.equal(monitor.decide(unofficial, hiBody).action, 'fail')
+
+    vm.claude = { mode: 'setup-token', has_access: true, has_refresh: true }
+    assert.equal(monitor.decide(unofficial, hiBody).action, 'pass')
+    vm.schedulable = false
+    assert.equal(monitor.decide(unofficial, hiBody).action, 'fail')
+    assert.equal(probeCalls, 0)
+  })
+}
+
+test('probe_all_slots probes every target but snapshot uses first list success', async () => {
+  const probed = []
+  const monitor = createHealthProbeMonitor({
+    config: { enabled: true, probe_all_slots: true, concurrency: 2, run_on_start: false },
+    listTargets: () => [
+      { id: 'vm-a', schedulable: true, status: 'running', has_token: true },
+      { id: 'vm-b', schedulable: true, status: 'running', has_token: true },
+      { id: 'vm-c', schedulable: true, status: 'running', has_token: true },
+    ],
+    runChat: async (vm) => {
+      probed.push(vm.id)
+      return {
+        ok: true,
+        text: vm.id,
+        vm_id: vm.id,
+        status: 200,
+        model: 'claude-haiku-4-5',
+        body: {
+          id: `msg_${vm.id}`,
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-haiku-4-5',
+          content: [{ type: 'text', text: vm.id }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      }
+    },
+  })
+  await monitor.runRealProbe()
+  assert.deepEqual(probed.sort(), ['vm-a', 'vm-b', 'vm-c'])
+  assert.equal(monitor.rawSnapshot().vm_id, 'vm-a')
+  assert.equal(monitor.rawSnapshot().body.id, 'msg_vm-a')
+  monitor.stop()
+})
+
+test('default probe stops after first success', async () => {
+  const probed = []
+  const monitor = createHealthProbeMonitor({
+    config: { enabled: true, run_on_start: false },
+    listTargets: () => [
+      { id: 'vm-a', schedulable: true, status: 'running', has_token: true },
+      { id: 'vm-b', schedulable: true, status: 'running', has_token: true },
+    ],
+    runChat: async (vm) => {
+      probed.push(vm.id)
+      return {
+        ok: true,
+        text: 'ok',
+        vm_id: vm.id,
+        status: 200,
+        model: 'claude-haiku-4-5',
+        body: {
+          id: 'msg_first',
+          type: 'message',
+          role: 'assistant',
+          model: 'claude-haiku-4-5',
+          content: [{ type: 'text', text: 'ok' }],
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      }
+    },
+  })
+  await monitor.runRealProbe()
+  assert.deepEqual(probed, ['vm-a'])
+  monitor.stop()
+})
+
 test('monitor singleflight writes snapshot and fail_closed decides fail', async () => {
   let calls = 0
   const monitor = createHealthProbeMonitor({
@@ -414,7 +560,7 @@ test('default match tokens stay below default real probe budget', () => {
 
 const cc = "You are Claude Code, Anthropic's official CLI for Claude."
 
-test('sub2api account test shape matches even with a claude-cli UA', () => {
+test('account probe matches even with a claude-cli UA', () => {
   const body = {
     model: 'claude-sonnet-4-5-20250929',
     max_tokens: 1024,
@@ -441,7 +587,7 @@ test('sub2api account test shape matches even with a claude-cli UA', () => {
   assert.equal(isHealthShape(headers, body, off, 'anthropic.messages'), false)
 })
 
-test('new-api and sub2api chat / responses tests without max_tokens match', () => {
+test('chat and responses probes match without max_tokens', () => {
   const chat = { model: 'claude-haiku-4-5', stream: true, messages: [{ role: 'user', content: 'hi' }] }
   assert.equal(isHealthShape(unofficial, chat, cfg, 'openai.chat'), true)
   const responses = {
@@ -505,7 +651,7 @@ test('no openai_model leaves GPT probes to the pool', async () => {
   monitor.stop()
 })
 
-test('streamed shapes satisfy sub2api and new-api stream checks', () => {
+test('health probe streams include protocol-specific completion markers', () => {
   const snap = cachedSnap()
   const chat = formatHealthSse('openai.chat', { model: 'claude-haiku-4-5' }, snap, cfg)
   const chatData = chat.split('\n').filter((l) => l.startsWith('data: '))
@@ -532,4 +678,262 @@ test('streamed shapes satisfy sub2api and new-api stream checks', () => {
 
   const msg = formatHealthSse('anthropic.messages', hiBody, snap, cfg)
   assert.match(msg, /event: message_stop/)
+})
+
+test('three platforms configure and toggle independently without cross-coupling', async () => {
+  const probed = []
+  const monitor = createHealthProbeMonitor({
+    config: {
+      run_on_start: false,
+      anthropic: { enabled: false, models: ['claude-haiku-4-5'] },
+      openai: { enabled: true, interval_sec: 120, cache_ttl_sec: 300, models: ['gpt-5.4', 'gpt-5.4-mini'] },
+      google: { enabled: false, models: ['gemini-3-flash'] },
+    },
+    listTargets: () => [
+      { id: 'vm-claude', platform: 'anthropic', schedulable: true, status: 'running', has_token: true },
+      { id: 'vm-codex', platform: 'openai', schedulable: true, status: 'running', has_token: true },
+    ],
+    runChat: async (vm, real) => {
+      probed.push(`${vm.id}:${real.model}`)
+      return {
+        ok: true,
+        status: 200,
+        text: `ok:${real.model}`,
+        vm_id: vm.id,
+        model: real.model,
+        body: {
+          id: `msg_${real.model}`,
+          content: [{ type: 'text', text: `ok:${real.model}` }],
+          usage: { input_tokens: 2, output_tokens: 2 },
+        },
+      }
+    },
+  })
+
+  const normalized = monitor.getConfig()
+  assert.equal(normalized.enabled, true)
+  assert.equal(normalized.anthropic.enabled, false)
+  assert.equal(normalized.openai.enabled, true)
+  assert.equal(normalized.openai.interval_sec, 120)
+  assert.equal(normalized.openai.cache_ttl_sec, 300)
+  assert.equal(normalized.google.enabled, false)
+
+  await monitor.runRealProbe()
+  // Only OpenAI is enabled; Anthropic and Google must not be probed.
+  assert.deepEqual(probed, ['vm-codex:gpt-5.4', 'vm-codex:gpt-5.4-mini'])
+
+  // OpenAI models hit their own per-model snapshots.
+  const hit54 = monitor.decide(unofficial, { model: 'gpt-5.4', input: 'hi' }, 'openai.responses')
+  assert.equal(hit54.action, 'cache')
+  assert.equal(hit54.snapshot.model, 'gpt-5.4')
+  assert.equal(hit54.snapshot.body.id, 'msg_gpt-5.4')
+
+  const hitMini = monitor.decide(unofficial, { model: 'gpt-5.4-mini', input: 'hi' }, 'openai.responses')
+  assert.equal(hitMini.action, 'cache')
+  assert.equal(hitMini.snapshot.model, 'gpt-5.4-mini')
+  assert.equal(hitMini.snapshot.body.id, 'msg_gpt-5.4-mini')
+
+  // Uncached OpenAI model and disabled Anthropic platform pass through strictly.
+  assert.equal(monitor.decide(unofficial, { model: 'gpt-5.3-codex', input: 'hi' }, 'openai.responses').action, 'pass')
+  assert.equal(monitor.decide(unofficial, hiBody, 'anthropic.messages').action, 'pass')
+
+  const openaiView = monitor.getSnapshots().openai
+  assert.equal(openaiView.total_models, 2)
+  assert.equal(openaiView.ok_models, 2)
+  assert.equal(openaiView.failed_models, 0)
+  assert.deepEqual(
+    openaiView.models.map((m) => m.model),
+    ['gpt-5.4', 'gpt-5.4-mini'],
+  )
+  monitor.stop()
+})
+
+test('strict per-model isolation and alias canonicalization on Anthropic', async () => {
+  const probed = []
+  const monitor = createHealthProbeMonitor({
+    config: {
+      run_on_start: false,
+      anthropic: {
+        enabled: true,
+        models: ['claude-haiku-4-5', 'claude-opus-5-5'],
+      },
+    },
+    listTargets: () => [{ id: 'vm-01', platform: 'anthropic', schedulable: true, status: 'running', has_token: true }],
+    runChat: async (vm, real) => {
+      probed.push(real.model)
+      return {
+        ok: true,
+        status: 200,
+        text: `reply:${real.model}`,
+        vm_id: vm.id,
+        model: real.model,
+        body: {
+          id: `msg_${real.model}`,
+          content: [{ type: 'text', text: `reply:${real.model}` }],
+          usage: { input_tokens: 3, output_tokens: 2 },
+        },
+      }
+    },
+  })
+
+  await monitor.runRealProbe({ platform: 'anthropic' })
+  assert.deepEqual(probed, ['claude-haiku-4-5', 'claude-opus-5-5'])
+
+  // Canonical aliases resolve to the exact model cache.
+  const datedHaiku = monitor.decide(unofficial, { ...hiBody, model: 'claude-haiku-4-5-20251001' }, 'anthropic.messages')
+  assert.equal(datedHaiku.action, 'cache')
+  assert.equal(datedHaiku.snapshot.body.id, 'msg_claude-haiku-4-5')
+
+  const dottedOpus55 = monitor.decide(unofficial, { ...hiBody, model: 'claude-opus-5.5[1m]' }, 'anthropic.messages')
+  assert.equal(dottedOpus55.action, 'cache')
+  assert.equal(dottedOpus55.snapshot.body.id, 'msg_claude-opus-5-5')
+
+  // Unconfigured / different models (even prefix sibling claude-opus-5) must pass through.
+  assert.equal(monitor.decide(unofficial, { ...hiBody, model: 'claude-opus-5' }, 'anthropic.messages').action, 'pass')
+  assert.equal(
+    monitor.decide(unofficial, { ...hiBody, model: 'claude-sonnet-4-6' }, 'anthropic.messages').action,
+    'pass',
+  )
+
+  // Removing a model from config prunes its cached snapshot immediately.
+  monitor.setConfig(
+    {
+      ...monitor.getConfig(),
+      anthropic: { ...monitor.getConfig().anthropic, models: ['claude-haiku-4-5'] },
+    },
+    { restart: false },
+  )
+  assert.equal(monitor.decide(unofficial, { ...hiBody, model: 'claude-opus-5-5' }, 'anthropic.messages').action, 'pass')
+  assert.equal(
+    monitor.decide(unofficial, { ...hiBody, model: 'claude-haiku-4-5' }, 'anthropic.messages').action,
+    'cache',
+  )
+  monitor.stop()
+})
+
+test('all_models mode dynamically resolves enabled models per platform with deduplication', async () => {
+  const anthropicCatalog = listPlatformCatalogModels('anthropic', {
+    listPlatformModels: () => [
+      { id: 'auto', enabled: true, family: 'auto' },
+      { id: 'claude-haiku-4-5-20251001', enabled: true, family: 'haiku' },
+      { id: 'claude-haiku-4-5', enabled: true, family: 'haiku' },
+      { id: 'claude-sonnet-4-6', enabled: true, family: 'sonnet' },
+      { id: 'claude-opus-4-6', enabled: false, family: 'opus' },
+      { id: 'gpt-5.4', enabled: true, family: 'codex' },
+    ],
+  })
+  assert.deepEqual(
+    anthropicCatalog.map((m) => m.id),
+    ['claude-haiku-4-5-20251001', 'claude-sonnet-4-6'],
+  )
+
+  const resolvedOpenai = resolvePlatformProbeModels(
+    'openai',
+    normalizeHealthProbeConfig({ openai: { enabled: true, all_models: true } }),
+    {
+      listPlatformModels: () => [
+        { id: 'gpt-5.4', enabled: true, family: 'codex' },
+        { id: 'gpt-5.4-mini', enabled: true, family: 'codex' },
+        { id: 'gpt-5.3-codex', enabled: false, family: 'codex' },
+      ],
+    },
+  )
+  assert.deepEqual(resolvedOpenai, ['gpt-5.4', 'gpt-5.4-mini'])
+  assert.equal(
+    canonicalHealthModelKey('anthropic', 'claude-haiku-4-5'),
+    canonicalHealthModelKey('anthropic', 'claude-haiku-4-5-20251001'),
+  )
+})
+
+test('per-model slot gating respects allowed_models and fable_requires_max', async () => {
+  const vms = [
+    {
+      id: 'vm-pro',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      account_tier: 'pro',
+      allowed_models: ['claude-haiku-4-5-20251001'],
+    },
+    {
+      id: 'vm-max',
+      platform: 'anthropic',
+      schedulable: true,
+      status: 'running',
+      has_token: true,
+      account_tier: 'max',
+    },
+  ]
+  const multiCfg = normalizeHealthProbeConfig({
+    anthropic: { enabled: true, models: ['claude-haiku-4-5', 'claude-fable-5'] },
+  })
+  assert.deepEqual(
+    selectHealthProbeTargetsForModel(vms, multiCfg, 'anthropic', 'claude-haiku-4-5', Date.now(), {
+      fableRequiresMax: true,
+    }).map((v) => v.id),
+    ['vm-pro', 'vm-max'],
+  )
+  assert.deepEqual(
+    selectHealthProbeTargetsForModel(vms, multiCfg, 'anthropic', 'claude-fable-5', Date.now(), {
+      fableRequiresMax: true,
+    }).map((v) => v.id),
+    ['vm-max'],
+  )
+
+  const calls = []
+  const monitor = createHealthProbeMonitor({
+    config: { run_on_start: false, anthropic: { enabled: true, models: ['claude-fable-5'] } },
+    getFableRequiresMax: () => true,
+    listTargets: () => vms,
+    runChat: async (vm, real) => {
+      calls.push(`${vm.id}:${real.model}`)
+      return {
+        ok: true,
+        status: 200,
+        text: 'fable-ok',
+        vm_id: vm.id,
+        model: real.model,
+        body: {
+          id: 'msg_fable',
+          content: [{ type: 'text', text: 'fable-ok' }],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      }
+    },
+  })
+  await monitor.runRealProbe({ platform: 'anthropic' })
+  assert.deepEqual(calls, ['vm-max:claude-fable-5'])
+  monitor.stop()
+})
+
+test('runRealProbe supports single-model targeted reprobe', async () => {
+  const probed = []
+  const monitor = createHealthProbeMonitor({
+    config: {
+      run_on_start: false,
+      anthropic: { enabled: true, models: ['claude-haiku-4-5', 'claude-sonnet-4-6'] },
+    },
+    listTargets: () => [{ id: 'vm-01', platform: 'anthropic', schedulable: true, status: 'running', has_token: true }],
+    runChat: async (vm, real) => {
+      probed.push(real.model)
+      return {
+        ok: true,
+        status: 200,
+        text: real.model,
+        vm_id: vm.id,
+        model: real.model,
+        body: { id: `msg_${real.model}_${probed.length}`, content: [{ type: 'text', text: real.model }] },
+      }
+    },
+  })
+  await monitor.runRealProbe({ platform: 'anthropic' })
+  assert.deepEqual(probed, ['claude-haiku-4-5', 'claude-sonnet-4-6'])
+
+  probed.length = 0
+  const single = await monitor.runRealProbe({ platform: 'anthropic', model: 'claude-sonnet-4-6' })
+  assert.deepEqual(probed, ['claude-sonnet-4-6'])
+  assert.equal(single.ok, true)
+  assert.equal(single.model, 'claude-sonnet-4-6')
+  monitor.stop()
 })

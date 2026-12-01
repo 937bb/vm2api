@@ -1,6 +1,7 @@
 import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import { pct } from '@/lib/format'
+import { geminiAccountStatus } from '@/lib/gemini-account-status'
 import { isCodexVm } from '@/lib/vm-kind'
 
 function credTextOf(vm: Vm): { text: string; key: string; tone: string } {
@@ -59,8 +60,11 @@ const USAGE_PROBE_SOURCES = new Set([
   'messages-headers',
 ])
 
+// OpenAI/codex revocations surface as error.code "token_revoked" /
+// "Encountered invalidated oauth token for user" — the same grant death
+// as Anthropic's "token has been revoked", spelled differently.
 const GRANT_DEATH =
-  /credential_refresh_failed|oauth_revoked|oauth_invalid_grant|invalid_grant/i
+  /credential_refresh_failed|oauth_revoked|oauth_invalid_grant|invalid_grant|token_revoked|invalidated oauth token/i
 
 function isTestChatProbe(vm: Vm): boolean {
   return TEST_PROBE_SOURCES.test(String(vm.last_probe?.source || ''))
@@ -123,7 +127,7 @@ function grantRevoked(vm: Vm): boolean {
       ? null
       : vm.availability?.reason,
   ]
-  return /access token has been revoked|token has been revoked|oauth_revoked/i.test(
+  return /access token has been revoked|token has been revoked|token_revoked|invalidated oauth token|oauth_revoked/i.test(
     bits.filter(Boolean).join(' ')
   )
 }
@@ -239,7 +243,7 @@ export function vmCircuitTitle(vm: Vm | undefined, now = Date.now()): string {
   if (c.state === 'half_open')
     return '熔断半开 · 下一个请求作为探测，成功即恢复'
   const sec = Math.max(1, Math.ceil(c.left / 1000))
-  return `熔断中 · 连续 ${c.failures}/${c.threshold} 次 5xx · ${sec}s 后放行探测`
+  return `熔断中 · 连续 ${c.failures}/${c.threshold} 次 400/403/5xx · ${sec}s 后放行探测`
 }
 
 function circuitTone(vm: Vm | undefined): StatusTone | null {
@@ -262,16 +266,60 @@ export function vmCooldown(
   }
 }
 
-/** Claude 席位悬浮说明：宽限与等并发都是 `seats_used` / `queue_depth` 的子集。 */
+/** Claude 席位悬浮说明：`seats_grace` 只在重启交接的短窗口里出现。 */
 export function seatTitle(vm: Vm): string {
+  if (vm.gemini)
+    return `控制面在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（账号并发上限）；不含外部直连 worker 请求，不等于物理执行位或排队数`
   const used = Number(vm.seats_used) || 0
-  const grace = Number(vm.seats_grace) || 0
+  const held = Number(vm.seats_grace) || 0
   const queued = Number(vm.queue_depth) || 0
   const conc = Number(vm.conc_waiting) || 0
   const parts = [`席位 ${used}/${Number(vm.seats_max) || 0}`]
-  if (grace) parts.push(`宽限保留 ${grace}`)
+  if (held) parts.push(`交接 ${held}`)
+  const sessions = Array.isArray(vm.seat_sessions) ? vm.seat_sessions : []
+  if (sessions.length) {
+    const labels = sessions
+      .slice()
+      .sort((a, b) => Number(a.index) - Number(b.index))
+      .map((seat) => {
+        const id = String(seat.session_id || '')
+        const short = id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
+        const state =
+          seat.state === 'active'
+            ? '进行中'
+            : seat.state === 'held'
+              ? '交接'
+              : '占用'
+        const children =
+          seat.subagents_max == null
+            ? ''
+            : ` 子代理 ${seat.subagents_running ?? 0}/${seat.subagents_max} 排队 ${seat.subagents_queued ?? 0}`
+        return `#${Number(seat.index)} ${short || '—'} ${state}${children}`
+      })
+    parts.push(labels.join(' · '))
+  }
   if (queued) parts.push(`排队 ${queued}${conc ? `（等并发 ${conc}）` : ''}`)
   return parts.join(' · ')
+}
+
+/**
+ * 这台 VM 正在处理的请求数。
+ * 有逐席 session 时只加总正在请求的席位（`active`，或 `inflight > 0`）。
+ * 重启交接的 `held` 不算。`inflight` 为 0 但状态已是 active 时记 1。
+ * 没有逐席明细（Codex）才回退 VM 级 `inflight`。
+ * `session_active` 是空闲对话窗口，不能当成请求中。
+ */
+export function vmRequestingCount(
+  vm: Pick<Vm, 'seat_sessions' | 'inflight'>
+): number {
+  if (!Array.isArray(vm.seat_sessions)) return Number(vm.inflight) || 0
+  let total = 0
+  for (const seat of vm.seat_sessions) {
+    const inflight = Number(seat.inflight) || 0
+    if (inflight > 0) total += inflight
+    else if (seat.state === 'active') total += 1
+  }
+  return total
 }
 
 export function vmCooldownTitle(vm: Vm): string {
@@ -283,13 +331,17 @@ export function vmCooldownTitle(vm: Vm): string {
 }
 
 export function accountStatus(vm: Vm | undefined): StatusTone {
+  if (vm?.gemini)
+    return geminiAccountStatus(vm.gemini, vm.unschedulable_text).tone
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return invalidCredTone(vm)
+  const unschedulable = unschedulableTone(vm)
+  if (unschedulable) return { ...unschedulable, label: unschedulable.text }
   const restricted = restrictionTone(vm)
   if (restricted) return { ...restricted, label: restricted.text }
 
   if (vm?.availability?.key && !probeTaintedAvailability(vm)) {
     const a = vm.availability
-    // 6 个 key 的完整映射，对齐 index.html 的 accountStatus。
+    // 8 个 key 的完整映射，对齐 index.html 的 accountStatus。
     const fallback: Record<typeof a.key, string> = {
       none: '无凭证',
       ok: '可用',
@@ -298,6 +350,7 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
       quota: '额度限制',
       drain: '临近闸线',
       bad: '无效凭证',
+      rest: '休息时段',
     }
     // 与 poolStatus 同口径：off 只表达调度意图，凭证死活先于它判。
     if (a.key === 'off') {
@@ -311,7 +364,7 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
         ? 'ok'
         : a.key === 'quota'
           ? 'warn'
-          : a.key === 'cool' || a.key === 'drain'
+          : a.key === 'cool' || a.key === 'drain' || a.key === 'rest'
             ? 'caution'
             : a.key === 'off'
               ? 'off'
@@ -406,8 +459,10 @@ export function accountStatus(vm: Vm | undefined): StatusTone {
  * `accountStatus` 的 revoke 分支截走了，不会走到这里。
  */
 export function credentialStatus(vm: Vm | undefined): StatusTone {
+  if (vm?.gemini) return geminiAccountStatus(vm.gemini).authorization
   const base = accountStatus(vm)
-  if (base.key !== 'off') return base
+  // 休息时段同理是调度意图（排班），不是凭证状态。
+  if (base.key !== 'off' && base.key !== 'rest') return base
   if (!vm?.has_token) return { cls: 'none', key: 'none', text: '无凭证' }
   const exp = credExpiry(vm)
   if (exp.cls === 'bad') return { cls: 'bad', key: 'bad', text: '已过期' }
@@ -419,7 +474,7 @@ export function credentialStatus(vm: Vm | undefined): StatusTone {
 function leftoverQuotaOff(vm: Vm | undefined): boolean {
   if (!vm || vm.schedulable !== false || vm.schedule_manual === true)
     return false
-  return /^(quota_5h|quota_7d)/.test(String(vm.schedule_disabled_reason || ''))
+  return /^quota_\d+[mhd]/.test(String(vm.schedule_disabled_reason || ''))
 }
 
 /** 额度 / 429 / 冷却写成受限，不是操作员关。含未迁完的 leftover quota-off。 */
@@ -428,11 +483,26 @@ export function isRestrictedSchedule(vm: Vm | undefined): boolean {
   return vm.schedule_state === 'restricted' || leftoverQuotaOff(vm)
 }
 
-export function scheduleStateLabel(vm: Vm | undefined): '开' | '受限' | '关' {
+export type ScheduleStateLabel = '开' | '受限' | '关' | '不可调度'
+
+export function scheduleStateLabel(vm: Vm | undefined): ScheduleStateLabel {
   if (!vm) return '关'
+  if (vm.schedule_state === 'unschedulable') return '不可调度'
   if (isRestrictedSchedule(vm)) return '受限'
   if (vm.schedule_state === 'off' || vm.schedulable === false) return '关'
   return '开'
+}
+
+/**
+ * 不可调度：确定性错误（凭证失效、组织禁用、代理 / 启动失败、熔断升级），
+ * 只能人工「调度开」或修复动作开回。文案取后端归因表。
+ */
+export function unschedulableTone(vm: Vm | undefined): StatusTone | null {
+  if (vm?.schedule_state !== 'unschedulable') return null
+  // 从没导入过凭证的库存槽仍归「未使用」，不算出错。
+  if (vm.unschedulable_reason === 'no_credential' && !vm.has_token) return null
+  const why = vm.unschedulable_text || vm.unschedulable_reason || '错误'
+  return { key: 'unschedulable', text: `不可调度 · ${why}`, cls: 'bad' }
 }
 
 export function restrictionUntilOf(vm: Vm | undefined): number | null {
@@ -446,6 +516,12 @@ export function restrictionUntilOf(vm: Vm | undefined): number | null {
 /** 详情冷却格与限制态共用同一套文案，不另起一套冷却系统。 */
 export function restrictionCopy(vm: Vm | undefined): string {
   if (!vm) return '无限制'
+  const unschedulable = unschedulableTone(vm)
+  if (unschedulable) {
+    const detail = vm.unschedulable_detail || {}
+    const message = String(detail.message || detail.raw || '').trim()
+    return message ? `${unschedulable.text}：${message}` : unschedulable.text
+  }
   const restricted = restrictionTone(vm)
   if (restricted) return restricted.text
   if (vmCooldown(vm)) return restrictionLabel(vm, '冷却中')
@@ -453,6 +529,7 @@ export function restrictionCopy(vm: Vm | undefined): string {
 }
 
 function restrictionLabel(vm: Vm, fallback: string): string {
+  if (vm.restriction_text) return vm.restriction_text
   const raw = String(vm.availability?.text || '').trim()
   if (raw && raw !== '调度关' && vm.availability?.key !== 'off') return raw
   const reason = String(
@@ -463,6 +540,8 @@ function restrictionLabel(vm: Vm, fallback: string): string {
   )
   if (/quota_5h/.test(reason)) return '5h 限制'
   if (/quota_7d/.test(reason)) return '7d 限制'
+  const customQuota = reason.match(/quota_(\d+[mhd])/)
+  if (customQuota) return `${customQuota[1]} 限制`
   return fallback
 }
 
@@ -472,6 +551,38 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     const reason = String(
       vm.restriction_reason || vm.availability?.reason || ''
     )
+    // 只拦新会话（席位满 / 对话窗口满 / 临近闸线）：已入座会话照常在跑。
+    if (vm.restriction_scope === 'new_session') {
+      return {
+        key: /draining/.test(reason) ? 'drain' : 'seats',
+        text: restrictionLabel(vm, '席位满'),
+        cls: 'caution',
+      }
+    }
+    if (/^circuit_/.test(reason)) {
+      return {
+        key: 'circuit',
+        text: restrictionLabel(vm, '熔断中'),
+        cls: 'bad',
+      }
+    }
+    // 内核故障（自动恢复预算耗尽）不是额度问题：用红色与「额度限制」区分，
+    // 提示运维去详情页诊断，而不是等窗口重置。
+    if (/^kernel_faulted$/.test(reason)) {
+      return {
+        key: 'kernel_fault',
+        text: restrictionLabel(vm, '内核故障'),
+        cls: 'bad',
+      }
+    }
+    // 休息时段是操作员排班，不是上游冷却：单独成态，别引人去点「清冷却」。
+    if (vm.availability?.key === 'rest' || /rest_period/.test(reason)) {
+      return {
+        key: 'rest',
+        text: restrictionLabel(vm, '休息时段'),
+        cls: 'caution',
+      }
+    }
     if (
       vm.availability?.key === 'cool' ||
       /cool|rate_limited|account_quota/i.test(reason)
@@ -500,14 +611,18 @@ function seatsFullTone(vm: Vm | undefined): StatusTone | null {
 }
 
 /**
- * 状态优先级：吊销/废票 → 额度上限 / 门禁（受限）→ 503 熔断 → 调度关 →
- * 临近闸线 → 席位满 → 其余。受限与调度关互斥（后端 triad 先判调度关）。
- * 临近闸线仍在接单，所以排在熔断之后：熔断中的槽确实不接单，要让人看见。
+ * 状态优先级：吊销/废票 → 不可调度 → 受限（额度 / 门禁 → 熔断 → 冷却 →
+ * 临近闸线 → 席位满，后端 `resolveSlotState` 已排好）→ 调度关 → 其余。
+ * 受限、不可调度与调度关互斥（后端先判调度关）。
  */
 export function poolStatus(vm: Vm | undefined): StatusTone {
+  if (vm?.gemini)
+    return geminiAccountStatus(vm.gemini, vm.unschedulable_text).tone
   // 吊销 / 废票先判：它可能同时带着 off / quota 的 availability.key，照 key
   // 判会显示成「调度关」，把真正的死因盖掉。
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return invalidCredTone(vm)
+  const unschedulable = unschedulableTone(vm)
+  if (unschedulable) return unschedulable
   const restricted = restrictionTone(vm)
   if (restricted) return restricted
   // 调度关优先于熔断：操作员关掉的槽不显示熔断。
@@ -539,6 +654,8 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
     if (a.key === 'quota') {
       return { key: 'quota', text: a.text || '额度限制', cls: 'warn' }
     }
+    if (a.key === 'rest')
+      return { key: 'rest', text: a.text || '休息时段', cls: 'caution' }
     if (a.key === 'cool' || vmCooldown(vm))
       return { key: 'cool', text: a.text || '冷却中', cls: 'caution' }
     if (a.key === 'drain')
@@ -591,6 +708,8 @@ export function poolStatus(vm: Vm | undefined): StatusTone {
  * 完整判定链（revoke 先于一切）。号池额度卡与本口径共用同一谓词。
  */
 export function accountUsable(vm: Vm | undefined): boolean {
+  // Gemini host evidence does not establish generic pool availability.
+  if (vm?.gemini) return false
   return Boolean(vm?.has_token) && credentialStatus(vm).cls !== 'bad'
 }
 
@@ -598,8 +717,9 @@ export function vmRunning(vm: Vm | undefined): boolean {
   if (!vm) return false
   const s = String(vm.status || '').toLowerCase()
   if (s === 'stopped' || s === 'dead' || s === 'disabled') return false
-  if (!vm.has_token) return false
-  return Boolean(vm.active || s === 'running' || s === 'ok' || !s)
+  return Boolean(
+    vm.active || s === 'running' || s === 'ok' || (!s && vm.has_token)
+  )
 }
 
 /** Same mapping as codex-proxy-rs `plan_type_display`; unknown raw values pass through. */
@@ -646,26 +766,53 @@ export function claudeTier(vm: Vm | undefined): StatusTone {
   if (isCodexVm(vm)) {
     if (!vm?.has_token)
       return { key: 'none', label: '—', cls: 'none', text: '—' }
-    const plan = openaiPlanLabel(vm?.plan_type)
+    const plan = openaiPlanLabel(vm?.plan_type || vm?.chatgpt_plan_type)
     return { key: 'codex', label: plan, cls: 'codex', text: plan }
   }
   if (!vm?.has_token) return { key: 'none', label: '—', cls: 'none', text: '—' }
-  if (vm.usage_has_fable === false)
-    return { key: 'pro', label: 'Pro', cls: 'pro', text: 'Pro' }
-  const raw = String(vm.account_tier || '').toLowerCase()
-  const oi = vm.utilization_7d_oi
-  const oiN =
-    oi == null ? null : Number(oi) > 1.5 ? Number(oi) / 100 : Number(oi)
-  const realFable =
-    vm.usage_has_fable === true ||
-    (oiN != null && Boolean(vm.reset_7d_oi || oiN < 1))
-  // Usage 里有 Fable 就是 Max。落盘 pro / hop 403 不能盖掉。
-  // 没有套餐证据时不要画成 Pro，否则 Max 探测未完成的槽会一直显示 Pro。
-  if (realFable || raw === 'max')
-    return { key: 'max', label: 'Max', cls: 'max', text: 'Max' }
-  if (raw === 'pro')
-    return { key: 'pro', label: 'Pro', cls: 'pro', text: 'Pro' }
-  return { key: 'pro', label: 'Pro', cls: 'pro', text: 'Pro' }
+  // Legacy account_tier may come from Fable usage or a default Pro policy.
+  let raw = String(vm.subscription_type || '')
+    .trim()
+    .toLowerCase()
+  const profileTier = String(vm.account_tier || '')
+    .trim()
+    .toLowerCase()
+  if (
+    vm.account_tier_source === 'profile' &&
+    (profileTier === 'pro' || profileTier === 'max')
+  ) {
+    raw = profileTier
+  } else if (
+    (!raw || raw === 'free' || raw === 'pro') &&
+    /(?:^|_)claude_max(?:_|$)/i.test(String(vm.rate_limit_tier || ''))
+  ) {
+    // Imported credentials may carry a default Pro subscription.
+    raw = 'max'
+  }
+  const labels: Record<string, string> = {
+    free: 'Free',
+    pro: 'Pro',
+    max: 'Max',
+    team: 'Team',
+    enterprise: 'Enterprise',
+  }
+  let label = Object.prototype.hasOwnProperty.call(labels, raw)
+    ? labels[raw]
+    : ''
+  if (!label)
+    return { key: 'unknown', label: '未识别', cls: 'none', text: '未识别' }
+  if (raw === 'max') {
+    const multiplier = String(vm.rate_limit_tier || '').match(
+      /(?:^|_)claude_max_(5x|20x)(?:_|$)/i
+    )?.[1]
+    if (multiplier) label += ` ${multiplier.toLowerCase()}`
+  }
+  return {
+    key: raw,
+    label,
+    cls: raw === 'max' || raw === 'pro' ? raw : 'none',
+    text: label,
+  }
 }
 
 export function vmBuckets(vms: Vm[]) {
@@ -682,17 +829,31 @@ export function vmBuckets(vms: Vm[]) {
 }
 
 export type FleetGroup =
-  'pool' | 'restricted' | 'off' | 'none' | 'bad' | 'revoke'
+  | 'pool'
+  | 'restricted'
+  | 'off'
+  | 'none'
+  | 'bad'
+  | 'revoke'
+  | 'unschedulable'
+  | 'pending'
+  | 'host_failed'
+  | 'quota_exhausted'
+  | 'host_verified'
 
 /** Coarse fleet grouping for the VM list. 受限 is the triad, not 5h/7d warning. */
 export function fleetGroup(vm: Vm): FleetGroup {
+  if (vm.gemini)
+    return geminiAccountStatus(vm.gemini, vm.unschedulable_text).group
   const status = poolStatus(vm)
   const k = status.key
   if (k === 'revoke') return 'revoke'
   if (k === 'bad') return 'bad'
+  if (k === 'unschedulable') return 'unschedulable'
   if (k === 'none') return 'none'
   if (k === 'off') return 'off'
-  if (isRestrictedSchedule(vm) || k === 'cool') return 'restricted'
+  if (isRestrictedSchedule(vm) || k === 'cool' || k === 'rest')
+    return 'restricted'
   if (k === 'quota' && !/警告/.test(String(status.text || '')))
     return 'restricted'
   return 'pool'
@@ -707,6 +868,11 @@ export function fleetCounts(vms: Vm[]): Record<FleetGroup | 'all', number> {
     none: 0,
     bad: 0,
     revoke: 0,
+    unschedulable: 0,
+    pending: 0,
+    host_failed: 0,
+    host_verified: 0,
+    quota_exhausted: 0,
   }
   for (const vm of vms) c[fleetGroup(vm)] += 1
   return c
@@ -719,8 +885,9 @@ export function fleetCounts(vms: Vm[]): Record<FleetGroup | 'all', number> {
  * 都得沉到列表底部，不该混在还能用的槽位中间。
  */
 export function vmCredDead(vm: Vm): boolean {
+  if (vm.gemini) return vm.gemini.auth_state === 'reauth_required'
   const g = fleetGroup(vm)
-  return g === 'bad' || g === 'revoke'
+  return g === 'bad' || g === 'revoke' || g === 'unschedulable'
 }
 
 /**
@@ -731,6 +898,10 @@ export function vmCredDead(vm: Vm): boolean {
  * 谁更新谁代表这台槽最后一次「有动静」。都没有则回 0，排到本组最后。
  */
 export function vmFailedAt(vm: Vm): number {
+  // 已记录失效时刻（吊销/不可调度）就用它；否则 last_probe 每次探测都会刷新，
+  // 死号会一直显示「刚刚」。
+  const recorded = Date.parse(String(vm.unschedulable_at || ''))
+  if (Number.isFinite(recorded)) return recorded
   const stamps: unknown[] = [
     vm.last_probe?.at,
     vm.refreshed_at,
@@ -822,7 +993,7 @@ export function localProxyOptsFromProxy(
 
 function isLocalProxyRef(proxy: ProxyRef): boolean {
   return (
-    proxy.id === 'px-local' ||
+    String(proxy.id || '').startsWith('px-local') ||
     proxy.scheme === 'local' ||
     proxy.kind === 'local' ||
     proxy.host === 'local'

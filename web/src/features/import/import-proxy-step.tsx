@@ -16,6 +16,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { StatusMark } from '@/components/status-mark'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
+  localProxyFitsNode,
   proxyBindLimit,
   proxyBoundIds,
   proxyIsInvalid,
@@ -50,11 +51,11 @@ function parseSocksHint(text: string): { host: string; port: string } | null {
       .find(Boolean) || ''
   if (!line) return null
   try {
-    if (/^socks5h?:\/\//i.test(line)) {
+    if (/^(socks5h?|http):\/\//i.test(line)) {
       const url = new URL(line)
       return {
         host: url.hostname.replace(/^\[|\]$/g, ''),
-        port: url.port || '1080',
+        port: url.port || (url.protocol === 'http:' ? '80' : '1080'),
       }
     }
     const bracketed = line.match(/^(\[[^\]]+\]):(\d+)/)
@@ -102,7 +103,11 @@ export function ImportProxyStep({
   )
   // 「马上能用的排前面」——健康 → 有余位 → 余位多 → 延迟低。原始顺序是后端
   // 的入库序，直接铺出来会把失效和绑满的混在中间，选起来要靠眼睛筛。
-  const options = sortedProxiesByAvailability(proxies, vmId, poolLimit)
+  // 本地代理每台 VPS 一条，只列本槽所在机器的那条（绑错机器网关会拒）。
+  const options = sortedProxiesByAvailability(proxies, vmId, poolLimit).filter(
+    (p) =>
+      localProxyFitsNode(p, nodeId === undefined ? undefined : nodeId || null)
+  )
   const bound = proxies.find((p) => proxyBoundIds(p).includes(vmId)) || null
   const labelOpts = useLocalProxyLabelOpts(nodeId)
 
@@ -246,7 +251,9 @@ export function ImportProxyStep({
           ref={pasteRef}
           rows={2}
           aria-label='粘贴 SOCKS5'
-          placeholder={'host:port:user:pass\nsocks5://user:pass@host:1080'}
+          placeholder={
+            'host:port:user:pass\nsocks5://user:pass@host:1080\nhttp://user:pass@host:8080'
+          }
           onBlur={() => void flushPaste()}
         />
         <Button

@@ -1,17 +1,32 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import {
   mapUpstreamError,
+  passthroughUpstreamError,
+  rewriteClient503To429,
   rewritePoolErrorForClient,
+  classify503Subcategory,
   poolErrorKind,
   retryAfterSeconds,
   isWrapConnectionError,
   isUsagePolicyErrorMessage,
+  isThirdPartyClientMessage,
+  isUnanswerablePromptMessage,
+  makeRefusalGuardError,
   isAssistantMessageBody,
   isCompleteAssistantMessage,
   isIncompleteAssistantMessage,
   finalizeAssembledAssistantHop,
   mergeAssembledAssistantHop,
+  sanitizeErrorToken,
+  sanitizeErrorDetailsForLog,
+  resolveLoggedErrorCode,
+  extractErrorLogFields,
+  extractCragLicenseCode,
+  isCragLicenseInvalidResult,
+  sanitizeClientLicenseInvalidError,
+  CLIENT_OVERLOAD_429_MESSAGE,
   CLIENT_POOL_BUSY_MESSAGE,
   CLIENT_POOL_UNAVAILABLE_MESSAGE,
 } from '../../src/lib/core/errors.mjs'
@@ -24,6 +39,15 @@ test('an empty pool is a 503 "no available account", never a load message', () =
   assert.equal(mapped.body.error.code, 'pool_unavailable')
   assert.equal(mapped.body.error.message, CLIENT_POOL_UNAVAILABLE_MESSAGE)
   assert.equal(mapped.body.error.details, undefined)
+})
+
+test('CRAG host quota rejections stay distinct permission errors', () => {
+  for (const code of ['license_crag_host_over_quota', 'license_crag_host_usage_unverified']) {
+    const error = { type: 'permission_error', code, message: 'CRAG host capacity check failed' }
+    const result = rewritePoolErrorForClient(mapUpstreamError(403, { error }))
+    assert.equal(result.status, 403)
+    assert.deepEqual(result.body.error, error)
+  }
 })
 
 test('real capacity exhaustion and queue timeout are a 529 overloaded_error with retry-after', () => {
@@ -275,7 +299,7 @@ test('wrap Connection error is not upstream', () => {
   assert.notEqual(mapped.body.error.type, 'upstream_error')
 })
 
-test('Claude Code AUP API Error is 503 refusal_guard, not 400 or content_filter 403', () => {
+test('Claude Code AUP API Error is a non-retryable 400 policy rejection, not a login error', () => {
   const msg =
     'provider error: provider error: API Error: Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup). Try rephrasing the request'
   assert.equal(isUsagePolicyErrorMessage(msg), true)
@@ -284,11 +308,61 @@ test('Claude Code AUP API Error is 503 refusal_guard, not 400 or content_filter 
       type: 'error',
       error: { type: 'api_error', message: msg },
     })
-    assert.equal(mapped.status, 503)
+    assert.equal(mapped.status, 400)
     assert.equal(mapped.body.error.code, 'refusal_guard')
-    assert.equal(mapped.body.error.type, 'permission_error')
+    assert.equal(mapped.body.error.type, 'policy_blocked')
     assert.notEqual(mapped.body.error.code, 'content_filter_refusal')
     assert.notEqual(mapped.body.error.code, 'upstream_invalid_request')
+  }
+})
+
+test('third-party extra-usage 400 and 503 are non-retryable third_party_client errors, not refusals', () => {
+  const msg =
+    'HTTP 400: Third-party apps now draw from your extra usage, not your plan limits. Claim it at claude.ai/settings/usage.'
+  assert.equal(isUsagePolicyErrorMessage(msg), false)
+  assert.equal(isUnanswerablePromptMessage(msg), false)
+  assert.equal(isThirdPartyClientMessage(msg), true)
+  assert.equal(isThirdPartyClientMessage('400 no third-party apps allowed on subscription'), true)
+  assert.equal(isThirdPartyClientMessage('Extra usage required for this model'), false)
+  assert.equal(isUnanswerablePromptMessage('Extra usage required for this model'), false)
+  for (const status of [400, 503]) {
+    const mapped = mapUpstreamError(status, {
+      type: 'error',
+      error: { type: 'invalid_request_error', code: 'upstream_invalid_request', message: msg },
+    })
+    assert.equal(mapped.status, 400)
+    assert.equal(mapped.body.error.code, 'third_party_client')
+    assert.equal(mapped.body.error.type, 'invalid_request_error')
+    assert.equal(mapped.body.error.details.retryable, false)
+    assert.equal(mapped.body.error.details.upstream_status, status)
+    assert.match(mapped.body.error.details.upstream_message, /Third-party apps now draw from/)
+    assert.match(mapped.body.error.message, /第三方客户端/)
+    assert.doesNotMatch(mapped.body.error.message, /改用|换用|渠道/)
+    assert.doesNotMatch(mapped.body.error.message, /usage policy/i)
+  }
+})
+
+test('real authentication failures keep their HTTP status and are not policy refusals', () => {
+  const policyText =
+    'Claude Code is unable to respond to this request, which appears to violate our Usage Policy (https://www.anthropic.com/legal/aup).'
+  for (const status of [401, 403]) {
+    const mapped = mapUpstreamError(status, {
+      error: { type: 'authentication_error', message: status === 401 ? policyText : 'Expired OAuth credentials' },
+    })
+    assert.equal(mapped.status, status)
+    assert.equal(mapped.body.error.code, 'upstream_auth_error')
+    assert.notEqual(mapped.body.error.code, 'refusal_guard')
+  }
+})
+
+test('mapping an existing refusal error retains its block kind and safe device source', () => {
+  for (const blockedBy of ['exact', 'similar', 'device']) {
+    const original = makeRefusalGuardError({
+      requestId: 'current',
+      blockedBy,
+      sourceRequestId: '36e239bf-7e70-4a79-80fd-c8a717ff464b',
+    })
+    assert.deepEqual(mapUpstreamError(original.status, original.body), original)
   }
 })
 
@@ -301,6 +375,26 @@ test('kernel slot_busy on the last hop is pool capacity: 529 with Retry-After', 
   assert.equal(mapped.body.error.type, 'overloaded_error')
   assert.equal(mapped.body.error.code, 'pool_overloaded')
   assert.ok(mapped.retryAfterSec >= 1)
+})
+
+test('managed CRAG queue rejections stay 529 but name the local kernel queue (#1213)', () => {
+  for (const [message, reason] of [
+    ['runtime queue timeout', 'runtime_queue_timeout'],
+    ['runtime queue is full', 'runtime_queue_full'],
+  ]) {
+    const mapped = mapUpstreamError(504, {
+      type: 'error',
+      error: { type: 'timeout_error', code: 'slot_busy', message },
+    })
+    assert.equal(mapped.status, 529)
+    assert.equal(mapped.body.error.code, 'pool_overloaded')
+    assert.deepEqual(mapped.body.error.details, { source: 'local_kernel_queue', reason })
+  }
+  const plain = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'worker_error', code: 'slot_busy', message: 'rust kernel has no free slot' },
+  })
+  assert.equal(plain.body.error.details, undefined)
 })
 
 test('upstream 429 / 529 hand their Retry-After to the client; 529 always has one', () => {
@@ -316,6 +410,129 @@ test('upstream 429 / 529 hand their Retry-After to the client; 529 always has on
   const overloaded = mapUpstreamError(529, { type: 'error', error: { type: 'overloaded_error', message: 'busy' } })
   assert.equal(overloaded.status, 529)
   assert.equal(overloaded.retryAfterSec, 1)
+})
+
+test('tool continuation conflicts and expiry retain their native client status', () => {
+  for (const [status, message] of [
+    [409, 'tool_result replayed'],
+    [410, 'tool continuation expired'],
+  ]) {
+    const mapped = mapUpstreamError(status, { error: { type: 'invalid_request_error', message } })
+    assert.equal(mapped.status, status)
+    assert.equal(mapped.body.error.type, 'invalid_request_error')
+    assert.equal(mapped.body.error.details.upstream_status, status)
+  }
+})
+
+test('a terminal upstream verdict survives the relay so clients stop retrying (#1215)', () => {
+  // respond.mjs turns `details.retryable === false` into `x-should-retry: false`.
+  // The relay used to rebuild `details` from scratch, so the kernel's own verdict
+  // never reached the client and SDKs retried an expired continuation for hours.
+  const flagged = mapUpstreamError(410, {
+    error: {
+      type: 'invalid_request_error',
+      code: 'tool_turn_expired',
+      message: 'tool turn expired',
+      details: { retryable: false },
+    },
+  })
+  assert.equal(flagged.status, 410)
+  assert.equal(flagged.body.error.details.retryable, false)
+  assert.equal(flagged.body.error.details.upstream_status, 410)
+
+  // 410 Gone is terminal on its own: a continuation the kernel reports as gone
+  // never comes back, so the hint holds even when the body omits the flag.
+  for (const body of [
+    { error: { type: 'invalid_request_error', message: 'MCP continuation is no longer available' } },
+    { error: { message: 'MCP continuation is no longer available' } },
+  ]) {
+    const bare = mapUpstreamError(410, body)
+    assert.equal(bare.status, 410)
+    assert.equal(bare.body.error.details.retryable, false)
+  }
+
+  // A 409 conflict is not declared terminal by the panel, but an explicit
+  // upstream flag on one is still carried through.
+  const conflict = mapUpstreamError(409, { error: { type: 'invalid_request_error', message: 'tool_result replayed' } })
+  assert.equal(conflict.status, 409)
+  assert.equal(conflict.body.error.details.retryable, undefined)
+  const flaggedConflict = mapUpstreamError(409, {
+    error: { type: 'invalid_request_error', message: 'tool_result replayed', details: { retryable: false } },
+  })
+  assert.equal(flaggedConflict.body.error.details.retryable, false)
+
+  // The one 409 that is terminal on its own: CRAG says this submission's partial
+  // output cannot be replayed. The type alone carries the verdict, so the hint
+  // holds without a message or an explicit flag (#1518).
+  for (const body of [
+    {
+      error: {
+        type: 'partial_provider_output_nonretryable',
+        message: 'Provider output for this continuation was interrupted and cannot be replayed.',
+      },
+    },
+    { error: { type: 'partial_provider_output_nonretryable' } },
+    {
+      error: {
+        type: 'refused_continuation_conflict',
+        message:
+          'This tool continuation received a refusal. Repeat the exact submission to retrieve it, or include the refusal as an assistant message and ask a separate user turn.',
+      },
+    },
+    {
+      error: {
+        type: 'tool_continuation_account_changed',
+        message: 'This tool continuation was already submitted under a different provider account',
+      },
+    },
+  ]) {
+    const nonretryable = mapUpstreamError(409, body)
+    assert.equal(nonretryable.status, 409)
+    assert.equal(nonretryable.body.error.details.retryable, false)
+  }
+
+  // Safe diagnostic metadata from CRAG's partial-continuation 409 is preserved
+  // while unknown/nested fields are dropped and retryable stays false.
+  const detailedPartial = mapUpstreamError(409, {
+    error: {
+      type: 'partial_provider_output_nonretryable',
+      message:
+        'Provider output for this continuation was interrupted and cannot be replayed immediately. Wait 20s before retrying.',
+      details: {
+        retryable: true,
+        prior_reason: 'client_cancelled',
+        interrupted_at: 1795495209,
+        retry_after_sec: 20,
+        recovery_attempts: 1,
+        max_recoveries: 2,
+        recovery_exhausted: false,
+        internal_secret: 'must_not_leak',
+        nested: { nope: true },
+      },
+    },
+  })
+  assert.equal(detailedPartial.status, 409)
+  assert.equal(detailedPartial.body.error.details.retryable, false)
+  assert.equal(detailedPartial.body.error.details.prior_reason, 'client_cancelled')
+  assert.equal(detailedPartial.body.error.details.interrupted_at, 1795495209)
+  assert.equal(detailedPartial.body.error.details.retry_after_sec, 20)
+  assert.equal(detailedPartial.body.error.details.recovery_attempts, 1)
+  assert.equal(detailedPartial.body.error.details.max_recoveries, 2)
+  assert.equal(detailedPartial.body.error.details.recovery_exhausted, false)
+  assert.equal(detailedPartial.body.error.details.internal_secret, undefined)
+  assert.equal(detailedPartial.body.error.details.nested, undefined)
+
+  // Capacity errors keep the panel's own Retry-After policy: a client must still
+  // retry a 429/529, so no terminal hint is attached there.
+  const limited = mapUpstreamError(429, {
+    error: { type: 'rate_limit_error', message: 'slow down', details: { retryable: false } },
+  })
+  assert.equal(limited.status, 429)
+  assert.equal(limited.body.error.details.retryable, undefined)
+  const overloaded = mapUpstreamError(529, {
+    error: { type: 'overloaded_error', message: 'busy', details: { retryable: false } },
+  })
+  assert.equal(overloaded.body.error.details.retryable, undefined)
 })
 
 test('retryAfterSeconds reads delta seconds and HTTP dates', () => {
@@ -338,6 +555,15 @@ test('pool-wide cooldowns: 529 overload cooldown is capacity, 429 cooldown is a 
   assert.ok(limited.retryAfterSec >= 1)
 })
 
+test('Fable pool quota keeps its 429 and model-specific message at the client boundary', () => {
+  const limited = rewritePoolErrorForClient(null, { error: { code: 'pool_fable_rate_limited' } })
+  assert.equal(limited.status, 429)
+  assert.equal(limited.body.error.type, 'rate_limit_error')
+  assert.equal(limited.body.error.code, 'upstream_rate_limit')
+  assert.match(limited.body.error.message, /Fable/)
+  assert.ok(limited.retryAfterSec >= 1)
+})
+
 test('poolErrorKind separates capacity from nothing-eligible and leaves upstream errors alone', () => {
   assert.equal(poolErrorKind('pool_overloaded'), 'overloaded')
   assert.equal(poolErrorKind('account_pool_exhausted'), 'unavailable')
@@ -345,4 +571,629 @@ test('poolErrorKind separates capacity from nothing-eligible and leaves upstream
   assert.equal(poolErrorKind('upstream_error', 'No eligible Claude accounts remain'), 'unavailable')
   assert.equal(poolErrorKind('upstream_rate_limit', 'Rate limit exceeded'), null)
   assert.equal(poolErrorKind('incomplete_response'), null)
+})
+
+test('#1215: 410 Gone forwards allowlisted continuation expiration reason and drops unknown fields', () => {
+  for (const reason of ['waiting_expired', 'handoff_expired', 'receipt_expired', 'cancelled']) {
+    const mapped = mapUpstreamError(410, {
+      error: {
+        type: 'invalid_request_error',
+        message: 'MCP continuation is no longer available',
+        details: { retryable: false, reason, internal_secret: 'must_not_leak' },
+      },
+    })
+    assert.equal(mapped.status, 410)
+    assert.equal(mapped.body.error.details.retryable, false)
+    assert.equal(mapped.body.error.details.reason, reason)
+    assert.equal(mapped.body.error.details.internal_secret, undefined)
+  }
+
+  const unknownReason = mapUpstreamError(410, {
+    error: {
+      type: 'invalid_request_error',
+      message: 'gone',
+      details: { retryable: false, reason: 'arbitrary_untrusted_text' },
+    },
+  })
+  assert.equal(unknownReason.status, 410)
+  assert.equal(unknownReason.body.error.details.retryable, false)
+  assert.equal(unknownReason.body.error.details.reason, undefined)
+})
+
+test('#1845: sanitizeErrorDetailsForLog, extractErrorLogFields, and resolveLoggedErrorCode preserve safe #1705/410 diagnostics without leaking secrets', () => {
+  assert.equal(sanitizeErrorToken('partial_provider_output_nonretryable'), 'partial_provider_output_nonretryable')
+  assert.equal(sanitizeErrorToken('sk-ant-oat01-ABCDEFGH12345678'), null)
+  assert.equal(sanitizeErrorToken('Bearer secret'), null)
+  assert.equal(sanitizeErrorToken('has spaces'), null)
+
+  // CRAG 409 partial_provider_output_nonretryable without body.error.code
+  const raw409 = {
+    status: 409,
+    body: {
+      error: {
+        type: 'partial_provider_output_nonretryable',
+        message: 'Provider output interrupted',
+        details: {
+          retryable: true,
+          prior_reason: 'client_cancelled',
+          interrupted_at: 1795495209,
+          retry_after_sec: 20,
+          recovery_attempts: 1,
+          max_recoveries: 2,
+          recovery_exhausted: false,
+          internal_secret: 'sk-ant-oat01-must-not-leak',
+          nested: { prompt: 'secret' },
+        },
+      },
+    },
+  }
+  const mapped409 = mapUpstreamError(raw409.status, raw409.body)
+  const fields409 = extractErrorLogFields(raw409, mapped409)
+  assert.equal(fields409.upstream_type, 'partial_provider_output_nonretryable')
+  assert.deepEqual(fields409.error_details, {
+    upstream_type: 'partial_provider_output_nonretryable',
+    retryable: false,
+    prior_reason: 'client_cancelled',
+    interrupted_at: 1795495209,
+    retry_after_sec: 20,
+    recovery_attempts: 1,
+    max_recoveries: 2,
+    recovery_exhausted: false,
+  })
+  assert.equal(
+    resolveLoggedErrorCode({
+      explicitCode: raw409.body.error.code || null,
+      mappedCode: mapped409.body.error.code,
+      upstreamType: fields409.upstream_type,
+      fallbackCode: 'upstream_error',
+    }),
+    'partial_provider_output_nonretryable',
+  )
+
+  // ISO-8601 interrupted_at is also accepted while arbitrary strings are rejected.
+  const isoDetails = sanitizeErrorDetailsForLog({
+    interrupted_at: '2026-11-26T00:00:00.000Z',
+    prior_reason: 'upstream_timeout',
+  })
+  assert.deepEqual(isoDetails, {
+    prior_reason: 'upstream_timeout',
+    interrupted_at: '2026-11-26T00:00:00.000Z',
+  })
+  assert.equal(sanitizeErrorDetailsForLog({ interrupted_at: 'not-a-timestamp' }), null)
+
+  // 410 Gone enforces CONTINUATION_GONE_REASONS allowlist.
+  const raw410 = {
+    status: 410,
+    body: {
+      error: {
+        type: 'invalid_request_error',
+        message: 'gone',
+        details: { retryable: false, reason: 'handoff_expired', raw_prompt: 'secret' },
+      },
+    },
+  }
+  const mapped410 = mapUpstreamError(410, raw410.body)
+  const fields410 = extractErrorLogFields(raw410, mapped410)
+  assert.equal(fields410.upstream_type, 'invalid_request_error')
+  assert.deepEqual(fields410.error_details, {
+    upstream_type: 'invalid_request_error',
+    retryable: false,
+    reason: 'handoff_expired',
+  })
+  assert.equal(
+    sanitizeErrorDetailsForLog({ reason: 'untrusted_reason', retryable: false }, { status: 410 }).reason,
+    undefined,
+  )
+
+  // Generic 'upstream_error' fallback does not clobber mappedCode or specific upstream_type.
+  assert.equal(
+    resolveLoggedErrorCode({
+      explicitCode: null,
+      mappedCode: 'upstream_rate_limit',
+      upstreamType: 'rate_limit_error',
+      fallbackCode: 'upstream_error',
+    }),
+    'upstream_rate_limit',
+  )
+  assert.equal(
+    resolveLoggedErrorCode({
+      explicitCode: null,
+      mappedCode: 'upstream_error',
+      upstreamType: 'partial_provider_output_nonretryable',
+      fallbackCode: 'upstream_error',
+    }),
+    'partial_provider_output_nonretryable',
+  )
+  assert.equal(
+    resolveLoggedErrorCode({
+      explicitCode: 'tool_turn_expired',
+      mappedCode: 'upstream_invalid_request',
+      upstreamType: 'invalid_request_error',
+      fallbackCode: 'upstream_error',
+    }),
+    'tool_turn_expired',
+  )
+})
+
+test('Step 4 ERR-* matrix: Antigravity V2 worker error taxonomy, failoverable honors, and 404 conversation_not_found', async () => {
+  const { createGeminiPublicHandler } = await import('../../src/lib/gemini/routes.mjs')
+  const { createGeminiScheduler } = await import('../../src/lib/gemini/scheduler.mjs')
+  const { createMockSchedulerRuntime } = await import('../helpers/mock-scheduler-runtime.mjs')
+  const { FULL_GEMINI_CAPABILITIES } = await import('../../src/lib/protocol/gemini-convert.mjs')
+
+  let envBehavior = () => ({ status: 200 })
+  const circuitFailures = []
+  const switchCalls = []
+  const baseRt = createMockSchedulerRuntime()
+  const runtime = {
+    ...baseRt,
+    async acquireNode(params) {
+      return {
+        lease_id: `lease_${Date.now()}_${Math.random()}`,
+        selected_node: { node_type: 'gemini_env', node_id: 'env-err-a', node_key: 'gemini_env:env-err-a' },
+        explain: { affinity: { why: params.sessionId ? 'session_sticky' : 'score' } },
+      }
+    },
+    async switchNode(leaseId, payload) {
+      switchCalls.push(payload)
+      return {
+        lease_id: `${leaseId}_sw`,
+        selected_node: { node_type: 'gemini_env', node_id: 'env-err-b', node_key: 'gemini_env:env-err-b' },
+        explain: { affinity: { why: 'failover' } },
+      }
+    },
+  }
+
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: true,
+        capabilities: [
+          ...FULL_GEMINI_CAPABILITIES,
+          'acp_admission_v1',
+          'error_failoverable_v1',
+          'provider_result_v2',
+          'internal_openai_chat_wire_v1',
+          'internal_openai_responses_wire_v1',
+        ],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          acp_admission_v1: true,
+          error_failoverable_v1: true,
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      directCalls.push({ envId: target.envId, opts })
+      return envBehavior(target.envId, opts)
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const makeOkChatRes = (text = 'recovered-on-b') => ({
+    ok: true,
+    res: {
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(
+          `data: ${JSON.stringify({ id: 'cmpl_1', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\nevent: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'stop', usage: { input_tokens: 8, output_tokens: 3 } })}\n\n`,
+        )
+      },
+      destroy() {},
+    },
+  })
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    poolScheduler: {
+      unitCircuit: {
+        stateOf: () => ({ state: 'closed' }),
+        recordFailure: (k) => circuitFailures.push(k),
+        recordSuccess: () => {},
+        releaseProbe: () => {},
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: ['env-err-a', 'env-err-b'].map((id) => ({
+            id,
+            proxy_id: `px-${id}`,
+            auth_state: 'authorized',
+            auth_method: 'oauth',
+            models_discovered: true,
+            models: ['gemini-4-neon'],
+            capabilities: [...FULL_GEMINI_CAPABILITIES],
+          })),
+        }
+      }
+      if (op === 'get') return { id: payload.id, proxy_id: `px-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.payload = body
+    },
+    readBody: async (req) => req.body,
+    scheduler,
+  })
+
+  const invoke = async (url, body) => {
+    const res = {
+      statusCode: 200,
+      headers: {},
+      payload: null,
+      setHeader(k, v) {
+        this.headers[k.toLowerCase()] = v
+      },
+      writeHead(s) {
+        this.statusCode = s
+      },
+      write() {},
+      end() {},
+      once() {},
+    }
+    await handler(
+      {
+        method: 'POST',
+        url,
+        headers: {},
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-err-v2', group_type: 'gemini' },
+        body,
+        once() {},
+      },
+      res,
+    )
+    return res
+  }
+
+  // ERR-01: Pre-dispatch 400 (unsupported PDF media) -> 0 directCalls, 0 circuitFailures
+  directCalls.length = 0
+  circuitFailures.length = 0
+  const rPdf = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0xLjQK' } }],
+      },
+    ],
+  })
+  assert.equal(rPdf.statusCode, 400)
+  assert.equal(directCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-02: Missing previous_response_id delta -> 404 conversation_not_found, x-should-retry: false, 0 directCalls
+  const rNotFound = await invoke('/v1/responses', {
+    model: 'gemini-4-neon',
+    stream: false,
+    previous_response_id: 'resp_missing_999',
+    input: 'delta turn only',
+  })
+  assert.equal(rNotFound.statusCode, 404)
+  assert.equal(rNotFound.payload?.error?.code, 'conversation_not_found')
+  assert.equal(rNotFound.headers['x-should-retry'], 'false')
+  assert.equal(directCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-03: acp_models_uninitialized (503, failoverable: true) -> switches to env-err-b without tripping circuit
+  switchCalls.length = 0
+  envBehavior = (envId) => {
+    if (envId === 'env-err-a') {
+      const err = new Error('ACP model catalog still warming up')
+      err.status = 503
+      err.upstreamStatus = 503
+      err.code = 'gemini_upstream_unavailable'
+      err.workerCode = 'acp_models_uninitialized'
+      err.retryable = true
+      err.failoverable = true
+      return { ok: false, fallback: false, error: err }
+    }
+    return makeOkChatRes('from-b-after-warmup')
+  }
+  const rWarmup = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rWarmup.statusCode, 200)
+  assert.equal(rWarmup.payload.choices[0].message.content, 'from-b-after-warmup')
+  assert.equal(switchCalls.length, 1)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-04: acp_builtin_tool_denied (502, failoverable: false, tripCircuit: false) -> stops after 1 attempt, 0 switches, 0 circuitFailures
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = () => {
+    const err = new Error('ACP built-in host tool denied')
+    err.status = 502
+    err.upstreamStatus = 502
+    err.code = 'gemini_inference_invalid_output'
+    err.workerCode = 'acp_builtin_tool_denied'
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return { ok: false, fallback: false, error: err }
+  }
+  const rDenied = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rDenied.statusCode, 502)
+  assert.equal(directCalls.length, 1)
+  assert.equal(switchCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-04b: bridge_disconnected (502, failoverable: true) -> switches to env-err-b without tripping circuit
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = (envId) => {
+    if (envId === 'env-err-a') {
+      const err = new Error('ACP stdio bridge disconnected')
+      err.status = 502
+      err.upstreamStatus = 502
+      err.code = 'gemini_inference_failed'
+      err.workerCode = 'bridge_disconnected'
+      err.bridgeDisconnected = true
+      err.retryable = false
+      err.failoverable = true
+      err.tripCircuit = false
+      return { ok: false, fallback: false, error: err }
+    }
+    return makeOkChatRes('from-b-after-bridge-disconnect')
+  }
+  const rBridge = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rBridge.statusCode, 200)
+  assert.equal(rBridge.payload.choices[0].message.content, 'from-b-after-bridge-disconnect')
+  assert.equal(switchCalls.length, 1)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-05: partial_output_nonretryable (409/502, retryable: false, failoverable: false) -> stops immediately after 1 attempt
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = () => {
+    const err = new Error('Partial provider output interrupted')
+    err.status = 502
+    err.upstreamStatus = 409
+    err.code = 'gemini_inference_invalid_output'
+    err.workerCode = 'partial_output_nonretryable'
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return { ok: false, fallback: false, error: err }
+  }
+  const rPartial = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rPartial.statusCode, 502)
+  assert.equal(directCalls.length, 1)
+  assert.equal(switchCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+})
+
+test('Requirement 4: 503 sub-categorization, log field sanitization, and client 429 rewrite vs panel diagnostics', () => {
+  const contErr = mapUpstreamError(503, {
+    type: 'error',
+    error: {
+      type: 'continuation_storage_error',
+      message:
+        'write /var/lib/kin-slot/continuations.db failed: ENOSPC: no space left on device (Bearer sk-ant-secret123)',
+    },
+  })
+  assert.equal(contErr.status, 503)
+  assert.equal(contErr.body.error.code, 'continuation_storage_error')
+  assert.equal(contErr.body.error.details.sub_category, 'continuation_storage_error')
+  assert.equal(contErr.body.error.details.source, 'local_slot_storage')
+  assert.match(contErr.body.error.details.root_cause, /continuation storage unavailable/i)
+  assert.doesNotMatch(contErr.body.error.details.root_cause, /sk-ant-secret123/)
+
+  // ph24 case: crag-v2 tool grant WAL failure returned as 503 overloaded_error must NOT map to 529 upstream_overloaded
+  const walErr = mapUpstreamError(503, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      message: 'failed to append tool grant WAL: No space left on device',
+    },
+  })
+  assert.equal(walErr.status, 503)
+  assert.equal(walErr.body.error.code, 'tool_grant_storage_error')
+  assert.equal(walErr.body.error.details.sub_category, 'tool_grant_storage_error')
+  assert.equal(walErr.body.error.details.source, 'local_slot_storage')
+
+  const queueErr = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'overloaded_error', message: 'runtime queue is full' },
+  })
+  assert.equal(queueErr.status, 503)
+  assert.equal(queueErr.body.error.code, 'runtime_queue_full')
+  assert.equal(queueErr.body.error.details.source, 'local_kernel_queue')
+
+  const procExit = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'process_error', message: 'crag-v2 exited with code 137' },
+  })
+  assert.equal(procExit.status, 503)
+  assert.equal(procExit.body.error.code, 'worker_process_exit')
+  assert.equal(procExit.body.error.details.sub_category, 'worker_process_exit')
+
+  const provOverloaded = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'overloaded_error', message: 'upstream provider overloaded' },
+  })
+  assert.equal(provOverloaded.status, 503)
+  assert.equal(provOverloaded.body.error.code, 'provider_overloaded')
+  assert.equal(provOverloaded.body.error.details.sub_category, 'provider_overloaded')
+
+  const upstream503 = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'api_error', message: 'backend temporary unavailable' },
+  })
+  assert.equal(upstream503.status, 503)
+  assert.equal(upstream503.body.error.code, 'upstream_server_error')
+  assert.equal(upstream503.body.error.details.sub_category, 'upstream_server_error')
+
+  const noAccount = classify503Subcategory({
+    status: 503,
+    code: 'no_available_account',
+    message: 'No eligible Claude accounts remain',
+  })
+  assert.equal(noAccount.subCategory, 'no_available_account')
+
+  // Strict passthrough treats slot storage/WAL faults as local gateway errors
+  const strictCont = passthroughUpstreamError(503, {
+    type: 'error',
+    error: { type: 'continuation_storage_error', message: 'ENOSPC' },
+  })
+  assert.equal(strictCont.status, 503)
+  assert.equal(strictCont.body.error.code, 'continuation_storage_error')
+
+  // Diagnostic vs client inference rewrite
+  const diagnostic = rewriteClient503To429(contErr, { panelDiagnostics: true })
+  assert.equal(diagnostic.status, 503)
+  assert.equal(diagnostic.body.error.code, 'continuation_storage_error')
+
+  const clientMapped = rewriteClient503To429(contErr, { panelDiagnostics: false })
+  assert.equal(clientMapped.status, 429)
+  assert.equal(clientMapped.body.error.type, 'overloaded_error')
+  assert.equal(clientMapped.body.error.code, 'continuation_storage_error')
+  assert.equal(clientMapped.body.error.message, CLIENT_OVERLOAD_429_MESSAGE)
+  assert.equal(clientMapped.body.error.details, undefined)
+  assert.ok(clientMapped.retryAfterSec >= 1)
+
+  // Non-503 contracts (e.g. 529 pool_overloaded) remain intact
+  const native529 = mapUpstreamError(529, { error: { type: 'overloaded_error', message: 'busy' } })
+  assert.equal(rewriteClient503To429(native529, { panelDiagnostics: false }).status, 529)
+
+  // Log extractor and resolver preserve specific sub-category instead of generic overloaded_error/upstream_error
+  const walLog = extractErrorLogFields({
+    status: 503,
+    body: { type: 'error', error: { type: 'overloaded_error', message: 'failed to append tool grant WAL: ENOSPC' } },
+  })
+  assert.equal(walLog.error_details.sub_category, 'tool_grant_storage_error')
+  assert.equal(
+    resolveLoggedErrorCode({
+      explicitCode: null,
+      mappedCode: 'tool_grant_storage_error',
+      upstreamType: walLog.upstream_type,
+      subCategory: walLog.error_details.sub_category,
+      fallbackCode: 'upstream_error',
+    }),
+    'tool_grant_storage_error',
+  )
+})
+
+test('CRAG license_invalid is recognized from error.type/message, preserved locally, and masked for end users (including strictPassthrough and SSE)', async () => {
+  const { createAnthropicSseErrorRemapper } = await import('../../src/lib/protocol/stream-truncation.mjs')
+  const rawBody = {
+    type: 'error',
+    error: {
+      type: 'license_invalid',
+      message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+    },
+  }
+  assert.equal(extractCragLicenseCode(rawBody), 'license_invalid')
+  assert.equal(isCragLicenseInvalidResult({ ok: false, status: 403, body: rawBody }), true)
+  assert.equal(isCragLicenseInvalidResult({ ok: true, status: 200, body: rawBody }), false)
+  assert.equal(
+    extractCragLicenseCode({
+      error: {
+        type: 'api_error',
+        message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+      },
+    }),
+    'license_invalid',
+  )
+
+  // Internal mapping preserves license_invalid (403) so local logs/usage_logs record the exact cause.
+  const mapped = mapUpstreamError(403, rawBody)
+  assert.equal(mapped.status, 403)
+  assert.equal(mapped.body.error.code, 'license_invalid')
+  assert.match(mapped.body.error.message, /license or encrypted package is invalid/i)
+
+  const strictMapped = passthroughUpstreamError(403, rawBody)
+  assert.equal(strictMapped.status, 403)
+  assert.equal(strictMapped.body.error.code, 'license_invalid')
+
+  // Client boundary masks license_invalid to a generic retryable 429 without leaking raw license text.
+  const masked = sanitizeClientLicenseInvalidError(mapped, { panelDiagnostics: false, originalBody: rawBody })
+  assert.equal(masked.status, 429)
+  assert.equal(masked.body.error.type, 'overloaded_error')
+  assert.equal(masked.body.error.code, 'upstream_overloaded')
+  assert.equal(masked.body.error.message, CLIENT_OVERLOAD_429_MESSAGE)
+  assert.ok(masked.retryAfterSec >= 5)
+  assert.doesNotMatch(JSON.stringify(masked.body), /license|encrypted package|authentic replacement/i)
+
+  // Admin panelDiagnostics retains the real 403 diagnostic error.
+  const diag = sanitizeClientLicenseInvalidError(mapped, { panelDiagnostics: true, originalBody: rawBody })
+  assert.equal(diag.status, 403)
+  assert.equal(diag.body.error.code, 'license_invalid')
+
+  // Non-license_invalid permission errors remain untouched.
+  const quotaErr = mapUpstreamError(403, {
+    error: { type: 'permission_error', code: 'license_crag_host_over_quota', message: 'over quota' },
+  })
+  assert.equal(sanitizeClientLicenseInvalidError(quotaErr, { panelDiagnostics: false }), quotaErr)
+
+  // SSE error remapper masks license_invalid even under strictPassthrough while invoking callback for local logs.
+  let loggedPayload = null
+  const remapper = createAnthropicSseErrorRemapper({
+    strictPassthrough: true,
+    panelDiagnostics: false,
+    onRetryableTruncation: (payload) => {
+      loggedPayload = payload
+    },
+  })
+  assert.equal(remapper.remapLine('event: error\n'), 'event: error\n')
+  const outLine = remapper.remapLine(`data: ${JSON.stringify(rawBody)}\n`)
+  assert.equal(loggedPayload?.error?.type, 'license_invalid')
+  assert.doesNotMatch(outLine, /license|encrypted package|authentic replacement/i)
+  assert.match(outLine, new RegExp(CLIENT_OVERLOAD_429_MESSAGE))
+})
+
+// #2343 follow-up: the retry backoff is awaited inside a request, so it must keep the event loop
+// alive. With an unref()'d timer, `await sleepWithAbort()` never settled when nothing else held the
+// process open (as in a bare `node --test` file in CI), and the awaiting test was cancelled.
+test('sleepWithAbort settles even when nothing else keeps the event loop alive', () => {
+  const errorsUrl = new URL('../../src/lib/core/errors.mjs', import.meta.url).href
+  const script = `
+    import { sleepWithAbort } from ${JSON.stringify(errorsUrl)}
+    const started = Date.now()
+    const waited = await sleepWithAbort(40)
+    console.log(JSON.stringify({ waited, elapsed: Date.now() - started }))
+  `
+  const run = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(run.status, 0, run.stderr)
+  assert.doesNotMatch(run.stderr, /unsettled top-level await/i)
+  const out = JSON.parse(run.stdout.trim().split('\n').pop())
+  assert.equal(out.waited, true)
+  assert.ok(out.elapsed >= 30, `expected to wait for the delay, waited ${out.elapsed}ms`)
 })

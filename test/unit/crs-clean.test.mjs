@@ -9,7 +9,11 @@ import {
   fromClaudeToResponses,
 } from '../../src/lib/protocol/convert.mjs'
 import { applyCrsIdentityReplace, uuidFromSeed } from '../../src/lib/identity/identity-rewrite.mjs'
-import { applyCrsUnofficialPersona, CRS_OFFICIAL_SYSTEM } from '../../src/lib/identity/crs-persona.mjs'
+import {
+  applyCrsUnofficialPersona,
+  CRS_OFFICIAL_CLI_SYSTEM,
+  CRS_OFFICIAL_SYSTEM,
+} from '../../src/lib/identity/crs-persona.mjs'
 import { hidePersonaUsage, personaHideInputTokens } from '../../src/lib/identity/crs-persona-usage.mjs'
 import {
   TEST14_FEATURES,
@@ -105,7 +109,7 @@ test('officialMessagesBody drops annotations after role remap', () => {
   assert.equal(out.messages[1].content[0].annotations, undefined)
 })
 
-test('sanitize remaps unknown Anthropic roles to user (sub2api admin→user)', () => {
+test('sanitize remaps unknown Anthropic roles such as admin to user', () => {
   const out = sanitizeAnthropicBody({
     model: 'claude-sonnet-5',
     max_tokens: 1024,
@@ -173,18 +177,6 @@ test('sanitize drops empty content and prefixes assistant-first history', () => 
   assert.deepEqual(out.messages[1].content, [{ type: 'text', text: 'hello' }])
 })
 
-test('strict passthrough keeps invalid roles for official wire', () => {
-  const out = sanitizeAnthropicBody(
-    {
-      model: 'claude-sonnet-5',
-      max_tokens: 8,
-      messages: [{ role: 'admin', content: 'x' }],
-    },
-    { strictPassthrough: true },
-  )
-  assert.equal(out.messages[0].role, 'admin')
-})
-
 test('toClaudeMessages anthropic passthrough remaps admin role', () => {
   const { claude, mode } = toClaudeMessages('anthropic.messages', {
     model: 'claude-sonnet-5',
@@ -220,7 +212,14 @@ test('normalizeAnthropicMessages is idempotent for legal turns', () => {
   ])
 })
 
-test('OpenAI chat unofficial rewrite is official 4-block plus caller --system append', () => {
+// e358143c: caller system no longer joins top-level system; it is wrapped in <system-reminder>
+// at the front of the first user turn, and Environment rides as a role=system message.
+function assertOfficialHead(out) {
+  assert.match(out.system[0].text, /^x-anthropic-billing-header: /)
+  assert.equal(out.system[1].text, CRS_OFFICIAL_CLI_SYSTEM)
+}
+
+test('OpenAI chat unofficial rewrite keeps the official head and moves caller --system into the first user turn', () => {
   const { claude } = toClaudeMessages('openai.chat', {
     model: 'claude-haiku-4-5-20251001',
     messages: [
@@ -232,17 +231,17 @@ test('OpenAI chat unofficial rewrite is official 4-block plus caller --system ap
   })
   assert.deepEqual(claude.stop_sequences, ['END'])
   const cleaned = applyCrsUnofficialPersona(claude, { officialClient: false })
-  assert.equal(cleaned.system.length, 5)
-  assert.equal(cleaned.system[1].text, CRS_OFFICIAL_SYSTEM)
-  assert.equal(cleaned.system[4].text, 'you are a linter')
-  assert.match(JSON.stringify(cleaned.messages[0].content), /MANDATORY constraints for this turn/)
-  assert.ok(JSON.stringify(cleaned.messages[0].content).includes('hi'))
+  assertOfficialHead(cleaned)
+  assert.equal(JSON.stringify(cleaned.system).includes('you are a linter'), false)
+  const first = JSON.stringify(cleaned.messages[0].content)
+  assert.match(first, /MANDATORY constraints for this turn/)
+  assert.ok(first.includes('<system-reminder>\\nyou are a linter\\n</system-reminder>'))
+  assert.ok(first.includes('hi'))
 })
 
-test('empty unofficial system without tools still writes official 4 blocks', () => {
+test('empty unofficial system without tools still writes the official head and no messages', () => {
   const out = applyCrsUnofficialPersona({ messages: [] }, { officialClient: false })
-  assert.equal(out.system.length, 4)
-  assert.equal(out.system[1].text, CRS_OFFICIAL_SYSTEM)
+  assertOfficialHead(out)
   assert.equal(out.messages.length, 0)
 })
 
@@ -253,18 +252,26 @@ test('official Claude Code system is not replaced or appended', () => {
   assert.equal(out.system.length, 1)
 })
 
-test('Xcode unofficial system is appended after official 4 blocks', () => {
+test('Xcode unofficial system is moved into the first user turn after the official head', () => {
+  // A mid-conversation-system model keeps Environment as a role=system turn (069ed942).
   const body = {
+    model: 'claude-opus-5-5',
     system: 'You are currently in Xcode. Help with Swift.',
     messages: [{ role: 'user', content: 'hi' }],
   }
   const out = applyCrsUnofficialPersona(body, { officialClient: false })
-  assert.equal(out.system.length, 5)
-  assert.equal(out.system[1].text, CRS_OFFICIAL_SYSTEM)
-  assert.equal(out.system[4].text, 'You are currently in Xcode. Help with Swift.')
-  assert.match(String(out.messages[0].content), /MANDATORY constraints for this turn/)
-  assert.ok(String(out.messages[0].content).includes('hi'))
-  assert.equal(out.messages.length, 1)
+  assertOfficialHead(out)
+  assert.equal(JSON.stringify(out.system).includes('Xcode'), false)
+  const first = String(out.messages[0].content)
+  assert.equal(out.messages[0].role, 'user')
+  assert.match(first, /MANDATORY constraints for this turn/)
+  assert.ok(first.includes('<system-reminder>\nYou are currently in Xcode. Help with Swift.\n</system-reminder>'))
+  assert.ok(first.endsWith('hi'))
+  assert.deepEqual(
+    out.messages.slice(1).map((message) => message.role),
+    ['system'],
+  )
+  assert.match(JSON.stringify(out.messages[1].content), /# Environment/)
 })
 
 test('legacy user_id: device becomes VM, unofficial session is minted, account from OAuth', () => {
@@ -417,9 +424,17 @@ test('OpenAI response_format survives Anthropic sanitize as output_config', () =
   assert.equal(native.response_format, undefined)
 })
 
-test('officialMessagesBody fills missing max_tokens with 128000', () => {
-  const out = officialMessagesBody({ model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] })
-  assert.equal(out.max_tokens, 128000)
+test('officialMessagesBody keeps a caller max_tokens and fills a missing one from the model', () => {
+  const kept = officialMessagesBody({
+    model: 'claude-haiku-5-5',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(kept.max_tokens, 64)
+  const sonnet = officialMessagesBody({ model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(sonnet.max_tokens, 64000)
+  const haiku = officialMessagesBody({ model: 'claude-haiku-5-5', messages: [{ role: 'user', content: 'hi' }] })
+  assert.equal(haiku.max_tokens, 100000)
 })
 
 test('test14 OpenAI tools on /v1/messages convert to Anthropic get_weather', () => {
@@ -437,9 +452,13 @@ test('test14 OpenAI chat records features and converts to official 4-block', () 
   assert.ok(matchesTest14Features(features))
   assert.equal(features.user_text, TEST14_FEATURES.inbound.user_text)
   assert.deepEqual(features.tool_names, ['get_weather'])
-  const after = applyCrsUnofficialPersona(claude, { officialClient: false })
+  const after = applyCrsUnofficialPersona(claude, { officialClient: false, mode: 'rewrite' })
   assert.equal(after.system.length, TEST14_FEATURES.official_outbound.system_block_count)
-  assert.deepEqual(officialSystemKinds(after.system), TEST14_FEATURES.official_outbound.system_kinds)
+  // rewrite parks billing after the agent cache breakpoint; cch changes every turn.
+  assert.deepEqual(officialSystemKinds(after.system), ['identity', 'agent_prompt', 'billing', 'environment'])
+  const cacheAt = after.system.findLastIndex((block) => block?.cache_control)
+  const billingAt = after.system.findIndex((block) => /x-anthropic-billing-header:/i.test(String(block?.text || '')))
+  assert.ok(cacheAt >= 0 && billingAt > cacheAt)
   assert.deepEqual(after.tools, claude.tools)
   assert.deepEqual(after.tool_choice, claude.tool_choice)
   assert.ok(String(extractCaseFeatures(after).user_text).includes(TEST14_FEATURES.inbound.user_text))

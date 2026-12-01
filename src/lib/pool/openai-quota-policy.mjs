@@ -5,7 +5,7 @@
  * resolver is used by config, admission, persistence and panel projections so
  * a value cannot silently acquire a different meaning at another boundary.
  */
-import { extraToCodexSnapshot, normalizeCodexLimits } from '../protocol/codex-usage.mjs'
+import { buildCodexUsageView, hasSpendableCodexCredits } from '../protocol/codex-usage.mjs'
 
 export const OPENAI_QUOTA_DEFAULTS = Object.freeze({
   limit_5h: 1,
@@ -24,22 +24,6 @@ export const OPENAI_QUOTA_LIMITS = Object.freeze({
 })
 
 const FIELDS = Object.keys(OPENAI_QUOTA_DEFAULTS)
-const NORMALIZED_POLICIES = new WeakMap()
-
-function rememberNormalizedPolicy(policy) {
-  NORMALIZED_POLICIES.set(
-    policy,
-    FIELDS.map((key) => policy[key]),
-  )
-  return policy
-}
-
-function isRememberedPolicy(policy) {
-  const values = NORMALIZED_POLICIES.get(policy)
-  return !!values && FIELDS.every((key, index) => policy[key] === values[index])
-}
-
-rememberNormalizedPolicy(OPENAI_QUOTA_DEFAULTS)
 
 function finite(value) {
   if (value == null || value === '' || typeof value !== 'number') return null
@@ -70,14 +54,13 @@ function normalizedValue(key, value, { strict = false } = {}) {
 
 export function normalizeOpenAIQuotaPolicy(raw = {}, { strict = false } = {}) {
   const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
-  if (!strict && isRememberedPolicy(source)) return source
   const out = {}
   for (const key of FIELDS) {
     if (strict && Object.prototype.hasOwnProperty.call(source, key))
       out[key] = normalizedValue(key, source[key], { strict })
     else out[key] = normalizedValue(key, source[key] ?? OPENAI_QUOTA_DEFAULTS[key], { strict: false })
   }
-  return rememberNormalizedPolicy(out)
+  return out
 }
 
 export function validateOpenAIQuotaPatch(raw = {}) {
@@ -99,37 +82,25 @@ export function mergeOpenAIQuotaPolicy(current, patch) {
   })
 }
 
-function concurrencyOf(vm, policy) {
+export function openAIConcurrencyOf(vm, policy = OPENAI_QUOTA_DEFAULTS) {
   const raw = vm?.policy?.maxConcurrency ?? vm?.max_concurrency
   const own = vm?.policy?.concurrencyOverride ?? vm?.concurrency_override ?? vm?.max_concurrency_override
   if (own !== false && Number.isInteger(raw) && raw >= 0) return raw || 2
-  return policy.max_concurrency
-}
-
-export function openAIConcurrencyOf(vm, policy = OPENAI_QUOTA_DEFAULTS) {
-  return concurrencyOf(vm, normalizeOpenAIQuotaPolicy(policy))
-}
-
-function rpmOf(vm, policy) {
-  const raw = vm?.policy?.maxRpm ?? vm?.max_rpm
-  const own = vm?.policy?.rpmOverride ?? vm?.rpm_override ?? vm?.max_rpm_override
-  if (own !== false && Number.isInteger(raw) && raw >= 0) return raw
-  return policy.max_rpm
+  return normalizeOpenAIQuotaPolicy(policy).max_concurrency
 }
 
 export function openAIRpmOf(vm, policy = OPENAI_QUOTA_DEFAULTS) {
-  return rpmOf(vm, normalizeOpenAIQuotaPolicy(policy))
-}
-
-function sessionsOf(vm, policy) {
-  const raw = vm?.policy?.maxSessions ?? vm?.max_sessions
-  const own = vm?.policy?.sessionsOverride ?? vm?.max_sessions_override
+  const raw = vm?.policy?.maxRpm ?? vm?.max_rpm
+  const own = vm?.policy?.rpmOverride ?? vm?.rpm_override ?? vm?.max_rpm_override
   if (own !== false && Number.isInteger(raw) && raw >= 0) return raw
-  return policy.max_sessions
+  return normalizeOpenAIQuotaPolicy(policy).max_rpm
 }
 
 export function openAISessionsOf(vm, policy = OPENAI_QUOTA_DEFAULTS) {
-  return sessionsOf(vm, normalizeOpenAIQuotaPolicy(policy))
+  const raw = vm?.policy?.maxSessions ?? vm?.max_sessions
+  const own = vm?.policy?.sessionsOverride ?? vm?.max_sessions_override
+  if (own !== false && Number.isInteger(raw) && raw >= 0) return raw
+  return normalizeOpenAIQuotaPolicy(policy).max_sessions
 }
 
 function usageFraction(value, { percent = false } = {}) {
@@ -138,57 +109,48 @@ function usageFraction(value, { percent = false } = {}) {
   return percent ? n / 100 : n
 }
 
-function normalizedUsagePercent(value) {
-  const ratio = usageFraction(value, { percent: true })
-  return ratio == null ? null : Math.min(1, Math.max(0, ratio))
-}
-
-function resetEpoch(value) {
+function resetIsLive(value, now) {
   if (value == null || value === '') return null
   const at = typeof value === 'number' ? value : Date.parse(value)
-  return Number.isFinite(at) ? at : null
+  return Number.isFinite(at) ? at > now : null
 }
 
-export function evaluateOpenAIQuotaGate(vm, policy = OPENAI_QUOTA_DEFAULTS, now = Date.now(), prepared = null) {
+const OPEN_GATE = Object.freeze({ limited: false, reason: null, window: null, used: null, limit: null, until: null })
+
+export function evaluateOpenAIQuotaGate(vm, policy = OPENAI_QUOTA_DEFAULTS, now = Date.now()) {
+  if (hasSpendableCodexCredits(vm, now)) return OPEN_GATE
   const effective = normalizeOpenAIQuotaPolicy(policy)
   const extra = vm?.codex?.extra || vm?.codex_extra || {}
   const hasExtra = Object.keys(extra).length > 0
-  let usage = vm?.codex_usage?.quota || vm?.codex?.usage?.quota || {}
-  if (hasExtra) {
-    const limits =
-      prepared?.extra === extra && prepared?.limits
-        ? prepared.limits
-        : normalizeCodexLimits(extraToCodexSnapshot(extra))
-    usage = {
-      utilization_5h: normalizedUsagePercent(limits.used_5h_percent),
-      utilization_7d: normalizedUsagePercent(limits.used_7d_percent),
-      reset_5h: limits.reset_5h_at,
-      reset_7d: limits.reset_7d_at,
-    }
-  }
+  const view = hasExtra ? buildCodexUsageView(extra) : vm?.codex_usage || vm?.codex?.usage || null
+  const usage = view?.quota || {}
+  const windows = Array.isArray(view?.windows) ? view.windows : []
   let first = null
   let until = null
   for (const key of ['5h', '7d']) {
-    const percent = extra[`codex_${key}_used_percent`]
-    const normalized = usage[`utilization_${key}`] ?? vm?.[`utilization_${key}`]
+    const win = windows.find((row) => row?.id === key) || null
+    const percent = win?.used_percent
+    const normalized = hasExtra
+      ? usage[`utilization_${key}`]
+      : (usage[`utilization_${key}`] ?? vm?.[`utilization_${key}`])
     const used = percent == null ? usageFraction(normalized) : usageFraction(percent, { percent: true })
-    const reset = extra[`codex_${key}_reset_at`] ?? usage[`reset_${key}`] ?? vm?.[`reset_${key}`]
-    const at = resetEpoch(reset)
-    if (used == null || (at != null && at <= now) || used < effective[`limit_${key}`]) continue
+    const reset = hasExtra
+      ? (win?.reset_at ?? usage[`reset_${key}`])
+      : (win?.reset_at ?? usage[`reset_${key}`] ?? vm?.[`reset_${key}`])
+    if (used == null || resetIsLive(reset, now) === false || used < effective[`limit_${key}`]) continue
+    const at = typeof reset === 'number' ? reset : Date.parse(reset || '')
     if (Number.isFinite(at) && at > now) until = until == null ? at : Math.min(until, at)
     first ||= { limited: true, reason: `quota_${key}_local`, window: key, used, limit: effective[`limit_${key}`] }
   }
-  return first
-    ? { ...first, until }
-    : { limited: false, reason: null, window: null, used: null, limit: null, until: null }
+  return first ? { ...first, until } : OPEN_GATE
 }
 
 export function effectiveOpenAIPolicy(vm, globalPolicy = OPENAI_QUOTA_DEFAULTS) {
   const policy = normalizeOpenAIQuotaPolicy(globalPolicy)
   return {
-    max_concurrency: concurrencyOf(vm, policy),
-    max_rpm: rpmOf(vm, policy),
-    max_sessions: sessionsOf(vm, policy),
+    max_concurrency: openAIConcurrencyOf(vm, policy),
+    max_rpm: openAIRpmOf(vm, policy),
+    max_sessions: openAISessionsOf(vm, policy),
     concurrency_override:
       vm?.policy?.concurrencyOverride === true ||
       vm?.max_concurrency_override === true ||

@@ -1,3 +1,8 @@
+import type { SupplierTag } from '@/features/afo/types'
+import type { GeminiEnvironment } from '@/features/import/gemini-environments'
+import type { PoolBriefRef } from './panel-pools'
+import type { WindowEstimate } from './panel-pricing'
+
 /**
  * 出站认证头方案。gateway 规范化后只有这两个值。
  *
@@ -28,13 +33,6 @@ export type ProxyGeo = {
   error?: string | null
 }
 
-export type LocalBoundNode = {
-  node_id: string | null
-  /** Admin-only display name. Tenants never receive this field. */
-  node_name?: string | null
-  bound_vm_ids: string[]
-}
-
 export type VmProxySnap = {
   id?: string
   host?: string
@@ -60,22 +58,85 @@ export type VmProxySnap = {
   scheme?: string
   /** 透明 TCP 把唯一 DNS 应答改写成 SOCKS 主机名。默认关。 */
   domain_forward?: boolean
+  /** 让 SVCB(64)/HTTPS(65) 返回空答案，屏蔽 HTTP/3 与加密 SNI 探测。按条生效，默认关。 */
+  dns_disable_svcb_https?: boolean
   /** 出口地理位置（IPv4）；从未检测过为 null。 */
   geo?: ProxyGeo | null
   /** 公网 IPv6 出口地理位置；从未检测过为 null。 */
   geo_v6?: ProxyGeo | null
-  /** 槽位所在节点；仅本地代理的槽位视图会带。共享池行没有这一项。 */
+  /** 本地代理所在节点：池行是它那台 VPS（控制面为 null），槽位视图是槽所在节点。 */
   node_id?: string | null
   /**
    * 节点显示名。Admin 本地代理槽位视图：控制面为 null，节点为标签。
    * 字段出现即允许展示节点名；租户响应省略该字段。
    */
   node_name?: string | null
-  /** Admin 本地代理池行：按节点分组的绑定。租户省略。 */
-  bound_nodes?: LocalBoundNode[]
 }
 
 export type InferenceEngine = 'auto' | 'go' | 'rust'
+
+export type VmCodexCredits = {
+  has_credits?: boolean
+  unlimited?: boolean
+  balance?: string | number | null
+  fetched_at?: string | number | null
+}
+
+export type CragLicenseStatus = {
+  status:
+    | 'unlicensed'
+    | 'valid'
+    | 'expired'
+    | 'not_yet_valid'
+    | 'invalid'
+    | 'unconfigured'
+  valid: boolean
+  vm_id: string
+  /** offline: CRAGU1 universal code. online: device-bound CRAGL1. */
+  kind?: 'offline' | 'online'
+  /** kernel: all slots; device: one VM; host: one subscription seat. */
+  scope?: 'kernel' | 'device' | 'host'
+  seat?: number
+  license_id?: string
+  term?: '1m' | '3m' | '6m' | '1y'
+  /** Signed UTC epoch seconds, not browser-local timestamps. */
+  issued_at?: number
+  not_before?: number
+  expires_at?: number
+  code?: string
+  message?: string
+}
+
+export type CragLicenseResponse = {
+  license: CragLicenseStatus
+  machine_code: string
+  payload_key_id?: string
+}
+
+export type VmTelemetryState = {
+  enabled: boolean
+  state:
+    | 'disabled'
+    | 'idle'
+    | 'waiting_credentials'
+    | 'waiting_egress'
+    | 'uploading'
+    | 'error'
+    | 'unsupported'
+  pending_events: number
+  last_upload_at: string | null
+  last_error: string | null
+}
+
+export type CragTelemetryState = {
+  state: 'launch_policy'
+  enabled: boolean | null
+  error: string | null
+  upload_confirmed: boolean
+  upload_supported?: boolean
+  last_upload_at?: string | null
+  last_error?: string | null
+}
 
 export type VmKernelHealth = {
   reachable?: boolean
@@ -91,17 +152,15 @@ export type VmKernelHealth = {
   proxy_ok?: boolean | null
   accounts?: number | null
   vm_id?: string | null
+  vm_telemetry?: boolean
+  telemetry_ready?: boolean
+  telemetry?: VmTelemetryState | null
 }
 export type VmKernelSnapshot = {
   credential_owner?: string | null
   credential_state?: string | null
   proxy_state?: string | null
-  telemetry?: {
-    enabled?: boolean | null
-    running?: boolean | null
-    process?: string | null
-    read_only?: boolean
-  } | null
+  telemetry?: VmTelemetryState | CragTelemetryState | null
   process_topology?: {
     rust_pid1?: boolean
     go_worker_pid1?: boolean
@@ -139,6 +198,8 @@ export type KvmProbe = {
 export type VmCreateOptions = {
   vm: unknown
   kvm: KvmProbe
+  /** CRAG support for this machine only; cluster nodes use their placement preflight. */
+  crag_supported: boolean
 }
 
 export type VmSmbios = {
@@ -153,6 +214,8 @@ export type VmSmbios = {
 /** 创建时固化到槽位的机器规格。旧槽可能缺省。 */
 export type VmMachine = {
   memory?: string
+  /** Optional Docker hard CPU quota. Missing/zero = unlimited; separate from KVM vcpus. */
+  docker_cpus?: number
   vcpus?: number
   disk_gb?: number
   cpu_model?: string
@@ -161,12 +224,116 @@ export type VmMachine = {
   disk_serial?: string
 }
 
+/** `GET /vms/:id` 的脱敏客户机特征。不含 machine-id / token / 代理账密。 */
+export type VmPhysicalDmi = {
+  manufacturer?: string | null
+  product?: string | null
+  version?: string | null
+  family?: string | null
+  serial?: string | null
+  uuid?: string | null
+}
+
+export type VmPhysicalFeatures = {
+  observed_at?: string | null
+  runtime_type?: RuntimeType | string | null
+  hostname?: string | null
+  os_id?: string | null
+  os_pretty?: string | null
+  kernel_release?: string | null
+  arch?: string | null
+  machine_id_present?: boolean
+  timezone?: string | null
+  locale?: string | null
+  cpu_model?: string | null
+  cpu_cores?: number | null
+  memory_bytes?: number | null
+  root_disk?: string | null
+  mac?: string | null
+  dmi?: VmPhysicalDmi | null
+  shell?: string | null
+  package_managers?: string | null
+  runtimes?: string | null
+}
+
+/** 单台 VM 上一个被 client session 占住的槽位。 */
+export type SeatOccupant = {
+  index: number
+  session_id: string
+  state: 'active' | 'held' | 'idle' | string
+  inflight: number
+  held_until?: number | null
+  subagents_running?: number
+  subagents_queued?: number
+  subagents_max?: number | null
+}
+
+export type ScheduleState = 'on' | 'off' | 'unschedulable' | 'restricted'
+
+export type QuotaObservation = {
+  utilization: number | null
+  status: string | null
+  reset: string | null
+  sampled_at: string | null
+  stale: boolean
+}
+
+export type ActiveUsageRetentionReason =
+  | 'settle_window'
+  | 'inflight'
+  | 'newer_headers'
+  | 'reset_boundary'
+  | 'official_leftover_limit'
+
+export type ActiveUsageRetainedWindow = {
+  window: '5h' | '7d' | '7d_oi'
+  reason: ActiveUsageRetentionReason
+  official_utilization: number | null
+  retained_utilization: number | null
+  official_updated_at: string | null
+  header_sampled_at: string | null
+  settle_remaining_ms: number
+}
+
+export type ActiveUsageQueryResult = {
+  vm_id: string
+  source: string
+  probed_at?: string | null
+  five_hour?: {
+    utilization?: number | null
+    status?: string | null
+    resets_at?: string | null
+  } | null
+  seven_day?: {
+    utilization?: number | null
+    status?: string | null
+    resets_at?: string | null
+  } | null
+  seven_day_oi?: {
+    utilization?: number | null
+    status?: string | null
+    resets_at?: string | null
+  } | null
+  reconciled?: boolean
+  force_reconcile?: boolean
+  reconciled_windows?: Array<'5h' | '7d' | '7d_oi'>
+  retained_windows?: ActiveUsageRetainedWindow[]
+  can_force_reconcile?: boolean
+  settle_remaining_ms?: number
+}
+
 export type Vm = {
   id: string
+  gemini?: GeminiEnvironment
   name?: string
   owner_user_id?: string | null
-  /** 所在集群节点；null / 缺省 = 本机。远端槽位不支持官方初装、wrap-cli、换内核等。 */
+  supplier?: SupplierTag | null
+  supplier_id?: string | null
+  supplier_name?: string | null
+  /** 所在集群节点；null / 缺省 = 本机。 */
   node_id?: string | null
+  /** linux Docker 节点可切 CRAG；darwin 是 macOS 原生槽，不能切。 */
+  node_platform?: 'linux' | 'darwin' | null
   /** Admin-only cluster node label for `node_id`. Tenants never receive this. */
   node_name?: string | null
   origin?: string | null
@@ -186,13 +353,14 @@ export type Vm = {
   auth_scheme?: string
   availability?: {
     /**
-     * 后端 `availability.mjs` 实际产出 7 种：
-     * `none` / `bad` / `off` / `quota` / `cool` / `drain` / `ok`。
+     * 后端 `availability.mjs` 实际产出 8 种：
+     * `none` / `bad` / `off` / `quota` / `cool` / `drain` / `rest` / `ok`。
+     * `rest`：`policy.active_hours` 工作时段外，休息中不接单。
      * `drain`：5h/7d 进入闸线前 `critical_band` 到闸线 + `gate_overshoot` 之间，
      * 仍接单（一次一个），但不再是单纯的「可用」。
      * 注意 `off` 的 `usable` 为 false，判断顺序上必须先于 `!usable`。
      */
-    key: 'ok' | 'none' | 'bad' | 'off' | 'quota' | 'cool' | 'drain'
+    key: 'ok' | 'none' | 'bad' | 'off' | 'quota' | 'cool' | 'drain' | 'rest'
     usable: boolean
     text?: string
     reason?: string
@@ -203,16 +371,45 @@ export type Vm = {
   proxy_id?: string
   schedulable?: boolean
   schedule_manual?: boolean
-  /** Operator switch vs quota/cooldown park. */
-  schedule_state?: 'on' | 'restricted' | 'off'
+  /**
+   * 四态：调度开 / 调度关（仅操作员）/ 不可调度（确定性错误，人工开回）/
+   * 受限（自动恢复）。由后端 `resolveSlotState` 给出，前端不再自行推断。
+   */
+  schedule_state?: ScheduleState
   restriction_reason?: string | null
+  /** 受限原因文案（后端归因表）。 */
+  restriction_text?: string | null
   restriction_until?: number | null
-  /** Claude 单元熔断（Codex 为 null）。连续 5xx 达阈值后打开，到期只放 1 个探测。 */
+  /** `new_session`：只拦新会话，已入座会话照常（席位满、临近闸线）。 */
+  restriction_scope?: 'slot' | 'new_session' | null
+  /** 软受限：全池没有「开」的槽时新会话仍可落上来。 */
+  restriction_soft?: boolean
+  unschedulable_reason?: string | null
+  unschedulable_text?: string | null
+  unschedulable_detail?: Record<string, unknown> | null
+  /** 进入不可调度（含吊销）的时刻，ISO 字符串 */
+  unschedulable_at?: string | null
+  schedule_off?: boolean
+  schedule_hold?: {
+    reason: string
+    detail?: Record<string, unknown> | null
+  } | null
+  /** Claude 单元熔断（Codex 为 null）。连续 400/403/5xx 达阈值后打开，到期只放 1 个探测。 */
   circuit?: VmCircuit | null
   cooldown_until?: number
   cooldown_reason?: string
-  utilization_5h?: number
-  utilization_7d?: number
+  /** Mutable stored quota state: official windows may be reconciled from headers. */
+  quota_observations?: {
+    official:
+      | ({ updated_at: string | null } & Record<
+          '5h' | '7d',
+          QuotaObservation | null
+        >)
+      | null
+    passive: Record<'5h' | '7d', QuotaObservation | null>
+  } | null
+  utilization_5h?: number | null
+  utilization_7d?: number | null
   utilization_7d_oi?: number
   utilization_7d_sonnet?: number
   status_5h?: string
@@ -224,27 +421,42 @@ export type Vm = {
   codex_usage?: {
     windows?: Array<{
       id?: string
-      used_percent?: number
+      label?: string
+      used_percent?: number | null
       reset_at?: string | null
+      reset_after_seconds?: number | null
+      window_minutes?: number | null
     }>
     quota?: {
-      utilization_5h?: number
-      utilization_7d?: number
+      utilization_5h?: number | null
+      utilization_7d?: number | null
     }
   } | null
   /** Raw OpenAI `plan_type` from wham/usage (GPT slots only). */
   plan_type?: string | null
+  /** ChatGPT subscription end from OAuth `id_token` (`chatgpt_subscription_active_until`). */
+  chatgpt_subscription_active_until?: string | null
+  /** Plan label fallback from OAuth `id_token` when `plan_type` from usage is absent. */
+  chatgpt_plan_type?: string | null
   reset_credits?: {
     available_count?: number
     credits?: Array<{ expires_at?: string }>
     fetched_at?: string
   } | null
+  codex_credits?: VmCodexCredits | null
   /** 限额重置按钮。setup-token 标签但 scope 含 user:profile 时也为 true。 */
   can_claude_reset?: boolean
   claude_reset_credits?: {
     eligible?: boolean
     available_count?: number
+    /** Cards shown to the operator: ready or cooling down, not withheld by upstream. */
+    held_count?: number
     credits?: Array<{
+      /** Opaque per-slot card handle used to pick the card to spend. */
+      ref?: string
+      kind?: 'session' | 'weekly' | 'fable' | 'full'
+      state?: 'ready' | 'cooldown' | 'unavailable'
+      gives_back_weekly?: boolean
       label?: string
       resets_left?: number
       starts_at?: string
@@ -260,8 +472,19 @@ export type Vm = {
   fable?: Record<string, unknown>
   weekly_split?: Record<string, unknown>
   account_tier?: string
-  /** Complete official usage: true = Max, false = Pro, null = unconfirmed. */
+  /** Official OAuth subscription metadata, independent of model availability. */
+  subscription_type?: string | null
+  rate_limit_tier?: string | null
+  /** Whether official usage lists a Fable window; not a subscription identifier. */
   usage_has_fable?: boolean | null
+  /** 开了 pool.fable_requires_max 且本槽不是 Max：Fable 不会派到这里。 */
+  fable_requires_max?: boolean
+  /** 上游回「Usage credits are required」后 Fable 暂停调度到此槽，`until` 前有效。 */
+  fable_credits_required?: {
+    model?: string | null
+    at?: string | null
+    until?: string | null
+  } | null
   /** anthropic | openai。缺省按 Claude 槽展示。 */
   platform?: string | null
   /** claude | codex */
@@ -273,11 +496,15 @@ export type Vm = {
   resolved_persona_preset?: string | null
   dataplane?: 'wrap' | 'cc' | 'crag' | null
   resolved_dataplane?: 'wrap' | 'cc' | 'crag' | null
+  crag_kernel_version?: 'legacy' | 'v2' | null
+  resolved_crag_kernel_version?: 'legacy' | 'v2' | null
   kernel?: string
   /** docker | kvm。缺省按 docker 展示。 */
   runtime_type?: RuntimeType | null
   /** 创建时固化的机器规格；旧槽可能缺省。 */
   machine?: VmMachine | null
+  /** 观测到的客户机特征；列表也可能带上。缺省按未采集展示。 */
+  physical_features?: VmPhysicalFeatures | null
 
   region?: string
   /** 槽位环境时区（容器 `TZ` + persona `# Environment`）。 */
@@ -298,6 +525,12 @@ export type Vm = {
   /** Claude CLI native 执行位热准入上限，也是预调度的席位上限；内核固定预开 20。 */
   session_slots?: number | null
   session_slots_override?: boolean
+  /** Claude family mode root-session cap. */
+  max_primary_sessions?: number | null
+  max_primary_sessions_override?: boolean
+  /** null = family mode disabled, children keep their own seats. */
+  max_subagents_per_session?: number | null
+  max_subagents_per_session_override?: boolean
   /** 去掉本槽覆盖（PATCH 字段传 null）后会落回的值。 */
   scheduling_inherited?: VmSchedulingInherited | null
   /** 单槽位配额覆盖；缺字段 = 跟随全局 `settings/quota`。GPT 槽位恒为 null。 */
@@ -320,6 +553,14 @@ export type Vm = {
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
   schedule_level_mode?: 'auto' | 'manual'
+  /** 所属统一分组池列表（前端聚合或后端附带）。 */
+  pools?: PoolBriefRef[]
+  /** 本槽工作时段；null / 缺省 = 24h 接单。窗口外不参与调度。 */
+  active_hours?: VmActiveHours | null
+  /** 工作时段实际使用的时区（自身钉住 → 槽位时区 → UTC）。 */
+  active_hours_timezone?: string | null
+  /** 此刻是否在工作时段内；未设时段为 null。独立于 availability（它可能被冷却/额度盖住）。 */
+  active_hours_active?: boolean | null
   rpm?: number
   /** 同等级权重（只用于 Codex 选槽；Claude 预调度不看），不是调度等级。 */
   weight?: number
@@ -339,9 +580,13 @@ export type Vm = {
   today_cache_read_tokens?: number
   today_cache_creation_tokens?: number
   total_cost?: number
+  /** 累计 token（含缓存），与 total_cost 同源。 */
+  total_tokens?: number
+  lifetime_usage?: { cost: number; tokens: number }
   expires_at?: string
   refreshed_at?: string
   oauth_source?: string
+  oauth_registration?: 'console' | 'oauth' | null
   account_uuid?: string
   org_uuid?: string
   access_preview?: string
@@ -385,12 +630,22 @@ export type Vm = {
   sessions?: { active?: number; max?: number }
   session_active?: number
   session_max?: number
-  /** 预调度席位簿：已占用的不同席位数，含宽限中的（Codex 为 null）。 */
+  /** Warm-up ramp segment summary; null when the slot is not warming (codex rows are null). */
+  warmup?: {
+    phase: 'warming' | 'paused' | 'abnormal'
+    started_at: string
+    accumulated_minutes: number
+    target_rpm: number
+    last_fatal_at: string | null
+  } | null
+  /** 预调度席位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   seats_used?: number | null
   /** 席位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
   seats_max?: number | null
-  /** `seats_used` 中请求已结束、为原设备保留的宽限席位数。 */
+  /** 重启交接短窗口里、请求已结束但槽位尚未交还的数量。正常结束后为 0。 */
   seats_grace?: number | null
+  /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
+  seat_sessions?: SeatOccupant[] | null
   /** 在该 VM 上排队的请求数（等席位、并发、冷却 / RPM）。 */
   queue_depth?: number | null
   /** `queue_depth` 中已有席位、只在等并发的请求数。 */
@@ -404,6 +659,12 @@ export type Vm = {
   window_7d_success?: number
   window_7d_errors?: number
   window_7d_tokens?: number
+  /** 近 24h 每 30 分钟 [成功, 失败]，最后一格是当前；无请求为 null。 */
+  health_24h?: Array<[number, number]> | null
+  window_fable_cost?: number
+  estimate_5h?: WindowEstimate
+  estimate_7d?: WindowEstimate
+  estimate_fable?: WindowEstimate | null
   [key: string]: unknown
 }
 
@@ -431,6 +692,8 @@ export type PoolSeatLive = {
   conc_waiting: number
   /** 正在这台 VM 上执行的请求数（含无席位探测与 pin）。 */
   inflight?: number
+  /** 占着槽位的 session；旧帧可能没有。 */
+  sessions?: SeatOccupant[]
 }
 
 /** `GET /api/panel/pool/stream` 的 `event: seats` 负载。 */
@@ -504,6 +767,34 @@ export type VmUsageStats = {
   endpoints: VmUsageStatsRank[]
 }
 
+/** `billing.window_5h` / `window_7d`：本窗口官方价汇总。 */
+export type VmBillingPeriod = {
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cache_read_tokens: number
+  cache_creation_tokens: number
+  total_cost: number
+}
+
+/** `billing.prev_window_5h` / `prev_window_7d`：上一个已结束的额度窗口，花费按窗口起止从日志汇总。 */
+export type VmClosedWindow = VmBillingPeriod & {
+  start: string
+  end: string
+  /** 窗口结束前最后一次读到的已用比例（0–1）。 */
+  used_ratio: number
+  /** 含缓存的 token 合计。 */
+  tokens: number
+  unpriced: number
+}
+
+/** `billing.window_5h_projection`：本窗口预计剩余。`source` 是总额度按哪个窗口推算，null 为算不出。 */
+export type VmWindowProjection = {
+  source: 'current' | 'previous' | null
+  total_usd: number | null
+  remaining_usd: number | null
+}
+
 export type VmDetailPayload = {
   vm?: Vm
   kernel?: VmKernelSnapshot | null
@@ -513,9 +804,25 @@ export type VmDetailPayload = {
     | (Record<string, unknown> & {
         by_model?: VmBillingModelRow[]
         usage_stats?: VmUsageStats | null
+        window_5h?: VmBillingPeriod | null
+        window_7d?: VmBillingPeriod | null
+        prev_window_5h?: VmClosedWindow | null
+        prev_window_7d?: VmClosedWindow | null
+        window_5h_projection?: VmWindowProjection | null
       })
     | null
   [key: string]: unknown
+}
+
+export type VmSeedFileObservation = {
+  ok: boolean
+  source: 'local' | 'node'
+  files: {
+    settings_json: 'present' | 'missing' | 'error'
+    claude_setting: 'present' | 'missing' | 'error'
+    kin_seed: 'present' | 'missing' | 'error'
+  }
+  error?: string
 }
 
 /** `GET/PUT /api/panel/vms/:id/seed-settings` 剥壳后的 payload。不展示 `cli_home`。 */
@@ -528,7 +835,24 @@ export type VmSeedSettings = {
   required_env?: Record<string, string>
   note?: string
   settings_json?: Record<string, unknown> | null
+  claude_setting?: string | null
   kin_seed?: Record<string, unknown> | null
+  seed_files?: VmSeedFileObservation
+  telemetry_log?: string[]
+  telemetry_log_error?: string | null
+  saved?: boolean
+  published?: boolean
+  applied?: boolean
+  service?: {
+    ok?: boolean
+    wrote?: boolean
+    published?: boolean
+    applied?: boolean
+    supported?: boolean
+    state?: string
+    code?: string
+    error?: string
+  }
   [key: string]: unknown
 }
 
@@ -566,6 +890,8 @@ export type OfficialCcStatus = {
   hello_ok?: boolean
   usage_ok?: boolean
   account_tier?: string
+  subscription_type?: string | null
+  rate_limit_tier?: string | null
   /** `profile` = 官方 /api/oauth/profile；`usage` = /usage 推断兜底。 */
   account_tier_source?: string
   /** 槽内 GET /v1/models 返回的模型 id。 */
@@ -593,6 +919,18 @@ export type VmQuotaView = {
 
 export type VmQuotaOverride = Partial<VmQuotaView>
 
+/** 单槽工作时段（`vm.policy.active_hours`）。start 晚于 end = 跨夜班次。 */
+export type VmActiveHours = {
+  /** 本地 'HH:MM' 开工时间。 */
+  start: string
+  /** 本地 'HH:MM' 收工时间；与 start 不允许相同。 */
+  end: string
+  /** IANA 时区钉住值；缺省跟随槽位时区（代理出口时区）。 */
+  timezone?: string
+  /** 允许窗口开始的星期，0 = 周日；缺省 = 每天。 */
+  days?: number[]
+}
+
 /** VM 并发 / RPM / 席位上限跟随时的取值：并发与 RPM 来自分档，席位来自 `inference.session_slots`。 */
 export type VmSchedulingInherited = {
   max_concurrency: number
@@ -601,6 +939,8 @@ export type VmSchedulingInherited = {
   max_sessions?: number | null
   /** Codex 行为 null。 */
   session_slots: number | null
+  max_primary_sessions?: number | null
+  max_subagents_per_session?: number | null
 }
 
 export type OpenAIQuotaPolicy = {

@@ -5,6 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   shouldReplaceSlotContainer,
+  slotContainerImageMismatch,
+  ensureSlotImage,
   proxyEndpointFromUrl,
   proxyEndpointFromVm,
   readWorkerProxyEndpoint,
@@ -20,6 +22,7 @@ import {
   CODEX_SLOT_ROLE,
 } from '../../src/lib/vm/vm-runtime.mjs'
 import { slotNetworkForVm } from '../../src/lib/vm/egress.mjs'
+import { kernelCpuCommand } from '../../src/lib/vm/kernel-cpu.mjs'
 
 const running = { running: true, networkMode: 'host', image: 'kin-os/ubuntu:24.04' }
 const stopped = { running: false, networkMode: 'host', image: 'kin-os/ubuntu:24.04' }
@@ -151,6 +154,32 @@ test('kvm runner on the wrong egress network is recreated', (t) => {
   assert.equal(slotWorkerNeedsRecreate(existing, vm, paths), true)
 })
 
+test('crash-looping kvm runner is replaced and recreated on reload even on the right network', (t) => {
+  const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-reload-kvm-loop-'))
+  t.after(() => fs.rmSync(runDir, { recursive: true, force: true }))
+  const vm = { id: 'vm-08', runtime: { type: 'kvm' }, proxy: { id: 'px-a' } }
+  const paths = { kernelSocket: path.join(runDir, 'kernel.sock') }
+  const existing = { running: false, restarting: true, networkMode: 'kin-eg-px-a', runtime: 'kvm', image: 'img' }
+  assert.equal(slotWorkerNeedsRecreate(existing, vm, paths), true)
+  assert.equal(
+    shouldReplaceSlotContainer({ existing, recreate: false, network: 'kin-eg-px-a', image: 'img', runtime: 'kvm' }),
+    true,
+  )
+})
+
+test('ensureSlotImage refreshes a cached tag and falls back to it when the registry is unreachable', async () => {
+  const calls = []
+  const registry = (pullOk) => (argv) => {
+    calls.push(argv.slice(0, 3).join(' '))
+    return { ok: argv[1] === 'pull' ? pullOk : true }
+  }
+  assert.equal((await ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(true) })).action, 'pulled')
+  assert.deepEqual(calls, ['docker pull ghcr.io/dofastted/kin-kvm-debian:12'])
+  calls.length = 0
+  assert.equal((await ensureSlotImage('debian-12', { runtime: 'kvm', run: registry(false) })).action, 'present')
+  assert.deepEqual(calls, ['docker pull ghcr.io/dofastted/kin-kvm-debian:12', 'docker image inspect'])
+})
+
 test('unbound slot does not recreate for a missing desired network', (t) => {
   const runDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-reload-nopx-'))
   t.after(() => fs.rmSync(runDir, { recursive: true, force: true }))
@@ -161,19 +190,6 @@ test('unbound slot does not recreate for a missing desired network', (t) => {
   assert.equal(slotNetworkForVm(vm), '')
   assert.equal(slotContainerNetworkMismatch(existing, vm), false)
   assert.equal(slotWorkerNeedsRecreate(existing, vm, paths), false)
-})
-
-test('reloadSlotWorker recreates on network mismatch before the KVM restart path', () => {
-  const src = fs.readFileSync(new URL('../../src/lib/vm/vm-runtime.mjs', import.meta.url), 'utf8')
-  const reload = src.slice(
-    src.indexOf('export function reloadSlotWorker'),
-    src.indexOf('export function slotKernelAlive'),
-  )
-  assert.match(reload, /slotWorkerNeedsRecreate\(existing, vm, paths\)/)
-  assert.ok(
-    reload.indexOf('slotWorkerNeedsRecreate') < reload.indexOf('isKvmRuntime(vm)'),
-    'network recreate must run before systemctl restart',
-  )
 })
 
 test('writeWorkerFiles uses the desired kin-eg network even if the container is gone', (t) => {
@@ -189,6 +205,107 @@ test('writeWorkerFiles uses the desired kin-eg network even if the container is 
   assert.equal(doc.proxy_url, '')
   assert.equal(doc.proxy_required, false)
 })
+
+test('writeWorkerFiles keeps the control-plane gid when chown succeeds', (t) => {
+  // Exercise the non-root gateway contract even when the test runner is root.
+  t.mock.method(process, 'getuid', () => 1000)
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-worker-group-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const vm = { id: 'vm-10', proxy: { id: 'px-new', host: '1.2.3.4', port: 1080 } }
+  const calls = []
+  const real = fs.chownSync
+  t.mock.method(fs, 'chownSync', (file, uid, gid) => {
+    calls.push({ file, uid, gid })
+    try {
+      real.call(fs, file, uid, gid)
+    } catch {}
+  })
+  writeWorkerFiles(vm, root, { routing: {} })
+  const runDir = path.join(root, 'vms', 'vm-10', 'run')
+  for (const name of ['.', 'worker.json', 'kernel.json']) {
+    const stat = fs.statSync(path.join(runDir, name))
+    assert.equal(stat.gid, process.getgid(), name)
+  }
+  assert.equal(fs.statSync(path.join(runDir, 'internal.token')).mode & 0o077, 0)
+  assert.equal(
+    calls.some((call) => call.file === runDir && call.gid === Number(process.env.KIN_VM_GID || 987)),
+    false,
+  )
+})
+
+test('writeWorkerFiles hands runtime files to the slot user when the gateway is root', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-worker-root-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const vm = { id: 'vm-10', proxy: { id: 'px-new', host: '1.2.3.4', port: 1080 } }
+  const calls = []
+  t.mock.method(process, 'getuid', () => 0)
+  t.mock.method(fs, 'chownSync', (file, uid, gid) => {
+    calls.push({ file, uid, gid })
+  })
+  writeWorkerFiles(vm, dir, { routing: {} })
+  const runDir = path.join(dir, 'vms', 'vm-10', 'run')
+  const slotGid = Number(process.env.KIN_VM_GID || 987)
+  const slotUid = Number(process.env.KIN_VM_UID_BASE || 10000) + 10
+  assert.equal(fs.statSync(runDir).mode & 0o777, 0o700)
+  for (const name of ['worker.json', 'kernel.json', 'internal.token']) {
+    const file = path.join(runDir, name)
+    assert.equal(fs.statSync(file).mode & 0o077, 0, name)
+    assert.ok(
+      calls.some((call) => call.file.startsWith(file) && call.uid === slotUid && call.gid === slotGid),
+      name,
+    )
+  }
+})
+
+test('root adopts an unchanged config left by the non-root gateway', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-worker-adopt-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const vm = { id: 'vm-10', proxy: { id: 'px-new', host: '1.2.3.4', port: 1080 } }
+  writeWorkerFiles(vm, dir, { routing: {} })
+  const runDir = path.join(dir, 'vms', 'vm-10', 'run')
+  for (const name of ['worker.json', 'kernel.json']) {
+    fs.chownSync(path.join(runDir, name), process.getuid(), process.getgid())
+  }
+  const calls = []
+  t.mock.method(process, 'getuid', () => 0)
+  t.mock.method(fs, 'chownSync', (file, uid, gid) => {
+    calls.push({ file, uid, gid })
+  })
+  writeWorkerFiles(vm, dir, { routing: {} })
+  const slotGid = Number(process.env.KIN_VM_GID || 987)
+  const slotUid = Number(process.env.KIN_VM_UID_BASE || 10000) + 10
+  for (const name of ['worker.json', 'kernel.json']) {
+    assert.ok(
+      calls.some((call) => call.file === path.join(runDir, name) && call.uid === slotUid && call.gid === slotGid),
+      name,
+    )
+  }
+})
+
+for (const [id, index] of [
+  ['account2example', 1],
+  ['vm-02', 2],
+]) {
+  test(`writeWorkerFiles gives run/ the slot owner of its files when root (${id})`, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-worker-owner-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    // Digits inside a named id are not a slot index; only vm-N or a bare number is (#740).
+    const vm = { id, proxy: { id: 'px-new', host: '1.2.3.4', port: 1080 } }
+    const calls = []
+    t.mock.method(process, 'getuid', () => 0)
+    t.mock.method(fs, 'chownSync', (file, uid, gid) => {
+      calls.push({ file, uid, gid })
+    })
+    writeWorkerFiles(vm, dir, { routing: {} })
+    const runDir = path.join(dir, 'vms', id, 'run')
+    const slotUid = Number(process.env.KIN_VM_UID_BASE || 10000) + index
+    const slotGid = Number(process.env.KIN_VM_GID || 987)
+    const dirCalls = calls.filter((call) => call.file === runDir)
+    assert.ok(dirCalls.length > 0)
+    for (const call of dirCalls) assert.deepEqual([call.uid, call.gid], [slotUid, slotGid])
+    assert.ok(calls.some((call) => call.file.startsWith(path.join(runDir, 'kernel.json')) && call.uid === slotUid))
+  })
+}
 
 test('proxyEndpoint strips userinfo', () => {
   assert.equal(proxyEndpointFromUrl('socks5h://user:pass@72.1.181.43:5437'), '72.1.181.43:5437')
@@ -237,14 +354,14 @@ test('isSlotProxyDesynced compares worker.json to vm.json', () => {
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('reload writes transparent egress for local exit without a SOCKS url', () => {
+test('reload writes transparent egress for local exit without a SOCKS url', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-reload-local-'))
   const vm = {
     id: 'vm-09',
     proxy_cli_enabled: true,
     proxy: { id: 'px-local', scheme: 'local', host: 'local', port: 0, url: null },
   }
-  const result = reloadSlotWorker(vm, root, { routing: {} })
+  const result = await reloadSlotWorker(vm, root, { routing: {} })
   const doc = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'vm-09', 'run', 'worker.json'), 'utf8'))
   assert.equal(doc.proxy_url, '')
   assert.equal(doc.proxy_required, false)
@@ -291,12 +408,10 @@ test('a GPT slot container idles instead of booting the Claude kernel', () => {
   const codex = { id: 'vm-codex-01', platform: 'openai', family: 'codex', codex_kernel: true }
   const claude = { id: 'vm-03', platform: 'anthropic' }
   assert.deepEqual(slotContainerCommand(codex, { wrapKernel: true }), ['sleep', 'infinity'])
-  assert.deepEqual(slotContainerCommand(claude, { wrapKernel: true }), [
-    '/home/kincli/.kin/kin-kernel',
-    '--gateway-worker',
-    '--config',
-    '/run/kin/kernel.json',
-  ])
+  assert.deepEqual(
+    slotContainerCommand(claude, { wrapKernel: true }),
+    kernelCpuCommand(['/home/kincli/.kin/kin-kernel', '--gateway-worker', '--config', '/run/kin/kernel.json']),
+  )
 })
 
 test('a GPT slot container is live without kernel.sock, and an old kin-kernel one is recreated once', (t) => {
@@ -309,12 +424,17 @@ test('a GPT slot container is live without kernel.sock, and an old kin-kernel on
   assert.equal(slotWorkerNeedsRecreate(current, codex, paths), false, 'reload must not docker rm a healthy GPT slot')
   // Created before the role label: PID 1 is kin-kernel and restarts every few minutes.
   assert.equal(slotWorkerNeedsRecreate({ running: true, networkMode: null, role: null }, codex, paths), true)
+  // A KVM runner has no role label: its PID 1 boots the guest. Recreating it reboots the VM on every reload.
+  const kvmCodex = { ...codex, runtime: { type: 'kvm' } }
+  const kvmRunner = { running: true, networkMode: null, runtime: 'kvm', role: null }
+  assert.equal(slotWorkerNeedsRecreate(kvmRunner, kvmCodex, paths), false)
+  assert.equal(slotWorkerNeedsRecreate(kvmRunner, codex, paths), false, 'container label alone marks a KVM runner')
   // A Claude slot is unaffected by the label.
   fs.writeFileSync(paths.kernelSocket, '')
   assert.equal(slotWorkerNeedsRecreate({ running: true, networkMode: null }, { id: 'vm-03' }, paths), false)
 })
 
-test('writeWorkerFiles and startVmRuntime use defaults when routing.json is absent', () => {
+test('writeWorkerFiles and startVmRuntime use defaults when routing.json is absent', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-no-routing-'))
   const prev = process.env.KIN_ROUTING_FILE
   delete process.env.KIN_ROUTING_FILE
@@ -326,14 +446,7 @@ test('writeWorkerFiles and startVmRuntime use defaults when routing.json is abse
     }
     const paths = writeWorkerFiles(vm, root, { transparent: true })
     assert.ok(fs.existsSync(paths.config))
-    let thrown = null
-    let result
-    try {
-      result = startVmRuntime(vm, root)
-    } catch (error) {
-      thrown = error
-    }
-    assert.equal(thrown, null)
+    const result = await startVmRuntime(vm, root)
     assert.ok(result)
     assert.equal(/Routing config/.test(String(result?.error || '')), false)
   } finally {
@@ -341,4 +454,102 @@ test('writeWorkerFiles and startVmRuntime use defaults when routing.json is abse
     else delete process.env.KIN_ROUTING_FILE
     fs.rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('image pull and build leave the event loop responsive', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-image-async-'))
+  const oldPath = process.env.PATH
+  t.after(() => {
+    process.env.PATH = oldPath
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  fs.writeFileSync(
+    path.join(dir, 'docker'),
+    `#!${process.execPath}
+const operation = process.argv[2]
+setTimeout(() => process.exit(operation === 'build' ? 0 : 1), 150)
+`,
+    { mode: 0o755 },
+  )
+  process.env.PATH = `${dir}${path.delimiter}${oldPath}`
+  let ticks = 0
+  const timer = setInterval(() => ticks++, 10)
+  t.after(() => clearInterval(timer))
+  const result = await ensureSlotImage('debian-12', { runtime: 'kvm' })
+  assert.equal(result.ok, true)
+  assert.equal(result.action, 'built')
+  assert.ok(ticks >= 5, `event loop stalled: only ${ticks} timer ticks`)
+})
+
+test('stopped slot is replaced when imageId mismatches even if tag matches, and slotContainerImageMismatch skips pinned qcow', () => {
+  const sameTagOldId = {
+    ...stopped,
+    imageId: 'sha256:old111',
+    runtime: 'kvm',
+    image: 'ghcr.io/dofastted/kin-kvm-debian:13',
+  }
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: sameTagOldId,
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:new222',
+      runtime: 'kvm',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: { ...sameTagOldId, running: true },
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:new222',
+      runtime: 'kvm',
+    }),
+    false,
+  )
+  assert.equal(
+    shouldReplaceSlotContainer({
+      existing: sameTagOldId,
+      recreate: false,
+      network: 'host',
+      image: sameTagOldId.image,
+      imageId: 'sha256:old111',
+      runtime: 'kvm',
+    }),
+    false,
+  )
+
+  const inspectRun = () => ({ ok: true, stdout: 'sha256:new222\n' })
+  assert.equal(
+    slotContainerImageMismatch(
+      sameTagOldId,
+      { id: 'vm-32', kernel: 'crag-debian13', runtime: { type: 'kvm' } },
+      { run: inspectRun },
+    ),
+    true,
+  )
+  assert.equal(
+    slotContainerImageMismatch(
+      { ...sameTagOldId, imageId: 'sha256:new222' },
+      { id: 'vm-32', kernel: 'crag-debian13', runtime: { type: 'kvm' } },
+      { run: inspectRun },
+    ),
+    false,
+  )
+  assert.equal(
+    slotContainerImageMismatch(
+      sameTagOldId,
+      {
+        id: 'vm-99',
+        kernel: 'debian-12',
+        runtime: { type: 'kvm' },
+        machine: { kvm_image_id: `sha256:${'a'.repeat(64)}` },
+      },
+      { run: inspectRun },
+    ),
+    false,
+  )
 })

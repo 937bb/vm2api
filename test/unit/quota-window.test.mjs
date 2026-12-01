@@ -16,7 +16,56 @@ import {
   hasOfficialUsageSample,
   hasLiveExtraSample,
   extraWindowSince,
+  wipeElapsedHeaderWindows,
+  parseResetMs,
+  listQuotaFromHeaders,
+  NO_RESET_REJECT_HOLD_MS,
+  noResetRejectUntilMs,
 } from '../../src/lib/pool/quota-window.mjs'
+import { quotaGuardUsage } from '../../src/lib/pool/pool-scheduler.mjs'
+
+test('wipeElapsedHeaderWindows clears unified 7d_oi when reset elapsed', () => {
+  const now = Date.parse('2026-10-19T09:00:00Z')
+  const resetSec = '1792206000'
+  assert.ok(parseResetMs(resetSec) <= now)
+  const { oi, changed } = wipeElapsedHeaderWindows(
+    { '7d_oi': { utilization: 1, reset: resetSec, status: 'rejected' } },
+    { now },
+  )
+  assert.equal(changed, true)
+  assert.equal(oi.utilization, 0)
+  assert.equal(oi.status, 'active')
+  assert.equal(oi.stale_reason, 'reset_elapsed')
+})
+
+test('wipeElapsedHeaderWindows keeps unified 7d_oi when reset is still future', () => {
+  const now = Date.parse('2026-10-19T09:00:00Z')
+  const resetSec = '1792810800'
+  assert.ok(parseResetMs(resetSec) > now)
+  const { oi, changed } = wipeElapsedHeaderWindows(
+    { '7d_oi': { utilization: 1, reset: resetSec, status: 'rejected' } },
+    { now },
+  )
+  assert.equal(changed, false)
+  assert.equal(oi, null)
+})
+
+test('listQuotaFromHeaders falls back to headers 7d_oi when unified has no window', () => {
+  const now = Date.parse('2026-10-19T09:00:00Z')
+  const resetSec = '1792810800'
+  const listed = listQuotaFromHeaders(
+    {
+      headers: {
+        '7d_oi': { utilization: 0.21, reset: resetSec, status: 'allowed' },
+        '5h': { utilization: 0.1, status: 'allowed', reset: '2099-01-01T00:00:00Z' },
+      },
+    },
+    { now },
+  )
+  assert.equal(listed.utilization_7d_oi, 0.21)
+  assert.equal(listed.status_7d_oi, 'allowed')
+  assert.equal(listed.reset_7d_oi, resetSec)
+})
 
 test('officialWindow prefers official over headers and leftover flat percent', () => {
   const u = {
@@ -207,11 +256,72 @@ test('isAccountQuotaExhausted ignores 429s the pool synthesized itself', () => {
   assert.equal(isAccountQuotaExhausted(poolRateLimited, 'rate limited'), false)
 })
 
-test('isAccountQuotaExhausted keeps provider 429s and plan-limit text', () => {
-  assert.equal(isAccountQuotaExhausted({ ok: false, status: 429, via: 'go-worker-stream' }, ''), true)
-  assert.equal(isAccountQuotaExhausted({ ok: false, status: 429 }, ''), true)
+test('isAccountQuotaExhausted needs evidence: a bare provider 429 names no spent window', () => {
+  assert.equal(isAccountQuotaExhausted({ ok: false, status: 429, via: 'go-worker-stream' }, ''), false)
+  assert.equal(isAccountQuotaExhausted({ ok: false, status: 429 }, 'Error'), false)
+  const bare = { ok: false, status: 429, via: 'go-worker-stream', headers: { 'request-id': 'req_1' } }
+  assert.equal(isAccountQuotaExhausted({ ...bare, policy: { reason: 'rate_limited_request' } }, 'Error'), false)
+  assert.equal(isAccountQuotaExhausted({ ...bare, policy: { reason: 'fable_rate_limited_unknown' } }, 'Error'), false)
+  assert.equal(isAccountQuotaExhausted({ ...bare, policy: { reason: 'rate_limited_unknown' } }, 'Error'), false)
+})
+
+test('isAccountQuotaExhausted keeps provider 429s with evidence and plan-limit text', () => {
+  const rejected = { 'anthropic-ratelimit-unified-5h-status': 'rejected' }
+  assert.equal(
+    isAccountQuotaExhausted({ ok: false, status: 429, via: 'go-worker-stream', headers: rejected }, ''),
+    true,
+  )
+  const rejected7 = { 'Anthropic-Ratelimit-Unified-7d-Status': 'rate_limited' }
+  assert.equal(isAccountQuotaExhausted({ ok: false, status: 429, headers: rejected7 }, ''), true)
+  const allowed = { 'anthropic-ratelimit-unified-5h-status': 'allowed' }
+  assert.equal(isAccountQuotaExhausted({ ok: false, status: 429, headers: allowed }, ''), false)
+  const graded = { ok: false, status: 429, via: 'go-worker-stream', policy: { reason: 'account_quota_exhausted' } }
+  assert.equal(isAccountQuotaExhausted(graded, "This request would exceed your account's rate limit."), true)
+  // The classifier's grade wins over a stale header.
+  assert.equal(
+    isAccountQuotaExhausted({ ok: false, status: 429, headers: rejected, policy: { reason: 'rpm_limited' } }, ''),
+    false,
+  )
   const planText = "You've hit your limit · resets 3pm"
   assert.equal(isAccountQuotaExhausted({ ok: false, status: 400, via: 'pool-failover' }, planText), true)
   assert.equal(isAccountQuotaExhausted({ ok: true, status: 200 }, planText), false)
   assert.equal(isAccountQuotaExhausted({ ok: false, status: 503, via: 'go-worker' }, ''), false)
+})
+
+test('a rejected 5h header with no reset lifts after its hold', () => {
+  // cf-9edf (2026-11-16): a bare 429 wrote 5h rejected with reset null and the
+  // seat stayed parked for 15h until a manual 限额查询.
+  const at = Date.parse('2026-11-16T15:12:05.879Z')
+  const unified = {
+    headers: {
+      '5h': { utilization: 0, reset: null, status: 'rejected' },
+      '7d': { utilization: 0.15, reset: '2026-11-21T12:00:00Z', status: 'allowed' },
+      sampled_at: '2026-11-16T15:11:59.704Z',
+      exhausted_at: '2026-11-16T15:12:05.879Z',
+    },
+  }
+  assert.equal(noResetRejectUntilMs(unified, '5h'), at + NO_RESET_REJECT_HOLD_MS)
+  assert.equal(headerHardBlocked(unified, '5h', at + 60_000), true)
+  assert.equal(headerHardBlocked(unified, '5h', at + NO_RESET_REJECT_HOLD_MS), false)
+  assert.equal(quotaGuardUsage(unified, at + 60_000)?.rejected, true)
+  assert.notEqual(quotaGuardUsage(unified, at + NO_RESET_REJECT_HOLD_MS)?.rejected, true)
+
+  const early = wipeElapsedHeaderWindows(unified, { now: at + 60_000 })
+  assert.equal(early.changed, false)
+  const late = wipeElapsedHeaderWindows(unified, { now: at + NO_RESET_REJECT_HOLD_MS + 1 })
+  assert.equal(late.changed, true)
+  assert.equal(late.headers['5h'].status, 'allowed')
+  assert.equal(late.headers.exhausted_at, null)
+  assert.equal(late.headers['7d'].status, 'allowed')
+})
+
+test('a rejected header with a future reset still holds past the no-reset hold', () => {
+  const at = Date.parse('2026-11-16T15:12:05.879Z')
+  const reset = new Date(at + 4 * 3600_000).toISOString()
+  const unified = {
+    headers: { '5h': { utilization: 1, reset, status: 'rejected' }, exhausted_at: new Date(at).toISOString() },
+  }
+  assert.equal(noResetRejectUntilMs(unified, '5h'), null)
+  assert.equal(headerHardBlocked(unified, '5h', at + 2 * 3600_000), true)
+  assert.equal(wipeElapsedHeaderWindows(unified, { now: at + 2 * 3600_000 }).changed, false)
 })

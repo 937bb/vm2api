@@ -2,12 +2,12 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   pickCodexSlots,
-  orderCodexSessionSlots,
   isCodexSlotParked,
   isCodexFailoverError,
   evaluateCodexQuotaSchedule,
+  codexSlotAllowsModel,
+  codexScheduleLevel,
 } from '../../src/lib/pool/codex-slot-pool.mjs'
-import { SessionLimitRegistry } from '../../src/lib/pool/session-limit.mjs'
 
 function gpt(id, patch = {}) {
   return {
@@ -68,6 +68,15 @@ test('empty GPT inventory is no_codex_vm', () => {
   assert.equal(picked.error, 'no_codex_vm')
 })
 
+test('expired GPT access is ready only while a refresh token exists', () => {
+  const now = Date.parse('2026-10-18T00:00:00.000Z')
+  const expired = Math.floor((now - 6 * 3600_000) / 1000)
+  const dead = gpt('vm-expired', { expires_at: expired, has_refresh: false })
+  const refreshable = gpt('vm-refreshable', { expires_at: expired, has_refresh: true })
+  assert.deepEqual(pickCodexSlots([dead], { now }).ids, [])
+  assert.deepEqual(pickCodexSlots([refreshable], { now }).ids, ['vm-refreshable'])
+})
+
 test('capped 5h window parks the slot', () => {
   const now = Date.parse('2026-09-17T00:00:00.000Z')
   assert.equal(
@@ -85,21 +94,73 @@ test('capped 5h window parks the slot', () => {
   )
 })
 
-test('account-scoped errors fail over; generic 5xx and committed hops do not', () => {
+test('429 and usage_limit_reached fail over; committed hops do not', () => {
   assert.equal(isCodexFailoverError({ ok: false, status: 429, committed: false }), true)
   assert.equal(isCodexFailoverError({ ok: false, status: 502, body: { error: { code: 'usage_limit_reached' } } }), true)
-  assert.equal(isCodexFailoverError({ ok: false, status: 503, body: { error: { code: 'no_capacity' } } }), true)
-  assert.equal(isCodexFailoverError({ ok: false, status: 503, body: { error: { code: 'server_error' } } }), false)
+  assert.equal(isCodexFailoverError({ ok: false, status: 500, body: { error: { code: 'server_error' } } }), true)
+  assert.equal(isCodexFailoverError({ ok: false, status: 502, body: { error: { code: 'provider_error' } } }), true)
   assert.equal(
-    isCodexFailoverError({ ok: false, status: 502, body: { error: { code: 'server_is_overloaded' } } }),
+    isCodexFailoverError({ ok: false, status: 400, body: { error: { code: 'invalid_request_error' } } }),
     false,
   )
+  assert.equal(isCodexFailoverError({ ok: false, transportError: true, status: 0 }), true)
   assert.equal(isCodexFailoverError({ ok: false, status: 429, committed: true }), false)
+  assert.equal(isCodexFailoverError({ ok: false, status: 502, body: { error: { code: 'upstream_transport' } } }), true)
   assert.equal(
-    isCodexFailoverError({ ok: false, status: 503, committed: true, body: { error: { code: 'no_capacity' } } }),
+    isCodexFailoverError({
+      ok: false,
+      status: 403,
+      body: { error: { code: 'content_policy_violation', message: 'blocked' } },
+    }),
     false,
   )
-  assert.equal(isCodexFailoverError({ ok: false, status: 502, body: { error: { code: 'upstream_transport' } } }), false)
+  assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 401,
+      body: { error: { code: 'invalid_request', message: 'token expired' } },
+    }),
+    true,
+  )
+  assert.equal(
+    isCodexFailoverError({ ok: false, status: 503, committed: false, body: { error: { code: 'server_error' } } }),
+    true,
+  )
+  assert.equal(
+    isCodexFailoverError({ ok: false, status: 503, committed: false, body: { error: { code: 'overloaded' } } }),
+    true,
+  )
+  assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 413,
+      body: { error: { code: 'invalid_request', message: 'request exceeds slot memory' } },
+    }),
+    false,
+  )
+  assert.equal(
+    isCodexFailoverError({ ok: false, status: 503, committed: true, body: { error: { code: 'server_error' } } }),
+    false,
+  )
+  assert.equal(
+    isCodexFailoverError({
+      ok: false,
+      status: 503,
+      body: { error: { code: 'codex_kernel_unavailable' } },
+    }),
+    false,
+  )
+})
+
+test('a held GPT slot records hold state until expiry for Rust telemetry', async () => {
+  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
+  rt.resetOpenAIAccountRuntime()
+  const now = Date.parse('2026-10-18T00:00:00.000Z')
+  rt.holdOpenAIAccount('vm-failed', { until: now + 60_000, reason: 'oauth_401', now })
+  assert.equal(rt.openAIAccountHold('vm-failed', now)?.reason, 'oauth_401')
+  assert.equal(rt.openAIAccountHold('vm-failed', now)?.until, now + 60_000)
+  assert.equal(rt.openAIAccountHold('vm-failed', now + 60_001), null)
+  rt.resetOpenAIAccountRuntime()
 })
 
 test('spent 5h window evaluates to restriction, not 调度关', () => {
@@ -162,49 +223,24 @@ test('elapsed 5h reset is not a live park', () => {
   )
 })
 
-test('a bound OpenAI session stays on its VM and a full window is skipped', () => {
-  const sessions = new SessionLimitRegistry()
-  const vms = [
-    gpt('vm-a', { utilization_5h: 0.1, policy: { maxSessions: 1 } }),
-    gpt('vm-b', { utilization_5h: 0.2, policy: { maxSessions: 1 } }),
-  ]
-  sessions.touch('vm-a', 'conv-a')
-  const again = orderCodexSessionSlots(vms, {
-    boundVmId: 'vm-a',
-    sessionKey: 'conv-a',
-    sessionLimit: sessions,
-  })
-  assert.equal(again.sticky, true)
-  assert.equal(again.ids[0], 'vm-a')
-  const fresh = orderCodexSessionSlots(vms, { sessionKey: 'conv-b', sessionLimit: sessions })
-  assert.deepEqual(fresh.ids, ['vm-b'])
-  sessions.touch('vm-b', 'conv-b')
-  const full = orderCodexSessionSlots(vms, { sessionKey: 'conv-c', sessionLimit: sessions })
-  assert.equal(full.error, 'session_window_full')
-  // session_slots is an execution seat count, never a conversation window cap.
-  const seatsOnly = [gpt('vm-a', { policy: { sessionSlots: 1 } })]
-  assert.deepEqual(orderCodexSessionSlots(seatsOnly, { sessionKey: 'conv-z', sessionLimit: sessions }).ids, ['vm-a'])
+test('Codex schedule level resolves manual override and 7d reset tier without legacy Node ordering', () => {
+  const now = Date.parse('2026-10-18T00:00:00.000Z')
+  const low = gpt('vm-low', { schedule_level_manual: 1, weight: 1, utilization_5h: 0.1 })
+  const high = gpt('vm-high-a', { schedule_level_manual: 10, weight: 2, utilization_5h: 0.3 })
+  assert.equal(codexScheduleLevel(low, now).level, 1)
+  assert.equal(codexScheduleLevel(high, now).level, 10)
+  assert.equal(pickCodexSlots([low, high], { now }).ids[0], 'vm-high-a')
 })
 
-test('panel max_concurrency on the listVms summary is the candidate cap (#150)', async () => {
-  const { codexAccountCandidate } = await import('../../src/lib/pool/codex-slot-pool.mjs')
-  const signals = { inFlight: 0 }
-  assert.equal(codexAccountCandidate(gpt('vm-a', { max_concurrency: 4 }), Date.now(), signals).concurrency, 4)
-  assert.equal(
-    codexAccountCandidate(gpt('vm-a', { policy: { maxConcurrency: 3 } }), Date.now(), signals).concurrency,
-    3,
-  )
-  const vms = [gpt('vm-a', { max_concurrency: 4 })]
+test('panel max_concurrency on the listVms summary is enforced by runtime slot cap (#150)', async () => {
   const { tryAcquireOpenAISlot, resetOpenAIAccountRuntime } = await import(
     '../../src/lib/pool/openai-account-runtime.mjs'
   )
   resetOpenAIAccountRuntime()
   tryAcquireOpenAISlot('vm-a', { concurrency: 4 })
   tryAcquireOpenAISlot('vm-a', { concurrency: 4 })
-  assert.deepEqual(orderCodexSessionSlots(vms).ids, ['vm-a'])
   tryAcquireOpenAISlot('vm-a', { concurrency: 4 })
   tryAcquireOpenAISlot('vm-a', { concurrency: 4 })
-  assert.equal(orderCodexSessionSlots(vms).error, 'capacity_unavailable')
   assert.equal(tryAcquireOpenAISlot('vm-a', { concurrency: 4 }), null)
   resetOpenAIAccountRuntime()
 })
@@ -215,27 +251,26 @@ test('panel max_rpm caps starts per minute on a GPT slot', async () => {
   )
   resetOpenAIAccountRuntime()
   const now = Date.parse('2026-09-27T00:00:00.000Z')
-  const vms = [gpt('vm-a', { max_rpm: 2 }), gpt('vm-b', { max_rpm: 0 })]
   for (let i = 0; i < 2; i++) tryAcquireOpenAISlot('vm-a', { concurrency: 2, maxRpm: 2, now }).release()
   assert.equal(tryAcquireOpenAISlot('vm-a', { concurrency: 2, maxRpm: 2, now: now + 1000 }), null)
-  assert.deepEqual(orderCodexSessionSlots(vms, { now: now + 1000 }).ids, ['vm-b'])
-  assert.ok(orderCodexSessionSlots(vms, { now: now + 61_000 }).ids.includes('vm-a'))
+  const reopened = tryAcquireOpenAISlot('vm-a', { concurrency: 2, maxRpm: 2, now: now + 61_000 })
+  assert.ok(reopened)
+  reopened.release()
   resetOpenAIAccountRuntime()
 })
 
 test('panel allowed_models keeps a GPT slot out of other models', () => {
-  const vms = [gpt('vm-a', { allowed_models: ['gpt-5.5'] }), gpt('vm-b')]
-  assert.deepEqual(orderCodexSessionSlots(vms, { model: 'gpt-5.4' }).ids, ['vm-b'])
-  assert.ok(orderCodexSessionSlots(vms, { model: 'gpt-5.5' }).ids.includes('vm-a'))
-  const only = orderCodexSessionSlots([vms[0]], { model: 'gpt-5.4' })
-  assert.equal(only.error, 'model_not_allowed')
-  assert.equal(orderCodexSessionSlots([vms[0]], { pin: 'vm-a', model: 'gpt-5.4' }).error, 'model_not_allowed')
+  const restricted = gpt('vm-a', { allowed_models: ['gpt-5.5'] })
+  const unrestricted = gpt('vm-b')
+  assert.equal(codexSlotAllowsModel(restricted, 'gpt-5.4'), false)
+  assert.equal(codexSlotAllowsModel(restricted, 'gpt-5.5'), true)
+  assert.equal(codexSlotAllowsModel(unrestricted, 'gpt-5.4'), true)
 })
 
-test('GPT wait queue wakes FIFO on release and caps at the configured default', async () => {
+test('GPT wait queue wakes FIFO on release and caps at 100 waiters', async () => {
   const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
   rt.resetOpenAIAccountRuntime()
-  assert.equal(rt.OPENAI_MAX_WAITERS, 256)
+  assert.equal(rt.OPENAI_MAX_WAITERS, 100)
   const deadline = Date.now() + 5000
   const order = []
   const first = rt.waitForOpenAICapacity({ deadline }).then((r) => order.push(['a', r.woken]))
@@ -251,8 +286,8 @@ test('GPT wait queue wakes FIFO on release and caps at the configured default', 
     ['a', true],
     ['b', true],
   ])
-  const parked = Array.from({ length: rt.OPENAI_MAX_WAITERS }, () => rt.waitForOpenAICapacity({ deadline }))
-  assert.equal(rt.openAIWaiterCount(), rt.OPENAI_MAX_WAITERS)
+  const parked = Array.from({ length: 100 }, () => rt.waitForOpenAICapacity({ deadline }))
+  assert.equal(rt.openAIWaiterCount(), 100)
   await assert.rejects(rt.waitForOpenAICapacity({ deadline }), { code: 'pool_wait_queue_full' })
   const ac = new AbortController()
   rt.resetOpenAIAccountRuntime()
@@ -263,143 +298,232 @@ test('GPT wait queue wakes FIFO on release and caps at the configured default', 
   assert.equal(rt.openAIWaiterCount(), 0)
 })
 
-test('RPM-only capacity miss reports when the window reopens', async () => {
+test('GPT wait queue wakes the oldest waiter for the freed account', async () => {
+  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
+  rt.resetOpenAIAccountRuntime()
+  const deadline = Date.now() + 5000
+  const order = []
+  const onlyB = rt.waitForOpenAICapacity({ deadline, accounts: ['vm-b'] }).then((r) => order.push(['b', r.accountId]))
+  const onlyA = rt.waitForOpenAICapacity({ deadline, accounts: ['vm-a'] }).then((r) => order.push(['a', r.accountId]))
+  rt.tryAcquireOpenAISlot('vm-a').release()
+  await onlyA
+  assert.deepEqual(order, [['a', 'vm-a']])
+  assert.equal(rt.openAIWaiterCount(), 1)
+  // No waiter takes vm-c: the release wakes nobody.
+  rt.tryAcquireOpenAISlot('vm-c').release()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(rt.openAIWaiterCount(), 1)
+  // An unscoped wake (routing change) still reaches the oldest waiter.
+  rt.wakeOpenAIWaiter()
+  await onlyB
+  assert.deepEqual(order, [
+    ['a', 'vm-a'],
+    ['b', null],
+  ])
+  rt.resetOpenAIAccountRuntime()
+})
+
+test('GPT wait queue re-parks a woken waiter at the head past the cap', async () => {
+  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
+  rt.resetOpenAIAccountRuntime()
+  const deadline = Date.now() + 5000
+  const parked = Array.from({ length: rt.OPENAI_MAX_WAITERS }, (_, i) =>
+    rt.waitForOpenAICapacity({ deadline }).then((r) => ({ i, ...r })),
+  )
+  await assert.rejects(rt.waitForOpenAICapacity({ deadline }), { code: 'pool_wait_queue_full' })
+  const again = rt
+    .waitForOpenAICapacity({ deadline, accounts: ['vm-a'], front: true })
+    .then((r) => ({ i: 'again', ...r }))
+  assert.equal(rt.openAIWaiterCount(), rt.OPENAI_MAX_WAITERS + 1)
+  rt.tryAcquireOpenAISlot('vm-a').release()
+  assert.deepEqual(await again, { i: 'again', woken: true, accountId: 'vm-a' })
+  rt.resetOpenAIAccountRuntime()
+  await Promise.all(parked)
+})
+
+test('RPM-only capacity miss blocks until the 60s window reopens', async () => {
   const { tryAcquireOpenAISlot, resetOpenAIAccountRuntime } = await import(
     '../../src/lib/pool/openai-account-runtime.mjs'
   )
   resetOpenAIAccountRuntime()
   const now = Date.parse('2026-09-27T00:00:00.000Z')
-  tryAcquireOpenAISlot('vm-a', { now }).release()
-  const full = orderCodexSessionSlots([gpt('vm-a', { max_rpm: 1 })], { now: now + 1000 })
-  assert.equal(full.error, 'capacity_unavailable')
-  assert.equal(full.retryAt, now + 60_000)
+  tryAcquireOpenAISlot('vm-a', { concurrency: 1, maxRpm: 1, now }).release()
+  assert.equal(tryAcquireOpenAISlot('vm-a', { concurrency: 1, maxRpm: 1, now: now + 1000 }), null)
+  const reopened = tryAcquireOpenAISlot('vm-a', { concurrency: 1, maxRpm: 1, now: now + 60_000 })
+  assert.ok(reopened)
+  reopened.release()
   resetOpenAIAccountRuntime()
 })
 
-test('high-volume RPM history prunes exactly without rescanning retained starts', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const now = Date.parse('2026-10-12T00:00:00.000Z')
-  for (let i = 0; i < 4096; i += 1) {
-    const lease = rt.tryAcquireOpenAISlot('vm-rpm', { concurrency: 40, now: now + i })
-    assert.ok(lease)
-    lease.release()
-  }
-  const partiallyExpired = rt.openAIRuntimeSignals('vm-rpm', now + 60_000 + 2048)
-  assert.equal(partiallyExpired.rpmCount, 2047)
-  assert.equal(partiallyExpired.rpmResetAt, now + 60_000 + 2049)
-  const empty = rt.openAIRuntimeSignals('vm-rpm', now + 65_000)
-  assert.equal(empty.rpmCount, 0)
-  assert.equal(empty.rpmResetAt, null)
-  rt.resetOpenAIAccountRuntime()
-})
-
-test('kernel capacity rejection temporarily blocks admission and reports its retry time', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const now = Date.parse('2026-10-12T00:00:00.000Z')
-  const retryAt = rt.markOpenAICapacityRejected('vm-a', now)
-  const busy = orderCodexSessionSlots([gpt('vm-a')], { now })
-  assert.equal(busy.error, 'capacity_unavailable')
-  assert.equal(busy.retryAt, retryAt)
-  const pinned = orderCodexSessionSlots([gpt('vm-a')], { now, pin: 'vm-a' })
-  assert.equal(pinned.error, 'capacity_unavailable')
-  assert.equal(pinned.retryAt, retryAt)
-  assert.deepEqual(orderCodexSessionSlots([gpt('vm-a')], { now: retryAt }).ids, ['vm-a'])
-  const probe = rt.tryAcquireOpenAISlot('vm-a', { concurrency: 40, now: retryAt })
-  assert.ok(probe)
-  assert.equal(rt.tryAcquireOpenAISlot('vm-a', { concurrency: 40, now: retryAt }), null)
-  probe.release()
-  assert.ok(rt.tryAcquireOpenAISlot('vm-a', { concurrency: 40, now: retryAt }))
-  rt.resetOpenAIAccountRuntime()
-})
-
-test('kernel cooldown survives completions from work admitted before the rejection', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const now = Date.parse('2026-10-13T00:00:00.000Z')
-  const until = now + 30_000
-  assert.equal(rt.markOpenAIKernelCooldown('vm-a', until), until)
-  rt.reportOpenAIAttempt('vm-a', 'succeeded', 100, now + 1_000)
-  assert.equal(rt.openAIRuntimeSignals('vm-a', now + 1_000).kernelCooldownUntil, until)
-  assert.equal(rt.tryAcquireOpenAISlot('vm-a', { concurrency: 40, now: now + 1_000 }), null)
-  const lease = rt.tryAcquireOpenAISlot('vm-a', { concurrency: 40, now: until })
-  assert.ok(lease)
-  lease.release()
-  rt.resetOpenAIAccountRuntime()
-})
-
-test('account recovery gate blocks new leases without changing configured concurrency', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  rt.beginOpenAIAccountRecovery('vm-gpt-a')
-  assert.equal(rt.openAIRuntimeSignals('vm-gpt-a').recoveryBlocked, true)
-  assert.equal(rt.tryAcquireOpenAISlot('vm-gpt-a', { concurrency: 40 }), null)
-  rt.endOpenAIAccountRecovery('vm-gpt-a')
-  const lease = rt.tryAcquireOpenAISlot('vm-gpt-a', { concurrency: 40 })
-  assert.ok(lease)
-  lease.release()
-  rt.resetOpenAIAccountRuntime()
-})
-
-test('shared static snapshots keep runtime capacity and recovery signals live', async () => {
-  const rt = await import('../../src/lib/pool/openai-account-runtime.mjs')
-  rt.resetOpenAIAccountRuntime()
-  const now = Date.parse('2026-10-13T00:00:00.000Z')
-  const vm = gpt('vm-gpt-a', { max_concurrency: 1 })
-  const snapshotCache = { expiresAt: now + 250, entries: new Map(), policy: null }
-
-  const available = orderCodexSessionSlots([vm], { now, snapshotCache })
-  assert.equal(available.candidates[0].concurrency, 1)
-  assert.equal(snapshotCache.entries.size, 1)
-
-  const lease = rt.tryAcquireOpenAISlot('vm-gpt-a', { concurrency: 1, now })
-  assert.ok(lease)
-  assert.equal(orderCodexSessionSlots([vm], { now: now + 1, snapshotCache }).error, 'capacity_unavailable')
-  lease.release()
-  assert.deepEqual(orderCodexSessionSlots([vm], { now: now + 2, snapshotCache }).ids, ['vm-gpt-a'])
-
-  rt.beginOpenAIAccountRecovery('vm-gpt-a')
-  assert.equal(orderCodexSessionSlots([vm], { now: now + 3, snapshotCache }).error, 'capacity_unavailable')
-  rt.endOpenAIAccountRecovery('vm-gpt-a')
-  assert.deepEqual(orderCodexSessionSlots([vm], { now: now + 4, snapshotCache }).ids, ['vm-gpt-a'])
-  rt.resetOpenAIAccountRuntime()
-})
-
-test('static snapshot expiry refreshes quota and policy while request filters stay live', () => {
-  const now = Date.parse('2026-10-13T00:00:00.000Z')
-  const vm = gpt('vm-gpt-a', {
-    utilization_5h: 1,
-    reset_5h: new Date(now + 200).toISOString(),
-    max_concurrency: 2,
-    allowed_models: ['gpt-5.4'],
+test('a slot inside its rest window is neither ready nor parked', () => {
+  const now = Date.parse('2026-09-17T12:00:00.000Z')
+  const resting = gpt('vm-rest', {
+    timezone: 'UTC',
+    policy: { active_hours: { start: '20:00', end: '08:00', timezone: 'UTC' } },
   })
-  const snapshotCache = { expiresAt: now + 250, entries: new Map(), policy: null }
+  const picked = pickCodexSlots([resting, gpt('vm-on')], { now })
+  assert.deepEqual(picked.ready, ['vm-on'])
+  assert.deepEqual(picked.parked, [])
+  assert.deepEqual(picked.ids, ['vm-on'])
+})
 
-  const parked = orderCodexSessionSlots([vm], { now, snapshotCache, model: 'gpt-5.4' })
-  assert.deepEqual(parked.parked, ['vm-gpt-a'])
-  assert.equal(parked.candidates.length, 0)
-  vm.max_concurrency = 40
+test('an all-rest pool reports pool_resting with the first window open', () => {
+  const now = Date.parse('2026-09-17T12:00:00.000Z')
+  const resting = gpt('vm-rest', {
+    policy: { active_hours: { start: '20:00', end: '08:00', timezone: 'UTC' } },
+  })
+  const picked = pickCodexSlots([resting], { now })
+  assert.equal(picked.error, 'pool_resting')
+  assert.equal(picked.retryAt, Date.parse('2026-09-17T20:00:00.000Z'))
+  assert.deepEqual(picked.ids, [])
+})
 
-  const stillCached = orderCodexSessionSlots([vm], { now: now + 100, snapshotCache, model: 'gpt-5.4' })
-  assert.deepEqual(stillCached.parked, ['vm-gpt-a'])
-  assert.equal(stillCached.candidates.length, 0)
-  assert.equal(
-    orderCodexSessionSlots([vm], { now: now + 100, snapshotCache, model: 'gpt-6' }).error,
-    'model_not_allowed',
-  )
-  assert.equal(
-    orderCodexSessionSlots([vm], {
-      now: now + 100,
-      snapshotCache,
-      model: 'gpt-5.4',
-      excluded: new Set(['vm-gpt-a']),
-    }).error,
-    'candidates_exhausted',
-  )
+test('a resting slot that cannot serve the model promises no wake time', () => {
+  const now = Date.parse('2026-09-17T12:00:00.000Z')
+  const resting = gpt('vm-rest', {
+    policy: { allowed_models: ['gpt-other'], active_hours: { start: '20:00', end: '08:00', timezone: 'UTC' } },
+  })
+  assert.equal(pickCodexSlots([resting], { now, model: 'gpt-test' }).error, 'no_codex_vm')
+})
 
-  const refreshed = orderCodexSessionSlots([vm], { now: now + 300, snapshotCache, model: 'gpt-5.4' })
-  assert.deepEqual(refreshed.ids, ['vm-gpt-a'])
-  assert.deepEqual(refreshed.parked, [])
-  assert.equal(refreshed.candidates[0].concurrency, 40)
+test('a resting home is skipped in pickCodexSlots until its active window opens', () => {
+  const now = Date.parse('2026-09-17T12:00:00.000Z')
+  const home = gpt('vm-home', {
+    policy: { active_hours: { start: '20:00', end: '08:00', timezone: 'UTC' } },
+  })
+  const other = pickCodexSlots([home, gpt('vm-on')], { now })
+  assert.deepEqual(other.ids, ['vm-on'])
+  const alone = pickCodexSlots([home], { now })
+  assert.equal(alone.error, 'pool_resting')
+  assert.equal(alone.retryAt, Date.parse('2026-09-17T20:00:00.000Z'))
+})
+
+test('a pin still reaches a resting GPT slot', () => {
+  const now = Date.parse('2026-09-17T12:00:00.000Z')
+  const resting = gpt('vm-rest', {
+    policy: { active_hours: { start: '20:00', end: '08:00', timezone: 'UTC' } },
+  })
+  const picked = pickCodexSlots([resting], { pin: 'vm-rest', now })
+  assert.deepEqual(picked.ids, ['vm-rest'])
+})
+
+test('a listVms summary (top-level active_hours) is gated too', () => {
+  const now = Date.parse('2026-09-17T12:00:00.000Z')
+  const resting = gpt('vm-rest', {
+    timezone: 'UTC',
+    active_hours: { start: '20:00', end: '08:00', timezone: 'UTC' },
+  })
+  const picked = pickCodexSlots([resting, gpt('vm-on')], { now })
+  assert.deepEqual(picked.ids, ['vm-on'])
+})
+
+test('24h window + 0-minute record: local 5h/7d gate stays open while 100% 24h cap parks and restricts (#1744)', async () => {
+  const { codexQuotaWindowReason, evaluateCodexQuotaSchedule } = await import('../../src/lib/pool/codex-slot-pool.mjs')
+  const { buildCodexUsageView } = await import('../../src/lib/protocol/codex-usage.mjs')
+  const { evaluateOpenAIQuotaGate } = await import('../../src/lib/pool/openai-quota-policy.mjs')
+  const { isQuotaWindowReason } = await import('../../src/lib/pool/availability.mjs')
+  const { stateOfReason } = await import('../../src/lib/pool/schedule-state.mjs')
+  const now = Date.parse('2026-11-24T12:00:00.000Z')
+  const resetAt = new Date(now + 4 * 3600_000).toISOString()
+
+  const healthyExtra = {
+    codex_primary_window_minutes: 1440,
+    codex_primary_used_percent: 92,
+    codex_primary_reset_at: resetAt,
+    codex_secondary_window_minutes: 0,
+    codex_secondary_used_percent: 0,
+    // Stale misclassified aliases from older builds must not trigger 7d local gate.
+    codex_5h_window_minutes: 0,
+    codex_5h_used_percent: 0,
+    codex_7d_window_minutes: 1440,
+    codex_7d_used_percent: 92,
+  }
+  const healthyVm = {
+    id: 'vm-24h-a',
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    schedulable: true,
+    has_token: true,
+    codex: { extra: healthyExtra, usage: buildCodexUsageView(healthyExtra) },
+    codex_usage: buildCodexUsageView(healthyExtra),
+  }
+  assert.equal(evaluateOpenAIQuotaGate(healthyVm, { limit_5h: 0.8, limit_7d: 0.8 }, now).limited, false)
+  assert.equal(isCodexSlotParked(healthyVm, now, { limit_5h: 0.8, limit_7d: 0.8 }), false)
+  assert.equal(codexQuotaWindowReason(healthyVm, now), null)
+
+  // Summary-only VM (no codex.extra) with 100% 24h cap must still park with quota_24h_header.
+  const cappedExtra = {
+    codex_primary_window_minutes: 1440,
+    codex_primary_used_percent: 100,
+    codex_primary_reset_at: resetAt,
+    codex_secondary_window_minutes: 0,
+    codex_secondary_used_percent: 0,
+  }
+  const cappedSummaryVm = {
+    id: 'vm-24h-capped',
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    schedulable: true,
+    has_token: true,
+    codex_usage: buildCodexUsageView(cappedExtra),
+  }
+  assert.equal(isCodexSlotParked(cappedSummaryVm, now), true)
+  assert.equal(codexQuotaWindowReason(cappedSummaryVm, now), 'quota_24h_header')
+  assert.equal(isQuotaWindowReason('quota_24h_header'), true)
+  assert.equal(stateOfReason('quota_24h_header')?.text, '24h 限制')
+
+  const sched = evaluateCodexQuotaSchedule(cappedSummaryVm, now)
+  assert.equal(sched.action, 'restrict')
+  assert.equal(sched.reason, 'quota_24h_header')
+  assert.equal(sched.until, Date.parse(resetAt))
+
+  // Summary-only VM without snapshot or window_minutes still infers 24h from window id.
+  const windowsOnlyVm = {
+    id: 'vm-24h-windows-only',
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    schedulable: true,
+    has_token: true,
+    codex_usage: {
+      windows: [{ id: '24h', used_percent: 100, reset_at: resetAt }],
+    },
+  }
+  assert.equal(isCodexSlotParked(windowsOnlyVm, now), true)
+  assert.equal(codexQuotaWindowReason(windowsOnlyVm, now), 'quota_24h_header')
+
+  // Stress sorting compares actual 24h utilization across 24h-only summary VMs.
+  const low24h = {
+    id: 'vm-24h-low',
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    schedulable: true,
+    has_token: true,
+    codex_usage: buildCodexUsageView({
+      codex_primary_window_minutes: 1440,
+      codex_primary_used_percent: 10,
+      codex_secondary_window_minutes: 0,
+      codex_secondary_used_percent: 0,
+    }),
+  }
+  const high24h = {
+    id: 'vm-24h-high',
+    platform: 'openai',
+    family: 'codex',
+    status: 'running',
+    schedulable: true,
+    has_token: true,
+    codex_usage: buildCodexUsageView({
+      codex_primary_window_minutes: 1440,
+      codex_primary_used_percent: 80,
+      codex_secondary_window_minutes: 0,
+      codex_secondary_used_percent: 0,
+    }),
+  }
+  const picked = pickCodexSlots([high24h, low24h, cappedSummaryVm], { now })
+  assert.deepEqual(picked.ready, ['vm-24h-low', 'vm-24h-high'])
+  assert.deepEqual(picked.parked, ['vm-24h-capped'])
 })

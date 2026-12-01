@@ -9,8 +9,8 @@ workdir=''
 interactive=0
 tty=0
 detach=0
-# Newline-separated KEY=VAL so values may contain spaces.
-env_lines=''
+# Accumulated export statements; each -e is quoted at parse time (values may contain newlines).
+env_exports=''
 
 usage() {
   echo "usage: kin-guest-exec [-u uid[:gid]] [-e K=V]... [-w dir] [-i] [-t] [-d] -- argv..." >&2
@@ -36,8 +36,11 @@ while [ $# -gt 0 ]; do
     -e)
       [ $# -ge 2 ] || usage
       case "$2" in
-        *=*) env_lines="${env_lines}${2}
-" ;;
+        *=*)
+          _ek=${2%%=*}
+          _ev=${2#*=}
+          env_exports="${env_exports}export ${_ek}=$(posix_quote "$_ev"); "
+          ;;
         *) echo "kin-guest-exec: -e expects KEY=VAL" >&2; exit 2 ;;
       esac
       shift 2
@@ -67,18 +70,15 @@ fi
 
 inner=''
 
+# When dropping from root ssh into a slot uid, clear root's MAIL and seed USER/LOGNAME/HOME
+# from /etc/passwd first so callers omitting -e do not inherit root's environment. Explicit -e wins.
+if [ -n "$uid" ]; then
+  inner="${inner}unset MAIL; _pw_u=''; _pw_h=''; if [ -r /etc/passwd ]; then while IFS=: read -r _pn _pp _pu _pg _pc _ph _ps; do if [ \"\$_pu\" = $(posix_quote "$uid") ]; then _pw_u=\$_pn; _pw_h=\$_ph; break; fi; done < /etc/passwd; fi; if [ -n \"\$_pw_u\" ]; then export USER=\"\$_pw_u\" LOGNAME=\"\$_pw_u\"; fi; if [ -n \"\$_pw_h\" ]; then export HOME=\"\$_pw_h\"; fi; "
+fi
+
 # Build the remote script without a pipe so we keep the current shell.
-if [ -n "$env_lines" ]; then
-  oldifs=$IFS
-  IFS='
-'
-  for line in $env_lines; do
-    [ -n "$line" ] || continue
-    key=${line%%=*}
-    val=${line#*=}
-    inner="${inner}export ${key}=$(posix_quote "$val"); "
-  done
-  IFS=$oldifs
+if [ -n "$env_exports" ]; then
+  inner="${inner}${env_exports}"
 fi
 if [ -n "$workdir" ]; then
   inner="${inner}cd $(posix_quote "$workdir") || exit; "
@@ -111,11 +111,27 @@ if [ "$detach" -eq 0 ] && [ "$interactive" -eq 1 ]; then
   set -- "$@" -o RequestTTY=auto
 fi
 
-if ! timeout 8 ssh "$@" root@127.0.0.1 "$remote"; then
+run_ssh() {
+  # Foreground commands use the caller's deadline (e.g. official Claude bootstrap).
+  # ConnectTimeout still bounds SSH setup; only detached launch is a short command.
+  if [ "$detach" -eq 1 ]; then
+    timeout 8 ssh "$@" root@127.0.0.1 "$remote"
+  else
+    ssh "$@" root@127.0.0.1 "$remote"
+  fi
+}
+
+# Capture $? in the else branch: `if ! cmd` makes $? always 0 in then (inverted test status).
+if run_ssh "$@"; then
+  exit 0
+else
   st=$?
-  if [ "$st" -eq 255 ] || [ "$st" -eq 124 ]; then
+  if [ "$st" -eq 255 ]; then
     echo "guest ssh unavailable" >&2
     exit 1
+  fi
+  if [ "$detach" -eq 1 ] && [ "$st" -eq 124 ]; then
+    echo "kin-guest-exec: guest command launch timed out" >&2
   fi
   exit "$st"
 fi

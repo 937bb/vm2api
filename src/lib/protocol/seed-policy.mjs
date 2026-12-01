@@ -4,16 +4,16 @@
  *
  * Telemetry has one read: `telemetry_disabled === false` means on
  * (`isTelemetryEnabled`). Everything else is a mirror of that bit.
- *   on  → delete kill-switch keys; sidecar on
- *         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1"
+ *   on  → delete managed kill-switch keys; native 1P policy on
  *         do_not_track = false
- *   off → kill-switch keys = "1"; sidecar off
- *         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "0"
+ *   off → kill-switch keys = "1"; native collection/sending off and queue cleared
  *         do_not_track = true (DO_NOT_TRACK=1)
  * grove_enabled is always false (Help improve Claude off).
- * Official CLI treats any set NONESSENTIAL value, including "0", as
- * essential-traffic (GitHub #84631). The seed still writes the requested
- * literal. Other kill switches must be absent when telemetry is on.
+ * CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is unset by default (never written,
+ * and stripped from legacy env) because official CLI treats any set value,
+ * including "0", as essential-traffic (GitHub #84631), which blocks /usage.
+ * Only written as "1" when global routing.telemetry.disable_nonessential_traffic
+ * is explicitly enabled.
  */
 
 export function isTelemetryEnabled(pol = {}) {
@@ -23,12 +23,24 @@ export function isTelemetryEnabled(pol = {}) {
 /**
  * Official CLI kill switches. When telemetry is ON these keys must be
  * absent — GitHub #84631: the value "0" still disables.
- * NONESSENTIAL is not in this map; it is always written by the contract.
+ * NONESSENTIAL is not in this map: it stays unset by default and is only
+ * written as "1" when global routing.telemetry.disable_nonessential_traffic
+ * is explicitly enabled.
  * Bedrock and Vertex are not telemetry switches. A value of "1" makes the
  * official CLI fetch AWS credentials from 169.254.169.254 instead of
  * calling Anthropic. They are forced to "0" below.
  */
 export const NONESSENTIAL_TRAFFIC_ENV_KEY = 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'
+
+// Keep a visible, editable copy of the Claude opt-out setting next to the
+// generated settings.json. The file is intentionally plain text so operators
+// can inspect or replace it without having to edit JSON.
+export const DEFAULT_CLAUDE_SETTING = `${NONESSENTIAL_TRAFFIC_ENV_KEY}=1`
+
+export function normalizeClaudeSetting(value) {
+  if (typeof value !== 'string') return DEFAULT_CLAUDE_SETTING
+  return value.replace(/\r\n?/g, '\n').replace(/\n+$/g, '')
+}
 
 export const TELEMETRY_KILL_ENV = Object.freeze({
   DISABLE_TELEMETRY: '1',
@@ -50,6 +62,7 @@ export const TELEMETRY_KILL_ENV_KEYS = Object.freeze([...Object.keys(TELEMETRY_K
  */
 export const LEGACY_SCRIPT_ENV_KEYS = Object.freeze([
   ...TELEMETRY_KILL_ENV_KEYS,
+  'CLAUDE_CODE_DISABLE_TELEMETRY',
   ...Object.keys(CLOUD_PROVIDER_OFF_ENV),
   NONESSENTIAL_TRAFFIC_ENV_KEY,
   'ANTHROPIC_BASE_URL',
@@ -58,27 +71,21 @@ export const LEGACY_SCRIPT_ENV_KEYS = Object.freeze([
   'ANTHROPIC_UNIX_SOCKET',
 ])
 
-/** @deprecated use TELEMETRY_KILL_ENV; kept for panel payloads when telemetry is off */
-export const REQUIRED_SEED_ENV = TELEMETRY_KILL_ENV
-
 export function stripLegacyScriptEnv(env = {}) {
   const next = { ...(env && typeof env === 'object' ? env : {}) }
   for (const key of LEGACY_SCRIPT_ENV_KEYS) delete next[key]
   return next
 }
 
-export function nonessentialTrafficValue(pol = {}) {
-  return isTelemetryEnabled(pol) ? '1' : '0'
-}
-
-export function applyRequiredSeedEnv(env = {}, pol = {}) {
+export function applyRequiredSeedEnv(env = {}, pol = {}, { disableNonessentialTraffic = false } = {}) {
   const next = { ...env }
   if (isTelemetryEnabled(pol)) {
     for (const key of TELEMETRY_KILL_ENV_KEYS) delete next[key]
   } else {
     Object.assign(next, TELEMETRY_KILL_ENV)
   }
-  next[NONESSENTIAL_TRAFFIC_ENV_KEY] = nonessentialTrafficValue(pol)
+  if (disableNonessentialTraffic === true) next[NONESSENTIAL_TRAFFIC_ENV_KEY] = '1'
+  else delete next[NONESSENTIAL_TRAFFIC_ENV_KEY]
   for (const key of Object.keys(CLOUD_PROVIDER_OFF_ENV)) delete next[key]
   Object.assign(next, CLOUD_PROVIDER_OFF_ENV)
   return next
@@ -88,7 +95,7 @@ export function applyRequiredSeedEnv(env = {}, pol = {}) {
  * Authoritative slot settings.env. Extra / leftover script keys are
  * stripped; TZ/LANG come from the slot, then the telemetry contract.
  */
-export function buildSlotSettingsEnv(pol = {}, { timezone, locale, extra } = {}) {
+export function buildSlotSettingsEnv(pol = {}, { timezone, locale, extra, disableNonessentialTraffic = false } = {}) {
   const merged = {
     ...(typeof extra === 'object' && extra ? extra : {}),
     ...(pol.extra_env && typeof pol.extra_env === 'object' ? pol.extra_env : {}),
@@ -101,31 +108,45 @@ export function buildSlotSettingsEnv(pol = {}, { timezone, locale, extra } = {})
   }
   if (!isTelemetryEnabled(pol)) env.DO_NOT_TRACK = '1'
   else delete env.DO_NOT_TRACK
-  const out = applyRequiredSeedEnv(env, pol)
+  const out = applyRequiredSeedEnv(env, pol, { disableNonessentialTraffic })
   // 2.1.283+ sends x-claude-code-prompt-id only when this is set. Default on.
   out.CLAUDE_CODE_GATEWAY_HINT_HEADERS = '1'
+  if (out.CLAUDE_CODE_ATTRIBUTION_HEADER == null) out.CLAUDE_CODE_ATTRIBUTION_HEADER = '0'
   return out
 }
 
-export function buildSeedSettingsEnv(pol = {}, extra = {}) {
-  return buildSlotSettingsEnv(pol, { extra })
+export function callerAutoCompactWindow(body = {}) {
+  const sources = [body?.settings?.env, body?.claude_settings?.env, body?.env]
+  for (const source of sources) {
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue
+    const value = Number(source.CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+    if (Number.isInteger(value) && value >= 100_000 && value <= 1_000_000) return value
+  }
+  return null
 }
 
-export function seedTelemetryContract(pol = {}) {
+export function buildSeedSettingsEnv(pol = {}, extra = {}, opts = {}) {
+  return buildSlotSettingsEnv(pol, { extra, ...opts })
+}
+
+export function seedTelemetryContract(pol = {}, { disableNonessentialTraffic = false } = {}) {
   const enabled = isTelemetryEnabled(pol)
+  const suppressNonessential = disableNonessentialTraffic === true
+  const nonessentialNote = suppressNonessential ? 'NONESSENTIAL=1' : 'NONESSENTIAL deleted'
   return {
     telemetry_enabled: enabled,
     telemetry_disabled: !enabled,
+    disable_nonessential_traffic: suppressNonessential,
     kill_keys: [...TELEMETRY_KILL_ENV_KEYS],
     required_env: {
       ...(enabled ? {} : TELEMETRY_KILL_ENV),
-      [NONESSENTIAL_TRAFFIC_ENV_KEY]: enabled ? '1' : '0',
+      ...(suppressNonessential ? { [NONESSENTIAL_TRAFFIC_ENV_KEY]: '1' } : {}),
       ...CLOUD_PROVIDER_OFF_ENV,
     },
     grove_enabled: false,
     note: enabled
-      ? 'telemetry on: kill-switch keys deleted; NONESSENTIAL=1; Bedrock and Vertex forced off; grove_enabled false'
-      : 'telemetry off: DISABLE_TELEMETRY=1; NONESSENTIAL=0; Bedrock and Vertex forced off; grove_enabled false',
+      ? `telemetry on: kill-switch keys deleted; ${nonessentialNote}; Bedrock and Vertex forced off; grove_enabled false`
+      : `telemetry off: DISABLE_TELEMETRY=1; ${nonessentialNote}; Bedrock and Vertex forced off; grove_enabled false`,
   }
 }
 
@@ -141,6 +162,7 @@ export function defaultSeedPolicy(partial = {}) {
     reject_client_metadata_identity: partial.reject_client_metadata_identity !== false,
     theme: partial.theme || 'dark',
     extra_env: partial.extra_env && typeof partial.extra_env === 'object' ? partial.extra_env : {},
+    claude_setting: normalizeClaudeSetting(partial.claude_setting),
     settings_json_override:
       partial.settings_json_override && typeof partial.settings_json_override === 'object'
         ? partial.settings_json_override
@@ -149,15 +171,40 @@ export function defaultSeedPolicy(partial = {}) {
 }
 
 /**
- * Latest create / official-init default. Telemetry is ON (console「标准」).
- * Do not use this to normalize existing slots that omit the field —
- * those still mean telemetry off via defaultSeedPolicy().
+ * New slots follow `routing.telemetry.default_enabled`. Missing or false keeps telemetry off.
+ * When `defaultEnabled` is true it overrides a packaged `telemetry_disabled`.
+ * When it is false, an explicit `telemetry_disabled` in `partial` still wins.
  */
-export function standardSeedPolicy(partial = {}) {
-  return defaultSeedPolicy({
-    telemetry_disabled: false,
-    ...partial,
-  })
+export function standardSeedPolicy(partial = {}, { defaultEnabled = false } = {}) {
+  const telemetryDisabled = defaultEnabled === true ? false : !isTelemetryEnabled(partial)
+  return defaultSeedPolicy({ ...partial, telemetry_disabled: telemetryDisabled })
+}
+
+export const INBOUND_IDENTITY_HEADER_KEYS = Object.freeze(['x-machine-id', 'x-kin-machine-id', 'x-kin-device-id'])
+
+export const INBOUND_IDENTITY_BODY_KEYS = Object.freeze([
+  'machine_id',
+  'machineId',
+  'meachine_id',
+  'meachineId',
+  'device_id',
+  'deviceId',
+])
+
+const STRIPPED_IDENTITY_HEADER_SET = new Set(INBOUND_IDENTITY_HEADER_KEYS)
+
+/**
+ * Strip inbound machine/device identity headers before forwarding upstream.
+ * Matches header names case-insensitively so mixed-case keys never leak.
+ */
+export function sanitizeOutboundHeaders(headers = {}) {
+  if (!headers || typeof headers !== 'object') return {}
+  const out = {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (STRIPPED_IDENTITY_HEADER_SET.has(String(k).toLowerCase())) continue
+    out[k] = v
+  }
+  return out
 }
 
 /**
@@ -167,6 +214,7 @@ export function standardSeedPolicy(partial = {}) {
 export function sanitizeInboundBody(body, seedPolicy = {}) {
   if (!body || typeof body !== 'object') return body || {}
   const out = { ...body }
+  delete out.caller_cwd // Internal worker envelope field, never a public body field.
   const rejectMeta = seedPolicy.reject_client_metadata_identity !== false
   const rejectSettings = seedPolicy.reject_client_settings !== false
   if (rejectMeta && out.metadata && typeof out.metadata === 'object') {
@@ -175,10 +223,14 @@ export function sanitizeInboundBody(body, seedPolicy = {}) {
     delete md.userId
     delete md.machine_id
     delete md.machineId
+    delete md.meachine_id
+    delete md.meachineId
+    delete md.device_id
+    delete md.deviceId
     delete md.session_source
     const allow = {}
     for (const [k, v] of Object.entries(md)) {
-      if (!/user|machine|device|host|tz|timezone|locale|setting/i.test(k)) allow[k] = v
+      if (!/user|me?achine|device|host|tz|timezone|locale|setting/i.test(k)) allow[k] = v
     }
     if (Object.keys(allow).length) out.metadata = allow
     else delete out.metadata
@@ -191,6 +243,7 @@ export function sanitizeInboundBody(body, seedPolicy = {}) {
   if (rejectMeta) {
     delete out.user
     delete out.user_id
+    for (const key of INBOUND_IDENTITY_BODY_KEYS) delete out[key]
   }
   return out
 }

@@ -1,22 +1,45 @@
 /**
  * ChatGPT / Codex quota + rate-limit-reset-credit.
- * Upstream via slot SOCKS5 only. Mirrors sub2api OpenAIQuotaService,
- * without auto-reset, spark shadow, or agent-identity recovery.
+ * Upstream via slot SOCKS5 only, without auto-reset, spark shadow, or
+ * agent-identity recovery.
  */
 import crypto from 'node:crypto'
-import { getVm, syncCodexQuotaSchedule } from '../vm/vm-registry.mjs'
+import { getVm, syncCodexQuotaSchedule, patchVmRecord } from '../vm/vm-registry.mjs'
 import { isCodexVm } from '../vm/vm-kind.mjs'
 import { isLocalEgressProxy } from '../vm/egress.mjs'
 import { hostProxyUrlForVm } from '../vm/slot-host.mjs'
-import { readCodexAccounts, upsertCodexAccount, persistCodexQuotaSnapshot } from '../vm/codex-slot.mjs'
-import { buildCodexUsageView, extraToCodexSnapshot, normalizeCodexLimits } from '../protocol/codex-usage.mjs'
+import {
+  readCodexAccounts,
+  upsertCodexAccount,
+  persistCodexQuotaSnapshot,
+  persistCodexCredentialState,
+  markCodexGrantDead,
+} from '../vm/codex-slot.mjs'
+import {
+  buildCodexUsageView,
+  extraToCodexSnapshot,
+  hasSpendableCodexCredits,
+  normalizeCodexCredits,
+  normalizeCodexLimits,
+} from '../protocol/codex-usage.mjs'
 import { CODEX_OAUTH_ORIGINATOR, makeProxyFetch, refreshCodexAccessToken } from '../protocol/codex-models.mjs'
+import { openaiIdentityFromJwt } from './openai-jwt.mjs'
+import { expiresAtToMs } from './oauth-credentials.mjs'
+import { withCredentialRefreshLock } from '../transport/go-worker-client.mjs'
+import { codexQuotaWindowReason, isCodexSlotParked } from '../pool/codex-slot-pool.mjs'
+import { openAIAccountHold } from '../pool/openai-account-runtime.mjs'
+import { activeHoursOf, evaluateActiveHours } from '../pool/active-hours.mjs'
+import { isLeftoverQuotaScheduleOff, isQuotaWindowReason } from '../pool/availability.mjs'
+import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
 
 export const CHATGPT_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
 export const CHATGPT_RESET_CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits'
 export const CHATGPT_RESET_CONSUME_URL = `${CHATGPT_RESET_CREDITS_URL}/consume`
 export const OPENAI_QUOTA_TIMEOUT_MS = 20_000
+export const CODEX_CREDITS_REFRESH_COOLDOWN_MS = 60_000
 const CODEX_BETA = 'codex-1'
+const HARD_UNAVAILABLE_STATUS = new Set(['dead', 'error', 'disabled'])
+const staleCreditsRefreshState = new Map()
 
 function num(value) {
   if (value == null || value === '') return null
@@ -38,12 +61,7 @@ function firstString(...values) {
 }
 
 function accountIdFromToken(accessToken) {
-  try {
-    const payload = JSON.parse(Buffer.from(String(accessToken).split('.')[1], 'base64url'))
-    return firstString(payload?.['https://api.openai.com/auth']?.chatgpt_account_id)
-  } catch {
-    return ''
-  }
+  return firstString(openaiIdentityFromJwt(accessToken).chatgpt_account_id)
 }
 
 export function buildOpenaiQuotaHeaders({ accessToken, accountId, fedRamp = false } = {}) {
@@ -82,19 +100,19 @@ function resetAtIso(window = {}, now = Date.now()) {
   return new Date(now + after * 1000).toISOString()
 }
 
-function pickWindow(window) {
+function pickWindow(window, now = Date.now()) {
   if (!window || typeof window !== 'object') return null
   return {
     used_percent: num(window.used_percent ?? window.usedPercent),
     reset_after_seconds: int(window.reset_after_seconds ?? window.resetAfterSeconds),
     window_minutes: windowMinutes(window),
-    reset_at: resetAtIso(window),
+    reset_at: resetAtIso(window, now),
   }
 }
 
 export function extraFromRateLimit(rateLimit = {}, now = Date.now()) {
-  const primary = pickWindow(rateLimit.primary_window || rateLimit.primaryWindow)
-  const secondary = pickWindow(rateLimit.secondary_window || rateLimit.secondaryWindow)
+  const primary = pickWindow(rateLimit.primary_window || rateLimit.primaryWindow, now)
+  const secondary = pickWindow(rateLimit.secondary_window || rateLimit.secondaryWindow, now)
   const extra = {
     codex_usage_updated_at: new Date(now).toISOString(),
   }
@@ -289,35 +307,312 @@ async function quotaFetch(url, { method = 'GET', headers, body, proxyUrl, fetchI
 
 async function rotateIfNeeded(slot, projectRoot, vmId, fetchImpl) {
   if (!slot.refresh) return slot
-  const tok = await refreshCodexAccessToken({
-    refreshToken: slot.refresh,
-    proxyUrl: slot.proxyUrl,
-    fetchImpl,
-    timeoutMs: OPENAI_QUOTA_TIMEOUT_MS,
-  })
-  if (!tok.ok) return { ...slot, rotateError: tok.error || 'refresh_failed' }
-  upsertCodexAccount(projectRoot, vmId, {
-    access_token: tok.access_token,
-    refresh_token: tok.refresh_token,
-    id_token: tok.id_token || slot.first.id_token,
-    expires_at: tok.expires_at || slot.first.expires_at,
-  })
+  // 共锁（key=codex:<vmId>）且锁内重读凭证：等待期间并发方（面板刷新/search）
+  // 轮换出的新票直接采用；本方成功后也用锁内快照落盘，不用锁外捕获的
+  // slot.first 旧元数据覆盖别人的新票。
+  let tok
+  try {
+    tok = await withCredentialRefreshLock(`codex:${vmId}`, async () => {
+      const live = readCodexAccounts(projectRoot, vmId)[0] || {}
+      const liveRefresh = String(live.refresh_token || slot.refresh || '').trim()
+      if (!liveRefresh) return { ok: false, error: 'missing_refresh_token' }
+      if (live.access_token && slot.access && live.access_token !== slot.access) {
+        return {
+          ok: true,
+          rotatedBy: 'concurrent',
+          access_token: live.access_token,
+          refresh_token: liveRefresh,
+        }
+      }
+      const result = await refreshCodexAccessToken({
+        refreshToken: liveRefresh,
+        proxyUrl: slot.proxyUrl,
+        fetchImpl,
+        timeoutMs: OPENAI_QUOTA_TIMEOUT_MS,
+      })
+      if (!result?.ok) return result
+      const latest = readCodexAccounts(projectRoot, vmId)[0] || {}
+      if (latest.refresh_token && latest.refresh_token !== liveRefresh) {
+        // 并发方已轮换：内存态采用其新票，本方轮换结果作废（不再写盘）。
+        return {
+          ok: true,
+          rotatedBy: 'concurrent',
+          access_token: latest.access_token,
+          refresh_token: latest.refresh_token,
+        }
+      }
+      const expiresAt = result.expires_at || latest.expires_at || slot.first.expires_at
+      upsertCodexAccount(projectRoot, vmId, {
+        access_token: result.access_token,
+        refresh_token: result.refresh_token,
+        id_token: result.id_token || latest.id_token,
+        expires_at: expiresAt,
+      })
+      // 凭证文件是过期时间真值；vm.json 的 codex.expires_at 是导入时快照，
+      // 不镜像会让面板读到「过期 14 天」的假死票。best-effort。
+      try {
+        if (expiresAt) {
+          patchVmRecord(projectRoot, vmId, (vm) => {
+            vm.codex = vm.codex && typeof vm.codex === 'object' ? { ...vm.codex } : {}
+            vm.codex.expires_at = expiresAt
+          })
+        }
+      } catch {}
+      return result
+    })
+  } catch (err) {
+    if (err?.code === 'oauth_refresh_lock_busy') {
+      const latest = readCodexAccounts(projectRoot, vmId)[0] || {}
+      if (latest.access_token && slot.access && latest.access_token !== slot.access) {
+        return { ...slot, access: latest.access_token, refresh: latest.refresh_token || slot.refresh }
+      }
+      tok = { ok: false, error: 'refresh_lock_busy', status: 503 }
+    } else {
+      throw err
+    }
+  }
+  if (tok.ok && tok.rotatedBy === 'concurrent') {
+    return { ...slot, access: tok.access_token, refresh: tok.refresh_token }
+  }
+  if (!tok.ok) {
+    // Surface dead credentials (refresh_rejected / refresh_empty / missing_refresh_token)
+    // on the vm ticket instead of failing silently in memory. Transient errors
+    // (timeout / fetch_failed) and ambiguous upstream 4xx/5xx stay unmarked; the
+    // next successful quota snapshot clears the mark again.
+    const structural = ['refresh_rejected', 'refresh_empty', 'missing_refresh_token', 'oauth_revoked'].includes(
+      tok.error,
+    )
+    if (structural) {
+      try {
+        persistCodexCredentialState(projectRoot, vmId, { error: tok.error })
+        // 吊销是 grant 死亡：与 claude 池同落点写四态 unschedulable（仅操作员可清），
+        // 面板立刻显示「不可调度 · 凭证吊销」而不是笼统受限。
+        if (tok.error === 'oauth_revoked') markCodexGrantDead(projectRoot, vmId, tok)
+      } catch {
+        // Persistence is best-effort; the in-memory rotateError still propagates.
+      }
+    }
+    return { ...slot, rotateError: tok.error || 'refresh_failed' }
+  }
   return { ...slot, access: tok.access_token, refresh: tok.refresh_token || slot.refresh }
 }
 
-function publicUsage(extra, resetCredits, usagePayload = {}) {
+function publicUsage(extra, resetCredits, credits, usagePayload = {}) {
   const view = buildCodexUsageView(extraToCodexSnapshot(extra))
   return {
     usage: view,
     quota: view.quota,
     windows: view.windows,
     reset_credits: resetCredits,
+    credits,
     plan_type: usagePayload.plan_type || usagePayload.planType || null,
     email: usagePayload.email || null,
   }
 }
 
-async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId, policy = null } = {}) {
+function refreshStateKey(projectRoot, vmId) {
+  return `${String(projectRoot || '')}\0${String(vmId || '')}`
+}
+
+function slotRefreshIdentity(projectRoot, vmId) {
+  const vm = getVm(projectRoot, vmId)
+  const first = readCodexAccounts(projectRoot, vmId)[0] || {}
+  const accountId = firstString(first.chatgpt_account_id, vm?.codex?.chatgpt_account_id)
+  const email = firstString(first.email, vm?.codex?.email)
+  const access = firstString(first.access_token, vm?.codex?.access_token)
+  const refresh = firstString(first.refresh_token, vm?.codex?.refresh_token)
+  const tokenHash =
+    access || refresh ? crypto.createHash('sha256').update(`${access}\0${refresh}`).digest('hex').slice(0, 16) : ''
+  return `${vm?.created_at || ''}\0${accountId}\0${email}\0${tokenHash}`
+}
+
+function clearRefreshCooldown(projectRoot, vmId) {
+  const entry = staleCreditsRefreshState.get(refreshStateKey(projectRoot, vmId))
+  if (entry) entry.cooldownUntil = 0
+}
+
+export function resetStaleCodexCreditsRefreshState(vmId = null) {
+  if (vmId == null) {
+    staleCreditsRefreshState.clear()
+    return
+  }
+  const target = String(vmId)
+  const suffix = `\0${target}`
+  for (const key of staleCreditsRefreshState.keys()) {
+    if (key === target || key.endsWith(suffix)) staleCreditsRefreshState.delete(key)
+  }
+}
+
+/**
+ * True iff a Codex slot is otherwise enabled/ready and inside its working hours,
+ * has no active failure/429 hold, previously recorded spendable credits
+ * (`unlimited` or `has_credits`), its credits reading expired past TTL, and the
+ * slot would currently be parked/restricted by 5h/7d exhaustion or local quota gate.
+ */
+export function needsStaleCodexCreditsRefresh(vm, policy = null, now = Date.now()) {
+  if (!vm || !isCodexVm(vm)) return false
+  if (proxyBlockedReason(vm.proxy)) return false
+  if (vm.schedule_off === true || vm.unschedulable || vm.schedule_hold) return false
+  if (vm.schedulable === false && !isLeftoverQuotaScheduleOff(vm)) return false
+  const status = String(vm.status || '').toLowerCase()
+  if (HARD_UNAVAILABLE_STATUS.has(status)) return false
+  const hasToken =
+    vm.has_token !== undefined
+      ? Boolean(vm.has_token)
+      : Boolean(vm.codex?.has_access || vm.codex?.has_refresh || vm.codex?.access_token || vm.codex?.refresh_token)
+  if (!hasToken) return false
+  const hasRefresh = Boolean(vm.has_refresh ?? vm.codex?.has_refresh ?? vm.codex?.refresh_token)
+  const expMs = expiresAtToMs(vm.expires_at || vm.codex?.expires_at)
+  if (expMs && expMs <= now && !hasRefresh) return false
+  if (!evaluateActiveHours(activeHoursOf(vm), now, vm.timezone).active) return false
+  if (vm.id && openAIAccountHold(vm.id, now)) return false
+  if (Number(vm.node_cooldown?.until) > now) return false
+  const tempReason =
+    vm?.claude?.temp_unschedulable_reason || vm?.temp_unschedulable_reason || vm?.cooldown_reason || null
+  const tempUntil = Number(
+    vm?.claude?.temp_unschedulable_until || vm?.temp_unschedulable_until || vm?.cooldown_until || 0,
+  )
+  if (tempReason && !isQuotaWindowReason(tempReason) && tempUntil > now) return false
+  const credits = vm?.codex?.credits ?? vm?.codex_credits
+  if (!credits || (credits.unlimited !== true && credits.has_credits !== true)) return false
+  if (hasSpendableCodexCredits(vm, now)) return false
+  const summaryQuotaBlocked =
+    isQuotaWindowReason(vm?.quota_policy?.reason) &&
+    (vm.quota_policy?.restricted_until == null || Number(vm.quota_policy.restricted_until) > now)
+  return Boolean(isCodexSlotParked(vm, now, policy) || codexQuotaWindowReason(vm, now) || summaryQuotaBlocked)
+}
+
+function awaitWithBounds(promise, { signal = null, deadline = null, now = Date.now() } = {}) {
+  if (signal?.aborted) return Promise.resolve({ bounded: 'aborted' })
+  const remainingMs = Number.isFinite(deadline) ? Number(deadline) - now : null
+  if (remainingMs != null && remainingMs <= 0) return Promise.resolve({ bounded: 'deadline' })
+  if (!signal && remainingMs == null) return promise.then((value) => ({ bounded: null, value }))
+  return new Promise((resolve) => {
+    let settled = false
+    let timer = null
+    const cleanup = () => {
+      if (timer != null) clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onAbort)
+    }
+    const finish = (outcome) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(outcome)
+    }
+    const onAbort = () => finish({ bounded: 'aborted' })
+    if (signal) {
+      if (signal.aborted) return finish({ bounded: 'aborted' })
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+    if (remainingMs != null) {
+      timer = setTimeout(() => finish({ bounded: 'deadline' }), Math.max(1, remainingMs))
+      timer.unref?.()
+    }
+    promise.then(
+      (value) => finish({ bounded: null, value }),
+      (error) => finish({ bounded: 'error', error }),
+    )
+  })
+}
+
+export async function refreshStaleCodexCreditsForVm(
+  projectRoot,
+  vmId,
+  {
+    policy = null,
+    fetchImpl,
+    rotate = true,
+    now,
+    signal = null,
+    deadline = null,
+    cooldownMs = CODEX_CREDITS_REFRESH_COOLDOWN_MS,
+  } = {},
+) {
+  if (!projectRoot || !vmId) return { ok: false, refreshed: false, spendable: false, error: 'invalid_args' }
+  if (signal?.aborted) return { ok: false, refreshed: false, spendable: false, aborted: true }
+  const currentNow = () => (Number.isFinite(now) ? Number(now) : Date.now())
+  const startNow = currentNow()
+  if (Number.isFinite(deadline) && Number(deadline) <= startNow) {
+    return { ok: false, refreshed: false, spendable: false, timedOut: true }
+  }
+  const key = refreshStateKey(projectRoot, vmId)
+  let entry = staleCreditsRefreshState.get(key)
+  if (!entry) {
+    entry = { inflight: null, cooldownUntil: 0, identity: '' }
+    staleCreditsRefreshState.set(key, entry)
+  }
+  const currentIdentity = slotRefreshIdentity(projectRoot, vmId)
+  if (!entry.inflight && entry.identity && entry.identity !== currentIdentity) {
+    entry.cooldownUntil = 0
+    entry.identity = currentIdentity
+  }
+  if (!entry.inflight && entry.cooldownUntil > startNow) {
+    return {
+      ok: false,
+      refreshed: false,
+      spendable: false,
+      skipped: 'cooldown',
+      cooldownUntil: entry.cooldownUntil,
+    }
+  }
+  if (!entry.inflight) {
+    const duration =
+      Number.isFinite(cooldownMs) && cooldownMs >= 0 ? Number(cooldownMs) : CODEX_CREDITS_REFRESH_COOLDOWN_MS
+    entry.inflight = (async () => {
+      try {
+        const result = await queryOpenaiQuota({
+          projectRoot,
+          vmId,
+          fetchImpl,
+          rotate,
+          policy,
+          now,
+        })
+        const finishNow = currentNow()
+        const vmAfter = getVm(projectRoot, vmId)
+        const spendable = Boolean(result?.ok && hasSpendableCodexCredits(vmAfter, finishNow))
+        entry.identity = slotRefreshIdentity(projectRoot, vmId)
+        if (spendable) {
+          entry.cooldownUntil = 0
+          return { ok: true, refreshed: true, spendable: true, cooldownUntil: 0, result }
+        }
+        entry.cooldownUntil = finishNow + duration
+        return {
+          ok: Boolean(result?.ok),
+          refreshed: Boolean(result?.ok),
+          spendable: false,
+          cooldownUntil: entry.cooldownUntil,
+          error: result?.ok
+            ? result?.credits == null
+              ? 'credits_missing'
+              : 'credits_exhausted'
+            : result?.error || 'refresh_failed',
+          result,
+        }
+      } catch (err) {
+        const finishNow = currentNow()
+        entry.identity = slotRefreshIdentity(projectRoot, vmId)
+        entry.cooldownUntil = finishNow + duration
+        return {
+          ok: false,
+          refreshed: false,
+          spendable: false,
+          cooldownUntil: entry.cooldownUntil,
+          error: err?.code || 'refresh_failed',
+        }
+      } finally {
+        entry.inflight = null
+      }
+    })()
+  }
+  const raced = await awaitWithBounds(entry.inflight, { signal, deadline, now: startNow })
+  if (raced.bounded === 'aborted') return { ok: false, refreshed: false, spendable: false, aborted: true }
+  if (raced.bounded === 'deadline') return { ok: false, refreshed: false, spendable: false, timedOut: true }
+  return raced.value
+}
+
+async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId, policy = null, now } = {}) {
   if (!slot.proxyUrl && !fetchImpl && !slot.direct) {
     return fail('proxy_required', 'GPT 槽未绑定 SOCKS5', 400)
   }
@@ -353,6 +648,10 @@ async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId
   if (pack.error === 'upstream_auth' && rotate && current.refresh) {
     current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl)
     if (!current.access || current.rotateError) {
+      // 吊销（token_revoked）与普通刷新失败分开说，面板可据此显示具体状态。
+      if (current.rotateError === 'oauth_revoked') {
+        return fail('oauth_revoked', 'GPT OAuth 凭证已被吊销，需重新授权导入', 502)
+      }
       return fail(current.rotateError || 'refresh_failed', 'GPT OAuth 刷新失败，请重新导入', 502)
     }
     pack = await run(current.access)
@@ -364,7 +663,8 @@ async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId
   }
   if (pack.ok === false || pack.error) return pack
 
-  const extra = extraFromRateLimit(pack.usage.payload?.rate_limit || pack.usage.payload?.rateLimit || {})
+  const stampNow = Number.isFinite(now) ? Number(now) : Date.now()
+  const extra = extraFromRateLimit(pack.usage.payload?.rate_limit || pack.usage.payload?.rateLimit || {}, stampNow)
   const usageCredits = pack.usage.payload?.rate_limit_reset_credits || pack.usage.payload?.rateLimitResetCredits
   const detailCredits = pack.details?.ok ? parseResetCreditDetails(pack.details.payload) : null
   const resetCredits = mergeResetCredits(
@@ -379,26 +679,34 @@ async function queryUpstream(slot, { fetchImpl, rotate = true, projectRoot, vmId
     detailCredits,
   )
   const persistable = resetCredits.available_count <= 0 || resetCredits.credits.length > 0 ? resetCredits : null
+  const credits = normalizeCodexCredits(pack.usage.payload?.credits, stampNow)
   persistCodexQuotaSnapshot(projectRoot, vmId, {
     extra,
+    credits,
     planType: pack.usage.payload?.plan_type || pack.usage.payload?.planType,
+    now: stampNow,
     ...(persistable ? { resetCredits: persistable } : {}),
   })
-  syncCodexQuotaSchedule(projectRoot, getVm(projectRoot, vmId), {
+  const syncedVm = getVm(projectRoot, vmId)
+  syncCodexQuotaSchedule(projectRoot, syncedVm, {
+    now: stampNow,
     policy,
   })
+  if (credits && hasSpendableCodexCredits(syncedVm, stampNow)) {
+    clearRefreshCooldown(projectRoot, vmId)
+  }
   return {
     ok: true,
-    ...publicUsage(extra, persistable || resetCredits, pack.usage.payload || {}),
+    ...publicUsage(extra, persistable || resetCredits, credits, pack.usage.payload || {}),
     fetched_at: resetCredits.fetched_at,
     warning: persistable ? undefined : 'reset_credit_cache_refresh_failed',
   }
 }
 
-export async function queryOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = true, policy = null } = {}) {
+export async function queryOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = true, policy = null, now } = {}) {
   const slot = await loadSlot(projectRoot, vmId)
   if (!slot.ok) return slot
-  return queryUpstream(slot, { fetchImpl, rotate, projectRoot, vmId, policy })
+  return queryUpstream(slot, { fetchImpl, rotate, projectRoot, vmId, policy, now })
 }
 
 export async function resetOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = true, policy = null } = {}) {
@@ -427,6 +735,9 @@ export async function resetOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = 
   if ((res.status === 401 || res.status === 403) && rotate && current.refresh) {
     current = await rotateIfNeeded(current, projectRoot, vmId, fetchImpl)
     if (!current.access || current.rotateError) {
+      if (current.rotateError === 'oauth_revoked') {
+        return fail('oauth_revoked', 'GPT OAuth 凭证已被吊销，需重新授权导入', 502)
+      }
       return fail(current.rotateError || 'refresh_failed', 'GPT OAuth 刷新失败，请重新导入', 502)
     }
     res = await consume(current.access)
@@ -451,6 +762,7 @@ export async function resetOpenaiQuota({ projectRoot, vmId, fetchImpl, rotate = 
       code: res.payload?.code || 'ok',
       windows_reset: int(res.payload?.windows_reset ?? res.payload?.windowsReset) || 0,
       reset_credits: null,
+      credits: null,
       usage: null,
       quota: null,
       windows: [],

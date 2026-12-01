@@ -14,13 +14,16 @@ vi.mock('@/lib/session', () => ({
 }))
 
 describe('VM persona preset contract', () => {
-  it('exposes inherit, official, official_full, and zero', () => {
+  it('exposes inherit, official, official_full, and zero, and canonicalizes retired official_303 to official_full', () => {
     expect(SLOT_PERSONA_OPTIONS.map((option) => option.value)).toEqual([
       'inherit',
       'official',
       'official_full',
       'zero',
     ])
+    expect(normalizeSlotPersonaPreset('303')).toBe('official_full')
+    expect(normalizeSlotPersonaPreset('official_303')).toBe('official_full')
+    expect(normalizeSlotPersonaPreset('official-303')).toBe('official_full')
   })
 
   it.each([

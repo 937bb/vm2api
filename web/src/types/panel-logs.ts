@@ -1,3 +1,13 @@
+export type RequestLogLiveMeta = {
+  phase?: string
+  attempt_count?: number
+  started_at?: number
+  ttft_ms?: number | null
+  vm_id?: string | null
+  account_id?: string | null
+  active_provider?: string | null
+}
+
 export type RequestLogItem = {
   request_id?: string
   id?: string
@@ -5,6 +15,10 @@ export type RequestLogItem = {
   ts?: string
   created_at?: string
   status?: number | string
+  /** 是否仍在处理中（Redis 在飞请求合并到列表顶部时为 true）。 */
+  in_flight?: boolean
+  /** 进行中请求的实时阶段与节点元数据。 */
+  _live?: RequestLogLiveMeta | null
   model?: string
   requested_model?: string
   upstream_model?: string
@@ -13,8 +27,10 @@ export type RequestLogItem = {
   input_tokens?: number
   output_tokens?: number
   cache_read_tokens?: number
-  cache_creation_tokens?: number
+  cache_creation_tokens?: number | null
   first_token_ms?: number
+  first_byte_ms?: number | null
+  generation_ms?: number | null
   stop_reason?: string
   /** 读出时派生、不落库；非错误行为 null。 */
   error_class?: string
@@ -22,6 +38,8 @@ export type RequestLogItem = {
   error_owner?: ErrorOwner
   error_code?: string
   error_message?: string
+  upstream_type?: string | null
+  error_details?: Record<string, string | number | boolean> | null
   vm_id?: string
   duration_ms?: number
   attempt_count?: number
@@ -42,6 +60,10 @@ export type RequestLogItem = {
   ip?: string
   /** debug 模式下网关实际回给客户端的响应；body 为原始文本（SSE）或已解析 JSON。 */
   response?: DebugResponseCapture | null
+  /** CLI fetch-boundary headers; absent for unsupported runtimes or old records. */
+  outbound_headers?: Record<string, unknown> | null
+  outbound_headers_source?: 'cli_final' | 'unavailable' | null
+  worker_envelope_headers?: Record<string, unknown> | null
   [key: string]: unknown
 }
 
@@ -66,13 +88,23 @@ export type RequestAttempt = {
   completed_at?: string | null
   upstream_status?: number | string | null
   error_scope?: string | null
+  error_code?: string | null
+  upstream_type?: string | null
+  error_details?: Record<string, string | number | boolean> | null
   action?: string | null
   cooldown_until?: number | null
   downstream_committed?: boolean
   status?: number | string | null
   terminal_state?: string | null
   usage?: Record<string, unknown> | null
+  hop_request_id?: string | null
+  provider_run_id?: string | null
+  provider_turn_id?: string | null
+  provider_attempt_id?: number | null
+  provider_request_id?: string | null
   wait_ms?: number | null
+  queue_wait_ms?: number | null
+  scheduling_ms?: number | null
   ttft_ms?: number | null
   latency_ms?: number | null
   [key: string]: unknown

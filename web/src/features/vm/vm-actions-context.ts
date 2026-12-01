@@ -7,14 +7,30 @@ export type VmActions = {
   openTest: (vm: Vm) => void
   openStats: (vm: Vm) => void
   openReauth: (vm: Vm) => void
+  openRecovery: (vm: Vm) => void
+  openProxy?: (vm: Vm) => void
   refreshToken: (vm: Vm) => void
+  pullModels?: (vm: Vm) => void
+  disableGemini?: (vm: Vm) => void
   recover: (vm: Vm) => void
   /** 正在刷新令牌 / 恢复状态的槽位 id，用于禁用重复点击。 */
   refreshingId: string | null
+  pullingModelsId?: string | null
+  disablingId?: string | null
   recoveringId: string | null
   /** 未提供时菜单不渲染对应项。 */
   reset?: (vm: Vm) => void
   remove?: (vm: Vm) => void
+  /** 设为全局活跃槽（`POST …/activate`）。 */
+  activate?: (vm: Vm) => void
+  /** 取消全局活跃槽，不影响调度。 */
+  deactivate?: (vm: Vm) => void
+  activatingId?: string | null
+  /** admin：打开分配租户对话框 / 收回确认 / 供应商标记。 */
+  openAssignOwner?: (vm: Vm) => void
+  reclaimOwner?: (vm: Vm) => void
+  openSupplierTag?: (vm: Vm) => void
+  ownerBusyId?: string | null
 }
 
 export const VmActionsContext = createContext<VmActions | null>(null)

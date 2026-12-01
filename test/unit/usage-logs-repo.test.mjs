@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createDatabase } from '../../src/lib/db/database.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { codexBodyToAnthropicMessage } from '../../src/lib/protocol/codex-convert.mjs'
+import { estimateWindow } from '../../src/lib/admin/window-estimate.mjs'
 
 let seq = 0
 
@@ -18,6 +19,13 @@ function freshDb() {
     INSERT INTO vms (id, name, vm_json) VALUES ('vm-a', 'Slot A', '{}');
   `)
   return { dir, db, repo: new UsageLogsRepo(db) }
+}
+
+function storedDebugBytes(db) {
+  return db
+    .prepare('SELECT record_json FROM request_log_debug')
+    .all()
+    .reduce((sum, row) => sum + Buffer.byteLength(row.record_json, 'utf8'), 0)
 }
 
 function seed(repo, rows) {
@@ -43,6 +51,61 @@ function assertHit(stats, prompt, read, label) {
   assert.equal(stats.cache_hit_rate, prompt > 0 ? read / prompt : null, `${label} cache_hit_rate`)
 }
 
+test('debugBytes counts stored JSON bytes for empty, ASCII, and UTF-8 records', () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    assert.equal(storedDebugBytes(db), 0)
+    assert.equal(repo.debugBytes(), 0)
+
+    const records = [{ body: 'ascii' }, { body: '中🙂' }, { body: 'line\nquote"' }]
+    records.forEach((record, i) => {
+      repo.insertDebug(`debug-${i}`, `2026-10-15T21:00:0${i}.000Z`, record)
+    })
+
+    const expected = records.reduce((sum, record) => sum + Buffer.byteLength(JSON.stringify(record), 'utf8'), 0)
+    assert.equal(storedDebugBytes(db), expected)
+    assert.equal(repo.debugBytes(), expected)
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('trimDebugToMaxBytes removes oldest UTF-8 records until actual bytes fit', () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const record = { body: '中'.repeat(10) }
+    const serialized = JSON.stringify(record)
+    const maxBytes = 164
+    for (let i = 0; i < 5; i++) {
+      repo.insertDebug(`debug-${i}`, `2026-10-15T21:00:0${i}.000Z`, record)
+    }
+
+    const before = db.prepare('SELECT record_json FROM request_log_debug').all()
+    const characterCount = before.reduce((sum, row) => sum + row.record_json.length, 0)
+    assert.equal(characterCount, serialized.length * 5)
+    assert.ok(characterCount < maxBytes)
+    assert.ok(storedDebugBytes(db) > maxBytes)
+
+    const originalIds = db
+      .prepare('SELECT request_id FROM request_log_debug ORDER BY ts ASC')
+      .all()
+      .map((row) => row.request_id)
+    const deleted = repo.trimDebugToMaxBytes(maxBytes)
+    assert.ok(deleted > 0 && deleted < originalIds.length)
+    const remaining = db.prepare('SELECT request_id FROM request_log_debug ORDER BY ts ASC').all()
+    const remainingIds = remaining.map((row) => row.request_id)
+    assert.equal(remainingIds.length, originalIds.length - deleted)
+    assert.deepEqual(remainingIds, originalIds.slice(deleted))
+    assert.equal(remainingIds.at(-1), originalIds.at(-1))
+    assert.ok(storedDebugBytes(db) <= maxBytes)
+    assert.equal(repo.debugBytes(), storedDebugBytes(db))
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('mixed Claude/Codex usage keeps a row-wise prompt denominator on totals and windows', () => {
   const { db, repo } = freshDb()
   try {
@@ -62,7 +125,7 @@ test('mixed Claude/Codex usage keeps a row-wise prompt denominator on totals and
         account_id: 'acc-1',
         via: 'codex-kernel',
         model: 'gpt-5.4',
-        input_tokens: 100,
+        input_tokens: 5,
         cache_read_tokens: 95,
       },
       {
@@ -96,6 +159,106 @@ test('empty usage windows keep a null cache hit rate', () => {
   }
 })
 
+test('billingStats reuses identical panel snapshots but separates account windows', () => {
+  const { db, repo } = freshDb()
+  try {
+    let computes = 0
+    const compute = repo._computeBillingStats.bind(repo)
+    repo._computeBillingStats = (opts) => {
+      computes++
+      return compute(opts)
+    }
+
+    const winA = [{ account_id: 'acc-1', vm_id: 'vm-a', reset_5h: '2026-10-19T05:00:00.000Z' }]
+    const winAReordered = [{ vm_id: 'vm-a', reset_5h: '2026-10-19T05:00:00.000Z', account_id: 'acc-1' }]
+    const winB = [{ account_id: 'acc-1', vm_id: 'vm-a', reset_5h: '2026-10-19T06:00:00.000Z' }]
+
+    assert.equal(repo.billingStats({ accountWindows: winA }), repo.billingStats({ accountWindows: winAReordered }))
+    assert.equal(computes, 1)
+    repo.billingStats({ accountWindows: winB })
+    assert.equal(computes, 2)
+
+    // Explicit historical snapshots are deterministic test/report calls and must
+    // not be served from the live panel cache.
+    repo.billingStats({ accountWindows: winA, now: Date.parse('2026-10-19T00:00:00.000Z') })
+    repo.billingStats({ accountWindows: winA, now: Date.parse('2026-10-19T00:00:00.000Z') })
+    assert.equal(computes, 4)
+  } finally {
+    db.close()
+  }
+})
+
+test('billingStats TTL starts after a slow aggregation finishes', () => {
+  const { db, repo } = freshDb()
+  const realNow = Date.now
+  try {
+    let clock = 1_000_000
+    Date.now = () => clock
+    let computes = 0
+    const compute = repo._computeBillingStats.bind(repo)
+    repo._computeBillingStats = (opts) => {
+      computes++
+      clock += 20_000 // Simulate a scan slower than the 10-second cache TTL.
+      return compute(opts)
+    }
+    const first = repo.billingStats()
+    assert.equal(repo.billingStats(), first)
+    assert.equal(computes, 1)
+    clock += 10_001
+    repo.billingStats()
+    assert.equal(computes, 2)
+  } finally {
+    Date.now = realNow
+    db.close()
+  }
+})
+
+test('billingStats rate-limits maintenance backfill independently of cache keys', () => {
+  const { db, repo } = freshDb()
+  try {
+    let backfills = 0
+    repo.backfillMissingCosts = () => {
+      backfills++
+      return 0
+    }
+    repo.billingStats()
+    repo.billingStats({ accountWindows: [{ account_id: 'acc-1', vm_id: 'vm-a' }] })
+    repo.billingStats({ accountWindows: [{ account_id: 'acc-2', vm_id: 'vm-a' }] })
+    assert.equal(backfills, 1)
+  } finally {
+    db.close()
+  }
+})
+
+test('billingStats derives global totals from account aggregates without duplicate full scans', () => {
+  const { db, repo } = freshDb()
+  try {
+    seed(repo, [
+      { account_id: 'acc-1', vm_id: 'vm-a', input_tokens: 20, cache_read_tokens: 80, total_cost: 1 },
+      { account_id: 'acc-2', vm_id: null, input_tokens: 40, output_tokens: 5, total_cost: 2 },
+    ])
+    const costSelect = repo._costSelect.bind(repo)
+    let fullScans = 0
+    repo._costSelect = (cond, params) => {
+      if (!cond) fullScans++
+      return costSelect(cond, params)
+    }
+    const bill = repo.billingStats({ now: Date.now() })
+    assert.equal(fullScans, 0)
+    assert.equal(bill.total.requests, 2)
+    assert.equal(bill.total.input_tokens, 60)
+    assert.equal(bill.total.output_tokens, 5)
+    assert.equal(bill.total.cache_read_tokens, 80)
+    assert.ok(bill.total.total_cost > 0)
+    assert.equal(
+      bill.total.total_cost,
+      bill.accounts.reduce((sum, row) => sum + row.total_cost, 0),
+    )
+  } finally {
+    db.close()
+  }
+})
+
 test('aligned account windows re-sum per-row prompt tokens instead of mixed Anthropic formula', () => {
   const { db, repo } = freshDb()
   try {
@@ -122,7 +285,7 @@ test('aligned account windows re-sum per-row prompt tokens instead of mixed Anth
         account_id: 'acc-1',
         via: 'codex-kernel',
         model: 'gpt-5.4',
-        input_tokens: 100,
+        input_tokens: 5,
         cache_read_tokens: 95,
       },
     ])
@@ -171,7 +334,7 @@ test('converted non-streaming Anthropic API usage stays disjoint in UsageLogsRep
         user_id: 'u1',
         via: 'codex-kernel',
         model: 'gpt-5.4',
-        input_tokens: 100,
+        input_tokens: 20,
         cache_read_tokens: 80,
       },
     ])
@@ -180,5 +343,320 @@ test('converted non-streaming Anthropic API usage stays disjoint in UsageLogsRep
     assertHit(repo.totals(), 200, 160, 'converted+codex totals')
   } finally {
     db.close()
+  }
+})
+
+test('billingStats window tokens are total including cache', () => {
+  const { db, repo } = freshDb()
+  try {
+    const now = Date.parse('2026-09-26T12:00:00.000Z')
+    seed(repo, [
+      {
+        created_at: '2026-09-26T11:00:00.000Z',
+        vm_id: 'vm-a',
+        account_id: 'acc-1',
+        input_tokens: 20,
+        output_tokens: 2,
+        cache_read_tokens: 80,
+      },
+    ])
+    const bill = repo.billingStats({ now })
+    assert.equal(bill.accounts[0].window_5h_tokens, 102)
+    const window = repo.windowStats({ since: '2026-09-26T00:00:00.000Z', until: '2026-09-26T12:00:00.000Z' })
+    assert.equal(window.input_tokens + window.output_tokens + window.cache_read_tokens, 102)
+  } finally {
+    db.close()
+  }
+})
+
+test('log coverage follows recorded prunes, not the oldest row or the current retention', () => {
+  const { db, repo } = freshDb()
+  try {
+    const now = Date.now()
+    const iso = (msAgo) => new Date(now - msAgo).toISOString()
+    db.prepare("UPDATE schema_migrations SET applied_at = ? WHERE version = '001'").run(iso(30 * 86400_000))
+    seed(repo, [
+      { created_at: iso(3 * 86400_000), vm_id: 'vm-a', account_id: 'acc-1', input_tokens: 1 },
+      { created_at: iso(3600_000), vm_id: 'vm-a', account_id: 'acc-1', input_tokens: 1 },
+    ])
+    // Never pruned: a quiet stretch before the oldest row is still complete history.
+    assert.equal(repo.billingStats().log_coverage_start, iso(30 * 86400_000))
+
+    assert.equal(repo.cleanup({ retainDays: 1 }).usage_logs, 1)
+    const afterPrune = Date.parse(repo.logCoverageStart())
+    assert.ok(afterPrune >= now - 86400_000 && afterPrune <= Date.now() - 86400_000 + 1000)
+
+    // Raising retention later does not bring the deleted day back.
+    assert.equal(repo.cleanup({ retainDays: 7 }).usage_logs, 0)
+    assert.equal(Date.parse(repo.logCoverageStart()), afterPrune)
+    const week = estimateWindow({
+      spentUsd: 5,
+      usedRatio: 0.5,
+      reset: iso(-86400_000),
+      windowStart: iso(6 * 86400_000),
+      coveredSince: repo.logCoverageStart(),
+    })
+    assert.equal(week.status, 'log_gap')
+  } finally {
+    db.close()
+  }
+})
+
+test('lifetime usage follows the account across slots and survives repeated pruning', () => {
+  const { db, repo } = freshDb()
+  try {
+    const old = new Date(Date.now() - 30 * 86400_000).toISOString()
+    seed(repo, [
+      { created_at: old, vm_id: 'vm-01', final_account_id: 'claude-a', input_tokens: 10, total_cost: 1 },
+      { vm_id: 'vm-02', account_id: 'claude-a', cache_read_tokens: 20, total_cost: 2 },
+      { vm_id: 'vm-02', account_id: 'claude-b', output_tokens: 15, total_cost: 4 },
+      { created_at: old, vm_id: 'vm-01', usage_account_id: 'openai:a', cache_creation_tokens: 7, total_cost: 1 },
+      { vm_id: 'vm-03', usage_account_id: 'openai:a', output_tokens: 3, total_cost: 2 },
+      { created_at: old, vm_id: 'vm-03', account_id: 'vm-03', input_tokens: 20, total_cost: 4 },
+    ])
+    const lifetime = () =>
+      repo
+        .billingStats({ now: Date.now() })
+        .lifetime_accounts.sort((left, right) => left.account_id.localeCompare(right.account_id))
+    const expected = [
+      { account_id: 'claude-a', total_cost: 0.000036, total_tokens: 30 },
+      { account_id: 'claude-b', total_cost: 0.000225, total_tokens: 15 },
+      { account_id: 'openai:a', total_cost: 0.00007125, total_tokens: 10 },
+    ]
+    assert.deepEqual(lifetime(), expected)
+    assert.equal(repo.cleanup({ retainDays: 7 }).usage_logs, 3)
+    assert.deepEqual(lifetime(), expected)
+    assert.equal(repo.cleanup({ retainDays: 7 }).usage_logs, 0)
+    assert.deepEqual(lifetime(), expected)
+  } finally {
+    db.close()
+  }
+})
+
+test('window_fable only counts fable rows since reset_7d_oi', () => {
+  const { db, repo } = freshDb()
+  try {
+    const now = Date.parse('2026-09-26T12:00:00.000Z')
+    seed(repo, [
+      {
+        created_at: '2026-09-20T11:00:00.000Z',
+        vm_id: 'vm-a',
+        account_id: 'acc-1',
+        model: 'claude-fable-5-1',
+        upstream_model: 'claude-fable-5-1',
+        pricing_model: 'claude-fable-5-1',
+        input_tokens: 10,
+        output_tokens: 1,
+        total_cost: 9,
+      },
+      {
+        created_at: '2026-09-25T11:00:00.000Z',
+        vm_id: 'vm-a',
+        account_id: 'acc-1',
+        model: 'claude-fable-5-1',
+        upstream_model: 'claude-fable-5-1',
+        pricing_model: 'claude-fable-5-1',
+        input_tokens: 20,
+        output_tokens: 2,
+        total_cost: 3,
+      },
+      {
+        created_at: '2026-09-25T11:30:00.000Z',
+        vm_id: 'vm-a',
+        account_id: 'acc-1',
+        model: 'claude-sonnet-5',
+        pricing_model: 'claude-sonnet-5',
+        input_tokens: 50,
+        total_cost: 8,
+      },
+    ])
+    const bill = repo.billingStats({
+      now,
+      accountWindows: [
+        {
+          account_id: 'acc-1',
+          vm_id: 'vm-a',
+          reset_7d_oi: '2026-10-01T12:00:00.000Z',
+        },
+      ],
+    })
+    const fable = bill.accounts[0].window_fable
+    assert.ok(fable)
+    assert.equal(fable.requests, 1)
+    assert.equal(fable.cost, 3)
+    assert.equal(fable.tokens, 22)
+    assert.equal(bill.accounts[0].window_fable, fable)
+    const none = repo.billingStats({
+      now,
+      accountWindows: [{ account_id: 'acc-1', vm_id: 'vm-a' }],
+    })
+    assert.equal(none.accounts[0].window_fable, null)
+  } finally {
+    db.close()
+  }
+})
+
+test('unpricedModels lists unpriced rows', () => {
+  const { db, repo } = freshDb()
+  try {
+    seed(repo, [
+      { model: 'mystery', pricing_model: 'unpriced', input_tokens: 10 },
+      { model: 'mystery', pricing_model: 'unpriced', input_tokens: 4 },
+      { model: 'claude-sonnet-5', pricing_model: 'sonnet-5', input_tokens: 8 },
+    ])
+    const rows = repo.unpricedModels()
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0].model, 'mystery')
+    assert.equal(rows[0].requests, 2)
+  } finally {
+    db.close()
+  }
+})
+
+test('healthBuckets counts SLA success / errors per 30-minute slot and skips idle slots', () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const now = Date.parse('2026-11-15T12:00:00.000Z')
+    const at = (minAgo) => new Date(now - minAgo * 60_000).toISOString()
+    seed(repo, [
+      { vm_id: 'vm-a', account_id: 'acc-a', created_at: at(5), status: 200 },
+      { vm_id: 'vm-a', account_id: 'acc-a', created_at: at(10), status: 500, error_code: 'api_error' },
+      { vm_id: 'vm-a', account_id: 'acc-a', created_at: at(31), status: 200 },
+      { vm_id: 'vm-a', account_id: 'acc-a', created_at: at(61), status: 200 },
+      { vm_id: 'vm-a', account_id: 'acc-a', created_at: at(24 * 60 - 1), status: 200 },
+      { vm_id: 'vm-a', account_id: 'acc-a', created_at: at(24 * 60 + 1), status: 200 },
+      { vm_id: 'vm-b', account_id: 'acc-b', created_at: at(40), status: 502 },
+    ])
+    const all = repo.healthBuckets({ now })
+    const a = all.get('acc-a\0vm-a')
+    assert.equal(a.length, 48)
+    assert.deepEqual(a[47], [1, 1], 'last slot holds the two newest rows')
+    assert.deepEqual(a[46], [1, 0], '31 minutes ago falls in the previous slot')
+    assert.deepEqual(a[45], [1, 0], '61 minutes ago falls two slots back')
+    assert.deepEqual(a[0], [1, 0], 'oldest in-range row lands in slot 0')
+    assert.equal(
+      a.reduce((n, [ok, err]) => n + ok + err, 0),
+      5,
+      'rows older than 24h are excluded',
+    )
+    assert.deepEqual(all.get('acc-b\0vm-b')[46], [0, 1], 'all-failure slot')
+    assert.equal(all.has('acc-c\0vm-c'), false, 'idle slot has no entry')
+
+    const byVm = repo.healthBuckets({ now, vmId: 'vm-b', slots: 84, slotMin: 120 })
+    assert.equal(byVm.get('vm-b').length, 84)
+    assert.deepEqual(byVm.get('vm-b')[83], [0, 1])
+
+    const top = repo.topErrors({ vmId: 'vm-a', since: at(60) })
+    assert.deepEqual(
+      top.map((r) => [r.code, r.count]),
+      [['api_error', 1]],
+    )
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('billingStats attaches health_24h per account row', () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const now = Date.now()
+    seed(repo, [{ vm_id: 'vm-a', account_id: 'acc-a', created_at: new Date(now - 60_000).toISOString(), status: 200 }])
+    const row = repo.billingStats({ now }).accounts.find((r) => r.account_id === 'acc-a')
+    assert.equal(row.health_24h.length, 48)
+    assert.deepEqual(row.health_24h[47], [1, 0])
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// Locks the arithmetic of the per-window accumulator (#1497): it sums rows in a
+// single pass instead of building an intermediate row object per event, and the
+// edges below are where a rewrite would silently change a number.
+test('aligned windows keep boundary, sign, unpriced and Fable rules per row', () => {
+  const { dir, db, repo } = freshDb()
+  try {
+    const now = Date.parse('2026-11-20T12:00:00.000Z')
+    const H = 3600_000
+    const DAY = 24 * H
+    const at = (ms) => new Date(now - ms).toISOString()
+    const row = (created_at, extra) => ({
+      vm_id: 'vm-a',
+      account_id: 'acc-1',
+      created_at,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_creation_tokens: 0,
+      // An explicit pricing_model keeps the maintenance backfill, which repairs
+      // rows with pricing_model IS NULL, from rewriting the costs seeded below.
+      pricing_model: 'claude-sonnet-4',
+      ...extra,
+    })
+    seed(repo, [
+      // exactly on the 5h window start: inside
+      row(at(4 * H), { input_tokens: 10, total_cost: 0.01 }),
+      // one millisecond earlier: outside the 5h window, inside 7d
+      row(at(4 * H + 1), { input_tokens: 20, total_cost: 0.02 }),
+      // a negative cost contributes nothing to cost but still counts its tokens
+      row(at(H), { input_tokens: 7, total_cost: -5 }),
+      // unpriced with tokens counts; unpriced without tokens does not
+      row(at(2 * H), { input_tokens: 5, pricing_model: 'unpriced' }),
+      row(at(3 * H), { input_tokens: 0, pricing_model: 'unpriced' }),
+      // Fable rows: one inside the 7d_oi window, one a millisecond before it
+      row(at(2 * DAY), { input_tokens: 100, total_cost: 0.5, upstream_model: 'claude-fable-5-2' }),
+      row(at(4 * DAY + 1), { input_tokens: 1000, total_cost: 9, upstream_model: 'claude-fable-5-2' }),
+    ])
+    // An unparseable timestamp must drop out of every window, not land in all of them.
+    db.prepare(
+      `INSERT INTO usage_logs (id, request_id, created_at, account_id, vm_id, status, input_tokens, total_cost)
+       VALUES ('log_bad', 'req-bad', 'not-a-date', 'acc-1', 'vm-a', 200, 999, 7)`,
+    ).run()
+
+    const stats = repo.billingStats({
+      now,
+      accountWindows: [
+        {
+          account_id: 'acc-1',
+          vm_id: 'vm-a',
+          reset_5h: new Date(now + H).toISOString(),
+          reset_7d: new Date(now + 2 * DAY).toISOString(),
+          reset_7d_oi: new Date(now + 3 * DAY).toISOString(),
+        },
+        // An account with no rows at all: the empty bucket carries no prompt_tokens.
+        { account_id: 'acc-2', vm_id: 'vm-b', reset_5h: new Date(now + H).toISOString() },
+      ],
+    })
+    const acc = stats.accounts.find((a) => a.account_id === 'acc-1')
+    assert.deepEqual(
+      {
+        requests: acc.window_5h.requests,
+        prompt_tokens: acc.window_5h.prompt_tokens,
+        total_cost: acc.window_5h.total_cost,
+        unpriced: acc.window_5h.unpriced,
+      },
+      { requests: 4, prompt_tokens: 22, total_cost: 0.01, unpriced: 1 },
+    )
+    assert.deepEqual(
+      {
+        requests: acc.window_7d.requests,
+        prompt_tokens: acc.window_7d.prompt_tokens,
+        total_cost: acc.window_7d.total_cost,
+      },
+      { requests: 7, prompt_tokens: 1142, total_cost: 9.53 },
+    )
+    // Only the Fable row inside the 7d_oi window, so the filter and the window start compose.
+    assert.deepEqual(acc.window_fable, {
+      cost: 0.5,
+      tokens: 100,
+      requests: 1,
+      unpriced: 0,
+      start: new Date(now - 4 * DAY).toISOString(),
+    })
+    const empty = stats.accounts.find((a) => a.account_id === 'acc-2')
+    assert.equal(empty, undefined, 'an account with no usage rows has no account row')
+  } finally {
+    db.close()
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

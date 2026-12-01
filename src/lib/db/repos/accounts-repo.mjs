@@ -1,9 +1,9 @@
 /**
- * accounts + account_allocations repository (sub2api-shaped table).
+ * Repository for `accounts` and `account_allocations`.
  *
- * The table follows the sub2api Account columns (id/platform/type/extra/
- * priority/schedulable/rate_limited_at/…, ISO-8601 TEXT timestamps) while the
- * public record shape stays what the pool/panel layers always consumed:
+ * The `accounts` table stores id/platform/type/extra/priority/schedulable/
+ * rate_limited_at/… with timestamps as ISO-8601 TEXT. The public record
+ * keeps the fields used by the pool and panel layers:
  * account_id, max_concurrency, unified, last_blocked, last_cli_rate_limit.
  * The unified/blocked/rate-limit snapshots live inside the `extra` JSON.
  */
@@ -29,7 +29,7 @@ const DEFAULT_UNIFIED = () => ({
   updated_at: null,
 })
 
-function rowToAccount(row) {
+export function rowToAccount(row) {
   if (!row) return null
   const extra = parse(row.extra, {}) || {}
   return {
@@ -55,6 +55,8 @@ function rowToAccount(row) {
     unified: extra.unified ?? DEFAULT_UNIFIED(),
     last_blocked: extra.last_blocked ?? null,
     last_cli_rate_limit: extra.last_cli_rate_limit ?? null,
+    window_history: extra.window_history ?? null,
+    created_at: row.created_at ?? null,
     updated_at: row.updated_at,
   }
 }
@@ -64,6 +66,7 @@ function buildExtra(acc) {
     unified: acc.unified ?? null,
     last_blocked: acc.last_blocked ?? null,
     last_cli_rate_limit: acc.last_cli_rate_limit ?? null,
+    window_history: acc.window_history ?? null,
   })
 }
 
@@ -103,12 +106,7 @@ export class AccountsRepo {
       SELECT * FROM account_allocations WHERE account_id = ? ORDER BY id DESC LIMIT ?
     `)
     this._removeAllocs = db.prepare('DELETE FROM account_allocations WHERE account_id = ?')
-    this._removeGroups = db.prepare('DELETE FROM account_groups WHERE account_id = ?')
     this._remove = db.prepare('DELETE FROM accounts WHERE id = ?')
-    this._linkGroup = db.prepare(`
-      INSERT OR IGNORE INTO account_groups (account_id, group_id, priority, created_at)
-      VALUES (?, ?, ?, ?)
-    `)
   }
 
   get(accountId) {
@@ -119,7 +117,7 @@ export class AccountsRepo {
     return this._list.all().map(rowToAccount)
   }
 
-  /** Insert if missing, returns stored account. New accounts join the coding group (id=1). */
+  /** Insert if missing, returns stored account. */
   insert(acc) {
     const now = new Date().toISOString()
     this._insert.run(
@@ -143,7 +141,6 @@ export class AccountsRepo {
       acc.created_at ?? now,
       acc.updated_at ?? now,
     )
-    this._linkGroup.run(acc.account_id, acc.group_id ?? 1, acc.group_priority ?? 50, now)
     return this.get(acc.account_id)
   }
 
@@ -172,7 +169,6 @@ export class AccountsRepo {
 
   remove(accountId) {
     this._removeAllocs.run(accountId)
-    this._removeGroups.run(accountId)
     const info = this._remove.run(accountId)
     return info.changes > 0
   }

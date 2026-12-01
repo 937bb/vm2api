@@ -1,3 +1,4 @@
+import type { Vm } from '@/types/panel-vm'
 import { type CredType, credTypeLabel } from '@/lib/cred-type'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -13,14 +14,14 @@ import {
 import { TabsContent } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
 import {
-  DATAPLANE_HINT,
-  HOP_TRANSPORT_LABEL,
-  dataplaneLabel,
+  kernelRouteHint,
+  kernelRouteLabel,
 } from '@/features/vm/dataplane-contract'
 import { TestChatResultCard } from '@/features/vm/test-chat-result-card'
 import type { TestChatResult } from '@/features/vm/test-chat-types'
 
 type VmTestTabProps = {
+  vm: Vm
   models: { id: string; label?: string; display_name?: string }[]
   model: string
   prompt: string
@@ -29,6 +30,7 @@ type VmTestTabProps = {
   credType: CredType
   isCodex?: boolean
   dataplane?: string | null
+  cragKernelVersion?: 'legacy' | 'v2' | null
   result: TestChatResult | null
   running: boolean
   modelsRefreshing: boolean
@@ -38,6 +40,8 @@ type VmTestTabProps = {
   onReasoningEffortChange: (value: string) => void
   onTest: () => void
   onRefreshModels: () => void
+  canRefreshModels?: boolean
+  schedule?: React.ReactNode
 }
 
 const CODEX_EFFORTS = [
@@ -47,6 +51,7 @@ const CODEX_EFFORTS = [
   { id: 'high', label: 'high' },
   { id: 'xhigh', label: 'xhigh' },
   { id: 'max', label: 'max' },
+  { id: 'ultra', label: 'ultra' },
 ] as const
 
 export function VmTestTab(props: VmTestTabProps) {
@@ -60,6 +65,7 @@ export function VmTestTab(props: VmTestTabProps) {
 /** 不依赖 Tabs 上下文的测试面板，详情页 Tab 与弹窗共用。 */
 export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
   const {
+    vm,
     models,
     model,
     prompt,
@@ -68,6 +74,7 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     credType,
     isCodex = false,
     dataplane,
+    cragKernelVersion,
     result,
     running,
     modelsRefreshing,
@@ -77,6 +84,8 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
     onReasoningEffortChange,
     onTest,
     onRefreshModels,
+    canRefreshModels = true,
+    schedule,
   } = props
 
   return (
@@ -165,8 +174,8 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
             <div className='space-y-1'>
               <Label>内核</Label>
               <p className='text-xs text-muted-foreground'>
-                {HOP_TRANSPORT_LABEL} · {dataplaneLabel(dataplane)}。
-                {DATAPLANE_HINT}
+                {kernelRouteLabel(dataplane, cragKernelVersion)}。
+                {kernelRouteHint(dataplane, cragKernelVersion)}
               </p>
             </div>
           )}
@@ -174,17 +183,20 @@ export function VmTestPanel(props: VmTestTabProps & { className?: string }) {
             <Button onClick={onTest} disabled={running} loading={running}>
               开始测试
             </Button>
-            <Button
-              variant='ghost'
-              onClick={onRefreshModels}
-              disabled={modelsRefreshing}
-            >
-              刷新列表
-            </Button>
+            {canRefreshModels ? (
+              <Button
+                variant='ghost'
+                onClick={onRefreshModels}
+                loading={modelsRefreshing}
+              >
+                刷新列表
+              </Button>
+            ) : null}
           </div>
+          {schedule}
         </CardContent>
       </Card>
-      <TestChatResultCard result={result} running={running} />
+      <TestChatResultCard result={result} running={running} vm={vm} />
     </>
   )
 }

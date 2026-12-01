@@ -7,6 +7,8 @@ import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
+import { SchedulerApiError } from '../../src/lib/scheduler/scheduler-runtime.mjs'
+import { createFailoverMockSchedulerRuntime, createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 import {
   estimatePromptTokens,
   estimateRequestRisk,
@@ -18,11 +20,16 @@ import {
   clearCachePrefixSessions,
   confirmCachePrefix,
   peekCachePrefix,
-  trackCachePrefix,
+  prepareCachePrefix,
 } from '../../src/lib/protocol/cache-prefix.mjs'
 import { rewritePoolErrorForClient, mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { evaluateAccount } from '../../src/lib/pool/availability.mjs'
 import { listQuotaFromHeaders } from '../../src/lib/pool/quota-window.mjs'
+
+function track(key, body, now) {
+  const { body: _sent, ...prefix } = prepareCachePrefix(key, body, now)
+  return prefix
+}
 
 function tmpDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'kin-quota-band-'))
@@ -123,6 +130,22 @@ test('failed or cancelled release does not leave a reservation or stale band deb
   assert.equal(q.canAccept('rel', { requestRisk: smallRisk }).ok, true)
 })
 
+test('out-of-order release preserves the surviving reservation’s draining-band charge', () => {
+  const q = quota()
+  setUtil(q, 'ordered', { u5: 0.79 })
+  const first = q.tryAcquire('ordered', { requestRisk: smallRisk })
+  assert(first.ok)
+  setUtil(q, 'ordered', { u5: 0.5 })
+  const second = q.tryAcquire('ordered', { requestRisk: smallRisk })
+  assert(second.ok)
+  first.release()
+  first.release()
+  assert.equal(q.inflight.get('ordered'), 1)
+  assert.equal(q.noteBandSettled('ordered', second.token), 0)
+  second.release()
+  assert.equal(q.inflight.get('ordered'), 0)
+})
+
 test('stale reading after an in-band settle blocks the next large request', () => {
   const q = quota()
   setUtil(q, 'stale', { u5: 0.79 })
@@ -192,6 +215,23 @@ function schedulerProject() {
 }
 
 class RuntimeRepo {
+  constructor(accounts = null) {
+    this.accounts = accounts
+  }
+  schedulingSnapshot(ids) {
+    return new Map(
+      ids.map((id) => [
+        id,
+        {
+          state: this.get(id),
+          account: this.accounts?.get(id) ? { status: 'active', schedulable: true, ...this.accounts.get(id) } : null,
+        },
+      ]),
+    )
+  }
+  writeHeartbeat(input) {
+    this.upsert(input)
+  }
   states = new Map()
   get(id) {
     return this.states.get(id) || null
@@ -214,20 +254,35 @@ test('scheduler switches using requestRisk on the quotaRequest body estimate', a
   accountQuota.canAccept = (id, opts = {}) => orig(id, { ...opts, requestRisk: largeColdRisk })
   const origAcq = accountQuota.tryAcquire.bind(accountQuota)
   accountQuota.tryAcquire = (id, opts = {}) => origAcq(id, { ...opts, requestRisk: largeColdRisk })
+  const quotaRequest = { body: { messages: [{ role: 'user', content: 'x' }] } }
+  assert.equal(accountQuota.canAccept('account-1', { quotaRequest }).reason, 'quota_guard_request_too_large')
+  assert.equal(accountQuota.canAccept('account-2', { quotaRequest }).ok, true)
+
   const pool = new PoolScheduler({
     projectRoot: root,
-    runtimeRepo: new RuntimeRepo(),
+    runtimeRepo: new RuntimeRepo(accountQuota.repo),
     accountQuota,
+    schedulerRuntime: createMockSchedulerRuntime({
+      projectRoot: root,
+      listNodes: () =>
+        [
+          { id: 'vm-01', accountId: 'account-1' },
+          { id: 'vm-02', accountId: 'account-2' },
+        ]
+          .filter((entry) => accountQuota.canAccept(entry.accountId, { quotaRequest }).ok)
+          .map((entry) => `claude_vm:${entry.id}`),
+    }),
     workerHealth: async () => ({ ok: true, credential: { generation: 1, has_access: true } }),
-    config: { fallback_wait_timeout_ms: 5, sticky_wait_timeout_ms: 5 },
+    config: { fallback_wait_timeout_ms: 5 },
   })
   const selected = await pool.selectAndReserve({
     model: 'claude-sonnet-4-5',
     allowWait: false,
-    quotaRequest: { body: { messages: [{ role: 'user', content: 'x' }] } },
+    quotaRequest,
   })
   assert.equal(selected.ok, true)
   assert.equal(selected.accountId, 'account-2')
+  assert.equal(selected.quotaRequest, quotaRequest)
   selected.release()
 })
 
@@ -239,24 +294,40 @@ test('all in-band accounts yield quota_guard_request_too_large', async (t) => {
   setUtil(accountQuota, 'account-2', { u5: 0.77 })
   const orig = accountQuota.canAccept.bind(accountQuota)
   accountQuota.canAccept = (id, opts = {}) => orig(id, { ...opts, requestRisk: largeColdRisk })
+  const quotaRequest = { body: { messages: [{ role: 'user', content: 'x' }] } }
+  assert.equal(accountQuota.canAccept('account-1', { quotaRequest }).reason, 'quota_guard_request_too_large')
+  assert.equal(accountQuota.canAccept('account-2', { quotaRequest }).reason, 'quota_guard_request_too_large')
+
   const pool = new PoolScheduler({
     projectRoot: root,
-    runtimeRepo: new RuntimeRepo(),
+    runtimeRepo: new RuntimeRepo(accountQuota.repo),
     accountQuota,
+    schedulerRuntime: createMockSchedulerRuntime({
+      projectRoot: root,
+      listNodes: () => [],
+      exhaustedError: () =>
+        new SchedulerApiError({
+          status: 429,
+          code: 'quota_guard_request_too_large',
+          message: 'Request exceeds remaining quota band',
+        }),
+    }),
     workerHealth: async () => ({ ok: true, credential: { generation: 1, has_access: true } }),
-    config: { fallback_wait_timeout_ms: 5, sticky_wait_timeout_ms: 5 },
+    config: { fallback_wait_timeout_ms: 5 },
   })
   const selected = await pool.selectAndReserve({
     model: 'claude-sonnet-4-5',
     allowWait: false,
-    quotaRequest: { body: { messages: [{ role: 'user', content: 'x' }] } },
+    quotaRequest,
   })
   assert.equal(selected.ok, false)
   assert.equal(selected.reason, 'quota_guard_request_too_large')
+  const scheduler = {
+    selectAndReserve: async () => selected,
+  }
   const runner = new FailoverRunner({
-    scheduler: {
-      selectAndReserve: async () => selected,
-    },
+    scheduler,
+    schedulerRuntime: createFailoverMockSchedulerRuntime({ scheduler }),
     config: { total_retry_deadline_ms: 50, fallback_wait_timeout_ms: 5 },
   })
   const result = await runner.runOnce({
@@ -285,7 +356,7 @@ test('peek does not record; unconfirmed attempts stay cold', () => {
   }
   assert.equal(peekCachePrefix('acc:s', body1, 0).turn, 1)
   assert.equal(peekCachePrefix('acc:s', body1, 0).confirmed, false)
-  assert.deepEqual(trackCachePrefix('acc:s', body1, 0), { turn: 1, break: null })
+  assert.deepEqual(track('acc:s', body1, 0), { turn: 1, break: null })
   const peeked = peekCachePrefix('acc:s', body2, 1)
   assert.equal(peeked.turn, 2)
   assert.equal(peeked.confirmed, false)
@@ -330,9 +401,9 @@ test('output ceiling does not make a short prompt large in the critical band', (
     messages: [...history.slice(0, n), { role: 'user', content: `follow-up ${n}` }],
   })
   const key = `${account}:${session}`
-  trackCachePrefix(key, turn(0))
+  track(key, turn(0))
   assert.equal(confirmCachePrefix(key), true)
-  trackCachePrefix(key, turn(2))
+  track(key, turn(2))
   assert.equal(confirmCachePrefix(key), true)
 
   const warm = estimateRequestRisk(turn(2), { accountId: account, sessionId: session })
@@ -381,6 +452,36 @@ test('output ceiling does not make a short prompt large in the critical band', (
   )
 })
 
+test('quota prediction respects caller cache ownership when switching away from image optimization', () => {
+  clearCachePrefixSessions()
+  const history = {
+    messages: Array.from({ length: 5 }, (_, i) => ({
+      role: 'user',
+      content: [
+        { type: 'text', text: `shot ${i}` },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: `image-${i}` } },
+      ],
+    })),
+  }
+  prepareCachePrefix('images:s', history, 0)
+  const dropped = structuredClone(history)
+  dropped.messages[0].content.pop()
+  assert.ok(prepareCachePrefix('images:s', dropped, 1).image_floor > 0)
+  confirmCachePrefix('images:s', 1)
+  dropped.messages.at(-1).content.at(-1).cache_control = { type: 'ephemeral', ttl: '1h' }
+  assert.equal(estimateRequestRisk(dropped, { accountId: 'images', sessionId: 's', now: 2 }).cold, false)
+  // Caller policy sends all remaining images, so the old trimmed prefix is cold.
+  const risk = estimateRequestRisk(dropped, {
+    accountId: 'images',
+    sessionId: 's',
+    now: 2,
+    quotaRequest: { preserveMessageCache: true },
+  })
+  const actual = prepareCachePrefix('images:s', dropped, 2, { preserveMessageCache: true })
+  assert.equal(risk.coldReason, 'prefix_break')
+  assert.equal(risk.cold, !!actual.break)
+})
+
 test('stale band still blocks a warm turn whose new user text is itself large', () => {
   clearCachePrefixSessions()
   const base = {
@@ -388,7 +489,7 @@ test('stale band still blocks a warm turn whose new user text is itself large', 
     max_tokens: 128000,
     messages: [{ role: 'user', content: 'short' }],
   }
-  trackCachePrefix('band:sess', base)
+  track('band:sess', base)
   assert.equal(confirmCachePrefix('band:sess'), true)
   const extended = {
     ...base,

@@ -1,13 +1,21 @@
 import type { ProviderChainItem, UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
 import {
-  actualCacheRate,
+  queueWaitMs,
   cacheCostSplit,
   cacheWriteSplit,
   chainItemStatus,
+  dedupeUsageLogs,
   finalChainItem,
   formatShortDistance,
+  isGeminiTierEquivalentModel,
+  isInFlightLog,
   latencySegments,
+  livePhaseBadgeClass,
+  livePhaseLabel,
+  liveProviderName,
+  logRowKey,
+  resolveLiveMeta,
   resolveModelAuditDisplay,
   segmentWidth,
   statusBadgeClass,
@@ -39,6 +47,8 @@ function attempt(over: Partial<ProviderChainItem>): ProviderChainItem {
     action: null,
     downstreamCommitted: false,
     waitMs: null,
+    queueWaitMs: null,
+    schedulingMs: null,
     ttftMs: null,
     latencyMs: null,
     startedAt: null,
@@ -82,54 +92,92 @@ describe('cache TTL split', () => {
     expect(unitPricePerMillion(0.003, 1000)).toBe('3.00')
     expect(unitPricePerMillion(0.003, 0)).toBeNull()
   })
-
-  it('uses inclusive OpenAI input and disjoint Anthropic input', () => {
-    const tokens = {
-      inputTokens: 100,
-      cacheReadInputTokens: 60,
-      cacheCreationInputTokens: 10,
-    }
-    expect(
-      actualCacheRate({ ...tokens, via: 'codex-kernel' } as UsageLogRow)
-    ).toBe(0.6)
-    expect(
-      actualCacheRate({ ...tokens, via: 'go-worker' } as UsageLogRow)
-    ).toBeCloseTo(60 / 170)
-  })
-
-  it('keeps converted non-streaming Anthropic usage disjoint', () => {
-    expect(
-      actualCacheRate({
-        inputTokens: 40,
-        cacheReadInputTokens: 60,
-        cacheCreationInputTokens: 0,
-        via: 'api-kernel',
-        protocol: 'anthropic.messages',
-        stream: false,
-        model: 'gpt-5.4',
-      } as UsageLogRow)
-    ).toBe(0.6)
-  })
 })
 
 describe('latency segments', () => {
-  it('splits wait / ttft / generation and keeps a minimum width', () => {
+  it('splits queue / prefill / visible-wait / output / finalization', () => {
     const segments = latencySegments({
       waitMs: 10,
+      firstByteMs: 200,
+      ttftMs: 15565,
+      generationMs: 15488,
+      durationMs: 15688,
+    })
+    expect(segments?.map((s) => [s.key, s.ms])).toEqual([
+      ['scheduling', 0],
+      ['wait', 10],
+      ['prefill', 190],
+      ['tokenWait', 15365],
+      ['generation', 123],
+      ['finalization', 0],
+    ])
+    expect(
+      segmentWidth(segments!.find((segment) => segment.key === 'wait')!)
+    ).toBe(3)
+  })
+
+  it('keeps trailing time as finalization instead of generation', () => {
+    const segments = latencySegments({
+      waitMs: 0,
+      firstByteMs: 200,
+      ttftMs: 500,
+      generationMs: 1000,
+      durationMs: 1500,
+    })
+    expect(segments?.map((s) => [s.key, s.ms])).toEqual([
+      ['scheduling', 0],
+      ['wait', 0],
+      ['prefill', 200],
+      ['tokenWait', 300],
+      ['generation', 700],
+      ['finalization', 300],
+    ])
+  })
+
+  it('does not estimate generation from duration minus TTFT', () => {
+    const segments = latencySegments({
+      waitMs: 10,
+      firstByteMs: null,
       ttftMs: 1000,
+      generationMs: null,
       durationMs: 5000,
     })
-    expect(segments?.map((s) => s.ms)).toEqual([10, 990, 4000])
-    expect(segmentWidth(segments![0])).toBe(3)
+    expect(segments?.find((s) => s.key === 'generation')?.ms).toBe(0)
+    expect(segments?.find((s) => s.key === 'tokenWait')?.ms).toBe(990)
+    expect(segments?.find((s) => s.key === 'finalization')?.ms).toBe(0)
   })
 
   it('drops an out-of-range wait and rejects impossible ttft', () => {
     expect(
-      latencySegments({ waitMs: 2000, ttftMs: 1000, durationMs: 5000 })?.[0].ms
+      latencySegments({
+        waitMs: 2000,
+        firstByteMs: 200,
+        ttftMs: 1000,
+        generationMs: 800,
+        durationMs: 5000,
+      })?.[0].ms
     ).toBe(0)
     expect(
-      latencySegments({ waitMs: 0, ttftMs: 6000, durationMs: 5000 })
+      latencySegments({
+        waitMs: 0,
+        firstByteMs: null,
+        ttftMs: 6000,
+        generationMs: null,
+        durationMs: 5000,
+      })
     ).toBeNull()
+  })
+
+  it('ignores a zero generation window', () => {
+    const segments = latencySegments({
+      waitMs: 0,
+      firstByteMs: 200,
+      ttftMs: 500,
+      generationMs: 0,
+      durationMs: 1000,
+    })
+    expect(segments?.find((s) => s.key === 'generation')?.ms).toBe(0)
+    expect(segments?.find((s) => s.key === 'finalization')?.ms).toBe(0)
   })
 })
 
@@ -175,6 +223,46 @@ describe('display helpers', () => {
     expect(statusBadgeTooltip(200, 'verified', 'worker_timeout')).toBeNull()
   })
 
+  it('does not treat a committed 2xx with a failed terminal as success (#1213)', () => {
+    // A CRAG queue timeout is rejected inside an already-committed stream.
+    expect(statusBadgeClass(200, 'rejected')).not.toContain('bg-green-100')
+    expect(statusBadgeClass(200, 'rejected')).toContain('bg-orange-100')
+    expect(statusBadgeTooltip(200, 'rejected', 'pool_overloaded')).toBe(
+      '被拒绝（pool_overloaded）'
+    )
+    expect(statusBadgeTooltip(200, 'rejected', null)).toBe('被拒绝')
+    for (const state of ['exhausted', 'transport_error', 'error']) {
+      expect(statusBadgeClass(200, state)).not.toContain('bg-green-100')
+      expect(statusBadgeTooltip(200, state, null)).not.toBeNull()
+    }
+  })
+
+  it('keeps successful and unrecorded terminals green (#1213)', () => {
+    // Older rows carry no terminal state; they must not be reclassified.
+    expect(statusBadgeClass(200, null)).toContain('bg-green-100')
+    expect(statusBadgeClass(200, undefined)).toContain('bg-green-100')
+    expect(statusBadgeClass(200)).toContain('bg-green-100')
+    expect(statusBadgeClass(200, 'verified')).toContain('bg-green-100')
+    expect(statusBadgeTooltip(200, null, 'x')).toBeNull()
+    expect(statusBadgeTooltip(200, 'verified', 'x')).toBeNull()
+    // A non-2xx status keeps its own colour regardless of the terminal.
+    expect(statusBadgeClass(503, 'rejected')).toContain('bg-red-100')
+    expect(statusBadgeClass(429, 'rejected')).toContain('bg-yellow-100')
+  })
+
+  it('agrees with chainItemStatus on what counts as a failure (#1213)', () => {
+    for (const state of ['rejected', 'exhausted', 'transport_error', 'error']) {
+      expect(
+        chainItemStatus(attempt({ attemptNumber: 1, terminalState: state }))
+      ).toBe('failure')
+      expect(statusBadgeClass(200, state)).not.toContain('bg-green-100')
+    }
+    expect(
+      chainItemStatus(attempt({ attemptNumber: 1, terminalState: 'verified' }))
+    ).toBe('success')
+    expect(statusBadgeClass(200, 'verified')).toContain('bg-green-100')
+  })
+
   it('styles known and unknown effort levels', () => {
     expect(thinkingEffortBadgeClass('XHigh')).toContain('bg-red-50')
     expect(thinkingEffortBadgeClass('weird')).toContain('bg-muted/40')
@@ -198,6 +286,56 @@ describe('display helpers', () => {
     expect(audit.primaryBillingModel).toBe('claude-y')
     expect(audit.hasRedirect).toBe(true)
     expect(audit.secondaryActualModel).toBe('claude-z')
+  })
+
+  it('treats Gemini thinking-tier suffix vs bare upstream modelVersion as matching', () => {
+    const bareEcho = resolveModelAuditDisplay({
+      originalModel: 'gemini-4-neon-high',
+      model: 'gemini-4-neon-high',
+      actualResponseModel: 'gemini-4-neon',
+    })
+    expect(bareEcho.primaryBillingModel).toBe('gemini-4-neon-high')
+    expect(bareEcho.hasRedirect).toBe(false)
+    expect(bareEcho.hasActualMismatch).toBe(false)
+    expect(bareEcho.secondaryActualModel).toBeNull()
+
+    const parenEcho = resolveModelAuditDisplay({
+      originalModel: 'gemini-4-neon(high)[1m]',
+      model: 'gemini-4-neon-high',
+      actualResponseModel: 'gemini-4-neon',
+    })
+    expect(parenEcho.hasRedirect).toBe(false)
+    expect(parenEcho.hasActualMismatch).toBe(false)
+
+    expect(
+      isGeminiTierEquivalentModel('gemini-2.5-pro-thinking', 'gemini-2.5-pro')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel(
+        'models/gemini-4-neon-medium',
+        'gemini-4-neon'
+      )
+    ).toBe(true)
+
+    const tierDowngrade = resolveModelAuditDisplay({
+      originalModel: 'gemini-4-neon-high',
+      model: 'gemini-4-neon-high',
+      actualResponseModel: 'gemini-4-neon-low',
+    })
+    expect(tierDowngrade.hasActualMismatch).toBe(true)
+    expect(tierDowngrade.secondaryActualModel).toBe('gemini-4-neon-low')
+
+    const crossModel = resolveModelAuditDisplay({
+      originalModel: 'gemini-4-hydrogen-high',
+      model: 'gemini-4-hydrogen-high',
+      actualResponseModel: 'gemini-4-neon',
+    })
+    expect(crossModel.hasActualMismatch).toBe(true)
+    expect(crossModel.secondaryActualModel).toBe('gemini-4-neon')
+
+    expect(
+      isGeminiTierEquivalentModel('gemini-3.1-pro-preview', 'gemini-3.1-pro')
+    ).toBe(false)
   })
 })
 
@@ -233,5 +371,148 @@ describe('logs search', () => {
 
   it('counts a time range as one active filter', () => {
     expect(activeFilterCount({ startTime: 1, endTime: 2, model: 'm' })).toBe(2)
+  })
+})
+
+describe('scheduler versus capacity queue timings', () => {
+  it('does not relabel historical selection elapsed time as actual queue residence', () => {
+    expect(queueWaitMs([attempt({ waitMs: 5500 })])).toBeNull()
+    expect(
+      queueWaitMs([attempt({ waitMs: 250, queueWaitMs: 0, schedulingMs: 250 })])
+    ).toBe(0)
+    const parts = latencySegments({
+      waitMs: 5500,
+      firstByteMs: 6000,
+      ttftMs: 6200,
+      generationMs: 2000,
+      durationMs: 8500,
+    })
+    expect(parts?.find((part) => part.key === 'wait')?.label).toBe(
+      '调度与排队（未拆分）'
+    )
+  })
+  it('shows measured scheduling and queue time as separate non-overlapping segments', () => {
+    const parts = latencySegments({
+      waitMs: 500,
+      queueWaitMs: 300,
+      schedulingMs: 200,
+      firstByteMs: 1000,
+      ttftMs: 1100,
+      generationMs: 500,
+      durationMs: 1600,
+    })
+    expect(parts?.map((part) => [part.key, part.ms])).toEqual([
+      ['scheduling', 200],
+      ['wait', 300],
+      ['prefill', 500],
+      ['tokenWait', 100],
+      ['generation', 400],
+      ['finalization', 100],
+    ])
+  })
+})
+
+describe('failedOnly filter search & query serialization (#1213)', () => {
+  it('round-trips failedOnly through URL search and serializes failed_only=1', () => {
+    const search = validateLogsSearch({ failedOnly: '1', statusCode: '200' })
+    expect(search.failedOnly).toBe(true)
+    expect(search.statusCode).toBe(200)
+    const filters = searchToFilters(search)
+    expect(filters.failedOnly).toBe(true)
+    expect(filtersToSearch(filters)).toEqual({
+      failedOnly: true,
+      statusCode: 200,
+    })
+    expect(activeFilterCount(filters)).toBe(2)
+    const qs = usageLogFiltersQuery(filtersToApi(filters, []))
+    expect(qs.get('failed_only')).toBe('1')
+    expect(qs.get('status_code')).toBe('200')
+  })
+})
+
+describe('in-flight log helpers and stable row key', () => {
+  it('keeps the same row key when transitioning from Redis temp id to PG id', () => {
+    const inFlightKey = logRowKey({ id: '0', requestId: 'req_abc123' })
+    const livePrefixKey = logRowKey({
+      id: 'live_req_abc123',
+      requestId: 'req_abc123',
+    })
+    const persistedKey = logRowKey({
+      id: 'log_9f8e7d6c5b4a',
+      requestId: 'req_abc123',
+    })
+    expect(inFlightKey).toBe('req:req_abc123')
+    expect(livePrefixKey).toBe(inFlightKey)
+    expect(persistedKey).toBe(inFlightKey)
+    expect(logRowKey({ id: 'log_legacy_1', requestId: null })).toBe(
+      'id:log_legacy_1'
+    )
+  })
+
+  it('detects in-flight rows via in_flight flag or statusCode==null with _live', () => {
+    expect(
+      isInFlightLog({ in_flight: true, statusCode: null, _live: null })
+    ).toBe(true)
+    expect(
+      isInFlightLog({ statusCode: null, _live: { phase: 'routing' } })
+    ).toBe(true)
+    expect(
+      isInFlightLog({
+        in_flight: false,
+        statusCode: 200,
+        _live: { phase: 'finalizing' },
+      })
+    ).toBe(false)
+    expect(isInFlightLog({ statusCode: null, _live: null })).toBe(false)
+    expect(isInFlightLog({ statusCode: 200, _live: null })).toBe(false)
+  })
+
+  it('maps live phases to Chinese labels and distinct styles', () => {
+    expect(livePhaseLabel('routing')).toBe('路由中')
+    expect(livePhaseLabel('retrying')).toBe('重试中')
+    expect(livePhaseLabel('streaming')).toBe('输出中')
+    expect(livePhaseLabel('finalizing')).toBe('收尾中')
+    expect(livePhaseLabel(null)).toBe('进行中')
+    expect(livePhaseBadgeClass('retrying')).toContain('amber')
+    expect(livePhaseBadgeClass('streaming')).toContain('sky')
+  })
+
+  it('resolves live node name, metadata, and deduplicates rows by stable key', () => {
+    const row = {
+      id: '0',
+      requestId: 'req_1',
+      createdAt: '2026-11-28T10:00:00.000Z',
+      vmId: null,
+      vmName: null,
+      accountId: null,
+      providerName: null,
+      attemptCount: null,
+      ttftMs: null,
+      providerChain: [],
+      in_flight: true,
+      _live: {
+        phase: 'streaming',
+        attempt_count: 2,
+        started_at: 1795860000000,
+        ttft_ms: 350,
+        vm_id: 'vm-2',
+        active_provider: 'slot-02',
+      },
+    } as unknown as UsageLogRow
+    expect(liveProviderName(row)).toBe('slot-02')
+    expect(resolveLiveMeta(row)).toMatchObject({
+      phase: 'streaming',
+      attemptCount: 2,
+      startedAtMs: 1795860000000,
+      ttftMs: 350,
+      vmId: 'vm-2',
+      activeProvider: 'slot-02',
+    })
+    const deduped = dedupeUsageLogs([
+      { ...row, id: 'log_final', in_flight: false, statusCode: 200 },
+      row,
+    ])
+    expect(deduped).toHaveLength(1)
+    expect(deduped[0].id).toBe('log_final')
   })
 })
