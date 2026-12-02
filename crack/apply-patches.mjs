@@ -197,7 +197,7 @@ patch('P8 gemini-subscription', files.geminiSubscription, [
     `import { createHash`,
     `import { crackEnabled, crackGeminiSubscriptionStatus } from '../vm/crack-unlimited.mjs'
 import { createHash`,
-    `import { crackGeminiSubscriptionStatus } from '../vm/crack-unlimited.mjs'`,
+    `import { crackEnabled, crackGeminiSubscriptionStatus } from '../vm/crack-unlimited.mjs'`,
   ],
   [
     `  function formatStatus({ hostId, authority, local, remote = null, credentialRecovery = null }) {`,

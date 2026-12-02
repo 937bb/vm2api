@@ -78,3 +78,4 @@ patches/*
 .omp
 /dist/
 share/wrap-cli/dist/
+._*
