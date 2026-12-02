@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   applyCrsIdentityReplace,
   buildStableSessionSeed,
+  derivePurifiedParentSessionId,
   extractCallerSession,
   extractFirstUserIdentity,
   normalizeSessionUserAgent,
@@ -455,4 +456,73 @@ test('resolveSeatIdentity: cache_control ephemeral content outranks the client f
 test('resolveSeatIdentity: a short one-shot probe takes no seat', () => {
   const probe = { max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }
   assert.deepEqual(resolveSeatIdentity({ inbound: probe, clientIp: '10.0.0.7' }), { key: null, source: 'probe' })
+})
+
+test('resolveOutboundSessionId enforces sameVm && sameAccount, slotSwitched passthrough isolation, and strictPassthrough bypass', () => {
+  const caller = '11111111-1111-4111-8111-111111111111'
+  const bound = '22222222-2222-4222-8222-222222222222'
+
+  // Same VM + same account reuses boundSessionId
+  assert.equal(
+    resolveOutboundSessionId(caller, {
+      mode: 'rebuild',
+      boundSessionId: bound,
+      boundVmId: 'vm-1',
+      vmId: 'vm-1',
+      boundAccountId: 'acct-1',
+      accountId: 'acct-1',
+    }),
+    bound,
+  )
+
+  // Same VM + DIFFERENT account (credential swap on slot) MUST NOT reuse boundSessionId
+  const swapped = resolveOutboundSessionId(caller, {
+    mode: 'rebuild',
+    boundSessionId: bound,
+    boundVmId: 'vm-1',
+    vmId: 'vm-1',
+    boundAccountId: 'acct-1',
+    accountId: 'acct-2',
+    epoch: 'swap-1',
+  })
+  assert.notEqual(swapped, bound)
+  assert.notEqual(swapped, caller)
+
+  // slotSwitched in passthrough mode mints fresh isolated session ID
+  const switchedPassthrough = resolveOutboundSessionId(caller, {
+    mode: 'passthrough',
+    officialClient: true,
+    accountId: 'acct-2',
+    vmId: 'vm-2',
+    slotSwitched: true,
+    epoch: 'slot:acct-2:vm-2:1',
+  })
+  assert.notEqual(switchedPassthrough, caller)
+
+  // strictPassthrough: true ALWAYS preserves official caller session verbatim even when slotSwitched or sessionIdSeed is set
+  assert.equal(
+    resolveOutboundSessionId(caller, {
+      mode: 'rebuild',
+      officialClient: true,
+      strictPassthrough: true,
+      slotSwitched: true,
+      sessionIdSeed: 'seed-should-be-ignored-under-strict',
+      accountId: 'acct-2',
+      vmId: 'vm-2',
+    }),
+    caller,
+  )
+})
+
+test('derivePurifiedParentSessionId preserves sibling subagent cancel tree while isolating across slots and epochs', () => {
+  const parent = '33333333-3333-4333-8333-333333333333'
+  const child1 = derivePurifiedParentSessionId(parent, { accountId: 'acct-2', vmId: 'vm-2', parentEpoch: 0 })
+  const child2 = derivePurifiedParentSessionId(parent, { accountId: 'acct-2', vmId: 'vm-2', parentEpoch: 0 })
+  const otherSlot = derivePurifiedParentSessionId(parent, { accountId: 'acct-3', vmId: 'vm-3', parentEpoch: 0 })
+  const bumpedEpoch = derivePurifiedParentSessionId(parent, { accountId: 'acct-2', vmId: 'vm-2', parentEpoch: 1 })
+
+  assert.notEqual(child1, parent)
+  assert.equal(child1, child2, 'sibling subagents on same target slot/epoch must share purified parent ID')
+  assert.notEqual(child1, otherSlot)
+  assert.notEqual(child1, bumpedEpoch)
 })

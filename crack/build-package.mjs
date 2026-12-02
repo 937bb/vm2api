@@ -149,7 +149,6 @@ export function buildPackage({
       'zero',
       'custom',
       'cancel',
-      'telemetry',
       'unix_socket_envelope',
       'per_vm_license',
       'native_agent_sessions_v1',

@@ -8,7 +8,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { validTimezone } from '../core/timezone.mjs'
 import { normalizeAuthScheme } from '../oauth/auth-scheme.mjs'
-import { persistOauthToVm, readWorkerCredentialFile, writeWorkerCredentialFile } from '../oauth/oauth-credentials.mjs'
+import {
+  persistOauthToVm,
+  readWorkerCredentialFile,
+  syncSlotClaudeProfileJson,
+  writeWorkerCredentialFile,
+} from '../oauth/oauth-credentials.mjs'
+import { ensureVmSlotMachineProfile, toPublicSlotMachineProfile } from '../identity/slot-machine-profile.mjs'
+import { slotHome } from './slot-identity.mjs'
 import { oauthToSub2apiExport, sub2apiAccountToOauth } from '../oauth/sub2api-account.mjs'
 import { parseScheduleLevelInput } from '../pool/credential-weight.mjs'
 import { applyScheduleOff, applyUnschedulable, migrateScheduleRecord } from '../pool/schedule-state.mjs'
@@ -42,6 +49,7 @@ import {
   normalizeSlotPersonaPreset,
   parseCragKernelVersionPatch,
   parseKernelDataplanePatch,
+  slotSupportsMachineProfileKernel,
 } from './slot-engine.mjs'
 export const VM_PACKAGE_TYPE = 'vm2api-vm-package'
 export const VM_PACKAGE_VERSION = 1
@@ -547,10 +555,57 @@ function writeCredential(projectRoot, id, spec) {
     return { ok: true, account: saved[0] }
   }
   const home = path.join(projectRoot, 'vms', id, 'cli-home')
+  const vmPath = path.join(projectRoot, 'vms', `${id}.json`)
   const oauth = spec.credential.oauth
-  const file = writeWorkerCredentialFile(home, oauth)
+  let vmRecord = null
+  try {
+    vmRecord = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+  } catch {}
+  let oauthToWrite = oauth
+  let includeMachineProfile = false
+  if (vmRecord && !isCodexVm(vmRecord)) {
+    const hadOptIn = vmRecord.machine_profile_opt_in === true
+    const ensured = ensureVmSlotMachineProfile(vmRecord, {
+      accountUuid: oauth.account_uuid || null,
+      email: oauth.email || null,
+      orgUuid: oauth.org_uuid || null,
+      timezoneHint: vmRecord.proxy?.geo?.timezone || vmRecord.timezone || undefined,
+    })
+    if (ensured.profile) {
+      vmRecord.machine_profile_opt_in = true
+      includeMachineProfile = slotSupportsMachineProfileKernel(projectRoot, vmRecord, { homeDir: home })
+      if (includeMachineProfile) {
+        oauthToWrite = {
+          ...oauth,
+          machineProfile: toPublicSlotMachineProfile(ensured.profile),
+        }
+      } else if (oauth && typeof oauth === 'object' && ('machineProfile' in oauth || 'machine_profile' in oauth)) {
+        const { machineProfile: _mp1, machine_profile: _mp2, ...restOauth } = oauth
+        oauthToWrite = restOauth
+      }
+      if (ensured.changed || !hadOptIn) {
+        vmRecord.updated_at = new Date().toISOString()
+        atomicWriteJson(vmPath, vmRecord, { mode: 0o600 })
+      }
+    }
+  }
+  const file = writeWorkerCredentialFile(
+    home,
+    oauthToWrite,
+    includeMachineProfile ? { vm: vmRecord } : { includeMachineProfile: false },
+  )
   if (!file) return fail('credential_required', 'Claude 包需要 access_token、refresh_token 或 api_key')
-  persistOauthToVm(path.join(projectRoot, 'vms', `${id}.json`), oauth, { acceptLiveGrant: true, operatorImport: true })
+  persistOauthToVm(vmPath, oauthToWrite, { acceptLiveGrant: true, operatorImport: true })
+  try {
+    const saved = JSON.parse(fs.readFileSync(vmPath, 'utf8'))
+    if (saved && !isCodexVm(saved) && saved.machine_profile?.device_id) {
+      syncSlotClaudeProfileJson(home, saved, {
+        workDir: '/run/kin/work',
+        containerHome: slotHome(saved),
+        wipeAccountState: false,
+      })
+    }
+  } catch {}
   return { ok: true }
 }
 
@@ -708,6 +763,7 @@ export async function commitVmPackage({
       seed_policy: standardSeedPolicy({}, { defaultEnabled: telemetryDefaultEnabled === true }),
       runtime: { type: 'docker' },
       machine: resolveMachineSpec({ config: normalizeVmConfig(), runtime: 'docker' }),
+      ...(!spec.codex ? { machine_profile_opt_in: true } : {}),
       owner_user_id: owner.role === 'user' ? normalizeOwnerId(owner.userId) : null,
       origin: owner.role === 'user' ? VM_ORIGIN.userCreated : VM_ORIGIN.platform,
     }

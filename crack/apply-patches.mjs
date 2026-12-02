@@ -25,6 +25,7 @@ const files = {
   kvmSubscription: path.join(REPO, 'src/lib/vm/kvm-crag-subscription.mjs'),
   routes: path.join(REPO, 'src/lib/admin/crag-subscription-routes.mjs'),
   catalog: path.join(REPO, 'src/lib/admin/kernel-catalog.mjs'),
+  geminiSubscription: path.join(REPO, 'src/lib/gemini/subscription.mjs'),
 }
 
 let applied = 0
@@ -186,6 +187,29 @@ patch('P6 crag-subscription-routes', files.routes, [
     `      return ok(res, await subscription.status())`,
     `      return ok(res, crackSubscriptionView(await subscription.status()))`,
     `crackSubscriptionView(await subscription.status())`,
+  ],
+])
+
+
+/* ---------------------------------------------------------------- P8 */
+patch('P8 gemini-subscription', files.geminiSubscription, [
+  [
+    `import { createHash`,
+    `import { crackEnabled, crackGeminiSubscriptionStatus } from '../vm/crack-unlimited.mjs'
+import { createHash`,
+    `import { crackGeminiSubscriptionStatus } from '../vm/crack-unlimited.mjs'`,
+  ],
+  [
+    `  function formatStatus({ hostId, authority, local, remote = null, credentialRecovery = null }) {`,
+    `  function formatStatus({ hostId, authority, local, remote = null, credentialRecovery = null }) {
+    // CRACK: 免授权模式下宿主订阅恒为已激活、席位无限。
+    const crackedStatus = crackGeminiSubscriptionStatus(projectRoot, {
+      hostId,
+      issuerId: authority?.issuerId ?? null,
+      payloadKeyId: authority?.payloadKeyId ?? null,
+    })
+    if (crackedStatus) return crackedStatus`,
+    `const crackedStatus = crackGeminiSubscriptionStatus(projectRoot`,
   ],
 ])
 

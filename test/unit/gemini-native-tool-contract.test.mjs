@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createHook } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -15,6 +16,7 @@ import { applyMigrations } from '../../src/lib/db/database.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
+import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import {
@@ -266,8 +268,11 @@ function fixture({
   inferenceEvidence,
   onDispatch,
   responseHeaders = {},
+  responseStatus = 200,
+  directOutcome,
   responseFactory = () => Readable.from(frames),
   streamSilenceGraceMs,
+  thinkingCommitGraceMs,
   onCancel,
 } = {}) {
   let calls = 0
@@ -278,8 +283,8 @@ function fixture({
   const openStream = () => {
     calls++
     onDispatch?.(scheduler.inflightOf(envIds[0]))
-    const response = Object.assign(responseFactory(), {
-      statusCode: 200,
+    const response = Object.assign(responseFactory(calls), {
+      statusCode: responseStatus,
       headers: { 'content-type': 'text/event-stream', ...responseHeaders },
     })
     responses.push(response)
@@ -297,6 +302,7 @@ function fixture({
           }),
           openDirectStream: async (_target, opts) => {
             directCalls.push(opts)
+            if (directOutcome) return directOutcome()
             return { ok: true, res: openStream() }
           },
           cancelDirectTurn: async () => {
@@ -312,6 +318,7 @@ function fixture({
     attemptsRepo,
     getRoutingConfig,
     streamSilenceGraceMs,
+    ...(thinkingCommitGraceMs !== undefined ? { thinkingCommitGraceMs } : {}),
     callHost: async (op, args) => {
       const env = {
         id: args?.id || envIds[0],
@@ -351,6 +358,7 @@ function fixture({
     logs,
     directCalls,
     scheduler,
+    handler,
     responses,
     get cancellations() {
       return cancellations
@@ -603,6 +611,212 @@ for (const protocol of ['anthropic', 'gemini']) {
 const tools = [{ type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }]
 const requestBody = (extra = {}) => ({ model, input: 'synthetic check', tools, ...extra })
 const parse = (extra = {}) => parseInboundToGemini('openai-responses', requestBody(extra))
+
+for (const [protocol, native] of [
+  ['openai-responses', true],
+  ['openai-chat', true],
+  ['anthropic', true],
+  ['gemini', true],
+  ['gemini', false],
+]) {
+  test(`local tool drain uses provider model evidence, not ${protocol} model echo (native=${native})`, async () => {
+    for (const scenario of [
+      { label: 'zero usage', drain: true },
+      { label: 'missing usage', usage: null, drain: true },
+      { label: 'unknown usage', usage: { unknown: 1 }, drain: true },
+      { label: 'blank provider model', evidence: { model: ' ', reported_model: '', model_version: null }, drain: true },
+      { label: 'unbound zero usage', bound: false, drain: false },
+      { label: 'unbound missing usage', bound: false, usage: null, drain: false },
+      { label: 'nonzero usage', usage: { input_tokens: 1, output_tokens: 0 }, drain: false },
+      ...['model', 'reported_model', 'model_version'].flatMap((key) => [
+        { label: `body ${key}`, evidence: { [key]: 'provider-new-version' }, drain: false },
+        { label: `header ${key}`, header: { [key]: 'provider-new-version' }, drain: false },
+      ]),
+      ...(protocol === 'gemini' ? [{ label: 'native modelVersion', modelVersion: model, drain: false }] : []),
+    ]) {
+      const completed = []
+      const removed = []
+      const convId = 'gc_abcdef0123456789abcdef01'
+      const echoedModel = 'formatted-model-echo'
+      const zeroUsage = { input_tokens: 0, output_tokens: 0, total_tokens: 0 }
+      const f = fixture({
+        native,
+        attemptsRepo: {
+          complete: (id) => completed.push(id),
+          removeByRequestId: (id) => removed.push(id),
+        },
+        responseHeaders: scenario.header ? { 'x-kin-provider-result': JSON.stringify(scenario.header) } : {},
+        responseFactory: (turn) => {
+          const usage = turn === 1 ? { input_tokens: 10, output_tokens: 5 } : (scenario.usage ?? zeroUsage)
+          const includeUsage = turn === 1 || scenario.usage !== null
+          const callId = `call_${turn}`
+          let frames
+          if (protocol === 'openai-responses') {
+            const response = { id: `resp_${turn}`, model: echoedModel }
+            const tool = { type: 'function_call', id: `fc_${turn}`, call_id: callId, name: 'known', arguments: '{}' }
+            frames = [
+              frame({ type: 'response.created', response: { ...response, status: 'in_progress' } }),
+              frame({ type: 'response.in_progress', response: { ...response, status: 'in_progress' } }),
+              frame({
+                type: 'response.completed',
+                response: { ...response, status: 'completed', output: [tool], ...(includeUsage ? { usage } : {}) },
+              }),
+            ]
+          } else if (protocol === 'openai-chat') {
+            frames = [
+              frame({
+                id: `chat_${turn}`,
+                model: echoedModel,
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: [
+                        { index: 0, id: callId, type: 'function', function: { name: 'known', arguments: '{}' } },
+                      ],
+                    },
+                    finish_reason: 'tool_calls',
+                  },
+                ],
+                ...(includeUsage
+                  ? { usage: { prompt_tokens: usage.input_tokens, completion_tokens: usage.output_tokens } }
+                  : {}),
+              }),
+              'data: [DONE]\n\n',
+            ]
+          } else if (protocol === 'anthropic') {
+            const event = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+            frames = [
+              event('message_start', {
+                message: { id: `msg_${turn}`, model: echoedModel, ...(includeUsage ? { usage } : {}) },
+              }),
+              event('content_block_start', {
+                index: 0,
+                content_block: { type: 'tool_use', id: callId, name: 'known', input: {} },
+              }),
+              event('content_block_stop', { index: 0 }),
+              event('message_delta', { delta: { stop_reason: 'tool_use' } }),
+              event('message_stop'),
+            ]
+          } else {
+            frames = [
+              frame({
+                candidates: [
+                  {
+                    content: { role: 'model', parts: [{ functionCall: { id: callId, name: 'known', args: {} } }] },
+                    finishReason: 'STOP',
+                  },
+                ],
+                ...(turn === 1 || scenario.modelVersion ? { modelVersion: model } : {}),
+                ...(includeUsage
+                  ? {
+                      usageMetadata: {
+                        promptTokenCount: usage.input_tokens,
+                        candidatesTokenCount: usage.output_tokens,
+                      },
+                    }
+                  : {}),
+              }),
+            ]
+          }
+          frames.push(
+            `event: kin_provider_result\ndata: ${JSON.stringify({
+              provider_complete: true,
+              conversation_id: convId,
+              awaiting_tool_results: true,
+              ...(turn === 2 ? scenario.evidence : {}),
+              ...(includeUsage ? { usage } : {}),
+            })}\n\n`,
+          )
+          return Readable.from(frames)
+        },
+      })
+      const run = (continuation) => {
+        if (protocol === 'openai-responses')
+          return f.call(
+            requestBody({
+              stream: true,
+              input: continuation ? [{ type: 'function_call_output', call_id: 'call_1', output: 'ok' }] : 'check',
+            }),
+          )
+        if (protocol === 'openai-chat')
+          return f.call(
+            {
+              model,
+              stream: true,
+              tools: [{ type: 'function', function: tools[0] }],
+              messages: [
+                { role: 'user', content: 'check' },
+                ...(continuation
+                  ? [
+                      {
+                        role: 'assistant',
+                        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'known', arguments: '{}' } }],
+                      },
+                      { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+                    ]
+                  : []),
+              ],
+            },
+            { path: '/v1/chat/completions' },
+          )
+        if (protocol === 'anthropic')
+          return f.call(
+            {
+              model,
+              stream: true,
+              max_tokens: 100,
+              tools: [{ name: 'known', input_schema: { type: 'object' } }],
+              messages: [
+                { role: 'user', content: 'check' },
+                ...(continuation
+                  ? [
+                      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'known', input: {} }] },
+                      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'ok' }] },
+                    ]
+                  : []),
+              ],
+            },
+            { path: '/v1/messages' },
+          )
+        return f.call(
+          {
+            tools: [{ functionDeclarations: [{ name: 'known', parameters: { type: 'object' } }] }],
+            contents: [
+              { role: 'user', parts: [{ text: 'check' }] },
+              ...(continuation
+                ? [
+                    { role: 'model', parts: [{ functionCall: { id: 'call_1', name: 'known', args: {} } }] },
+                    {
+                      role: 'user',
+                      parts: [{ functionResponse: { id: 'call_1', name: 'known', response: { output: 'ok' } } }],
+                    },
+                  ]
+                : []),
+            ],
+          },
+          { path: `/v1beta/models/${model}:streamGenerateContent?alt=sse` },
+        )
+      }
+      const first = await run(false)
+      assert.equal(first.status, 200, first.text)
+      assert.equal(f.logs[0].final_state, 'verified', first.text)
+      const second = await run(scenario.bound !== false)
+      assert.equal(second.status, 200, second.text)
+      assert.equal(f.logs[1].final_state, 'verified', second.text)
+      assert.equal(f.logs[1].merge_into_request_id, scenario.drain ? 'validation-0' : undefined, scenario.label)
+      assert.deepEqual(removed, scenario.drain ? ['validation-1'] : [], scenario.label)
+      assert.deepEqual(completed, scenario.drain ? ['validation-0'] : ['validation-0', 'validation-1'], scenario.label)
+      assert.equal(f.logs[1].upstream_model, protocol === 'gemini' ? model : echoedModel, scenario.label)
+      assert.equal(f.calls, 2)
+      assert.equal(f.logs[1].usage.input_tokens, scenario.usage?.input_tokens || 0, scenario.label)
+      assert.equal(f.logs[1].usage.output_tokens, 0, scenario.label)
+      assert.doesNotMatch(second.text, /kin_provider_result|providerModelVersion/)
+      if (protocol !== 'gemini') assert.match(second.text, new RegExp(`"model":"${echoedModel}"`))
+    }
+  })
+}
+
 const chunk = (names, extra = {}) => ({
   candidates: [
     {
@@ -1714,7 +1928,7 @@ for (const native of [false, true]) {
       'socks5h://192.0.2.1:1080',
     )
     assert.equal(evidence?.valid, true)
-    assert.equal(evidence.model, model)
+    assert.equal(evidence.model, 'gemini-4-neon')
   })
 }
 
@@ -2488,4 +2702,1433 @@ test('Responses synthesized output retains reasoning, message identity and tool 
       assert.deepEqual(JSON.parse(result.output[2].arguments), { q: 'test' })
     }
   }
+})
+
+// A done frame that arrives without the streamed text makes clients that trust it blank the visible reply
+// (pi-ai replaces the accumulated text with `item.content`), so the forwarded done frames must agree with
+// the text this gateway actually sent.
+function responsesDoneFrames(text) {
+  return text
+    .split('\n')
+    .filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6)))
+}
+
+test('Responses done frames that arrive empty are completed from the text already forwarded', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const message = { id: 'msg_empty_done', type: 'message', role: 'assistant', status: 'in_progress', content: [] }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', { output_index: 0, item: message }),
+      event('response.content_part.added', {
+        output_index: 0,
+        content_index: 0,
+        part: { type: 'output_text', text: '' },
+      }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'OPERATOR_FINAL_TEXT_VISIBLE' }),
+      event('response.content_part.done', { output_index: 0, content_index: 0 }),
+      event('response.output_item.done', { output_index: 0, item: { ...message, status: 'completed' } }),
+      event('response.completed', {
+        response: {
+          id: 'resp_empty_done',
+          status: 'completed',
+          output: [
+            {
+              ...message,
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'OPERATOR_FINAL_TEXT_VISIBLE' }],
+            },
+          ],
+        },
+      }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({ model, stream: true, input: 'hi' })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  const events = responsesDoneFrames(response.text)
+  const partDone = events.find((e) => e.type === 'response.content_part.done')
+  const itemDone = events.find((e) => e.type === 'response.output_item.done')
+  assert.equal(partDone.part.type, 'output_text')
+  assert.equal(partDone.part.text, 'OPERATOR_FINAL_TEXT_VISIBLE')
+  assert.equal(itemDone.item.content.length, 1)
+  assert.equal(itemDone.item.content[0].text, 'OPERATOR_FINAL_TEXT_VISIBLE')
+  assert.equal(events.filter((e) => e.type === 'response.output_text.delta').length, 1)
+  assert.equal(
+    events.find((e) => e.type === 'response.completed').response.output[0].content[0].text,
+    'OPERATOR_FINAL_TEXT_VISIBLE',
+  )
+})
+
+test('Responses done frames that already carry text are forwarded unchanged', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const done = {
+    id: 'msg_full_done',
+    type: 'message',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text: 'answer', annotations: [] }],
+  }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', { output_index: 0, item: { ...done, status: 'in_progress', content: [] } }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'answer' }),
+      event('response.output_text.done', { output_index: 0, content_index: 0, text: 'answer' }),
+      event('response.content_part.done', { output_index: 0, content_index: 0, part: done.content[0] }),
+      event('response.output_item.done', { output_index: 0, item: done }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({ model, stream: true, input: 'hi' })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  const events = responsesDoneFrames(response.text)
+  assert.deepEqual(events.find((e) => e.type === 'response.content_part.done').part, done.content[0])
+  assert.deepEqual(events.find((e) => e.type === 'response.output_item.done').item, done)
+  assert.equal(events.filter((e) => e.type === 'response.output_text.done').length, 1, 'no extra text.done is added')
+})
+
+test('Responses done frames never override non-empty upstream text with the streamed text', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const part = { type: 'output_text', text: 'Answer (final)', annotations: [] }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', {
+        output_index: 0,
+        item: { id: 'msg_differs', type: 'message', content: [] },
+      }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'answer' }),
+      event('response.content_part.done', { output_index: 0, content_index: 0, part }),
+      event('response.output_item.done', {
+        output_index: 0,
+        item: { id: 'msg_differs', type: 'message', role: 'assistant', status: 'completed', content: [part] },
+      }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({ model, stream: true, input: 'hi' })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  const events = responsesDoneFrames(response.text)
+  assert.deepEqual(events.find((e) => e.type === 'response.content_part.done').part, part)
+  assert.deepEqual(events.find((e) => e.type === 'response.output_item.done').item.content, [part])
+})
+
+test('Responses empty done frames take the text of their own output item and leave tool items alone', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const tool = { id: 'fc_done', type: 'function_call', call_id: 'call_done', name: 'lookup', arguments: '' }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', {
+        output_index: 0,
+        item: { id: 'msg_a', type: 'message', role: 'assistant', content: [] },
+      }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'first' }),
+      event('response.output_item.done', {
+        output_index: 0,
+        item: { id: 'msg_a', type: 'message', role: 'assistant', status: 'completed', content: [] },
+      }),
+      event('response.output_item.added', {
+        output_index: 1,
+        item: { id: 'msg_b', type: 'message', role: 'assistant', content: [] },
+      }),
+      event('response.output_text.delta', { output_index: 1, content_index: 0, delta: '第二' }),
+      event('response.output_item.done', {
+        output_index: 1,
+        item: { id: 'msg_b', type: 'message', role: 'assistant', status: 'completed', content: [] },
+      }),
+      event('response.output_item.added', { output_index: 2, item: tool }),
+      event('response.function_call_arguments.delta', { output_index: 2, item_id: tool.id, delta: '{"q":"x"}' }),
+      event('response.function_call_arguments.done', { output_index: 2, item_id: tool.id, arguments: '{"q":"x"}' }),
+      event('response.output_item.done', {
+        output_index: 2,
+        item: { ...tool, status: 'completed', arguments: '{"q":"x"}' },
+      }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({
+    model,
+    stream: true,
+    input: 'hi',
+    tools: [{ type: 'function', name: 'lookup', parameters: { type: 'object' } }],
+  })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  const done = responsesDoneFrames(response.text).filter((e) => e.type === 'response.output_item.done')
+  assert.deepEqual(
+    done.map((e) => e.item.content?.[0]?.text),
+    ['first', '第二', undefined],
+  )
+  assert.equal('content' in done[2].item, false, 'a tool item gains no content')
+  assert.equal(done[2].item.arguments, '{"q":"x"}')
+})
+
+test('Responses empty done frames never carry text beyond the local output cap', async () => {
+  const event = (type, data) => frame({ type, ...data })
+  const message = { id: 'msg_capped', type: 'message', role: 'assistant', status: 'in_progress', content: [] }
+  const f = fixture({
+    native: true,
+    frames: [
+      event('response.output_item.added', { output_index: 0, item: message }),
+      event('response.output_text.delta', { output_index: 0, content_index: 0, delta: 'abcdefgh' }),
+      event('response.content_part.done', { output_index: 0, content_index: 0 }),
+      event('response.output_item.done', { output_index: 0, item: { ...message, status: 'completed' } }),
+      event('response.completed', {
+        response: {
+          id: 'resp_capped',
+          status: 'completed',
+          output: [{ ...message, status: 'completed', content: [{ type: 'output_text', text: 'abcdefgh' }] }],
+        },
+      }),
+      'event: kin_provider_result\ndata: {"provider_complete":true}\n\n',
+    ],
+  })
+  const response = await f.call({ model, stream: true, input: 'hi', max_output_tokens: 1 })
+  assert.equal(f.logs[0].final_state, 'verified', response.text)
+  assert.doesNotMatch(response.text, /abcdefgh/)
+  const events = responsesDoneFrames(response.text)
+  const sent = events
+    .filter((e) => e.type === 'response.output_text.delta')
+    .map((e) => e.delta)
+    .join('')
+  assert.notEqual(sent, '')
+  assert.equal(events.find((e) => e.type === 'response.content_part.done').part.text, sent)
+  assert.equal(events.find((e) => e.type === 'response.output_item.done').item.content[0].text, sent)
+})
+
+function trackSchedulerTimers(t) {
+  const activeTimers = new Map()
+  const recordedTimers = []
+  const hook = createHook({
+    init: function initThinkingTimer(id, type, _trigger, resource) {
+      if (type !== 'Timeout') return
+      const trace = {}
+      Error.captureStackTrace(trace, initThinkingTimer)
+      const caller = trace.stack.split('\n').find((line) => line.includes('file://'))
+      if (caller?.includes('/gemini/scheduler.mjs:')) {
+        activeTimers.set(id, resource)
+        recordedTimers.push(resource)
+      }
+    },
+    destroy(id) {
+      activeTimers.delete(id)
+    },
+  }).enable()
+  t.after(async () => {
+    await immediate()
+    hook.disable()
+    assert.equal(activeTimers.size, 0, 'all scheduler timers must be cleared on reader exit')
+    assert.ok(
+      recordedTimers.every((timer) => timer.hasRef()),
+      'scheduler timers must stay ref-ed (no .unref() trap in Node 22)',
+    )
+  })
+  return { activeTimers, recordedTimers }
+}
+
+function timedStream(plan, { endAt = null, errorAt = null } = {}) {
+  const timers = []
+  const stream = new Readable({
+    read() {},
+    destroy(err, cb) {
+      for (const timer of timers) clearTimeout(timer)
+      cb(err)
+    },
+  })
+  for (const [delay, chunk] of plan) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.push(chunk)
+      }, delay),
+    )
+  }
+  if (errorAt != null) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.destroy(new Error('simulated upstream reset'))
+      }, errorAt),
+    )
+  } else if (endAt != null) {
+    timers.push(
+      setTimeout(() => {
+        if (!stream.destroyed) stream.push(null)
+      }, endAt),
+    )
+  }
+  return stream
+}
+
+for (const spec of [
+  {
+    protocol: 'anthropic',
+    path: '/v1/messages',
+    body: { model, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'think then answer' }] },
+    thinkingChunks: [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_t1', model, usage: { input_tokens: 10, output_tokens: 0 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'step one' } })}\n\n`,
+    ],
+    thinkingMatch: /"thinking":"step one"/,
+    finalChunks: [
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: 'final answer' } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ],
+  },
+  {
+    protocol: 'gemini',
+    path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    body: { contents: [{ role: 'user', parts: [{ text: 'think then answer' }] }] },
+    thinkingChunks: [
+      frame({ candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'step one' }] } }] }),
+    ],
+    thinkingMatch: /"thought":true/,
+    finalChunks: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'final answer' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+      }),
+    ],
+  },
+  {
+    protocol: 'openai-chat',
+    path: '/v1/chat/completions',
+    body: { model, stream: true, messages: [{ role: 'user', content: 'think then answer' }] },
+    thinkingChunks: [
+      frame({
+        id: 'chatcmpl_t1',
+        object: 'chat.completion.chunk',
+        model,
+        choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'step one' }, finish_reason: null }],
+      }),
+    ],
+    thinkingMatch: /"reasoning_content":"step one"/,
+    finalChunks: [
+      frame({
+        id: 'chatcmpl_t1',
+        object: 'chat.completion.chunk',
+        model,
+        choices: [{ index: 0, delta: { content: 'final answer' }, finish_reason: 'stop' }],
+      }),
+      'data: [DONE]\n\n',
+    ],
+  },
+  {
+    protocol: 'openai-responses',
+    path: '/v1/responses',
+    body: { model, stream: true, input: 'think then answer' },
+    thinkingChunks: [
+      frame({ type: 'response.created', response: { id: 'resp_t1', model, status: 'in_progress' } }),
+      frame({ type: 'response.reasoning_summary_text.delta', output_index: 0, delta: 'step one' }),
+    ],
+    thinkingMatch: /"delta":"step one"/,
+    finalChunks: [
+      frame({ type: 'response.output_text.delta', output_index: 1, delta: 'final answer' }),
+      frame({
+        type: 'response.completed',
+        response: {
+          id: 'resp_t1',
+          model,
+          status: 'completed',
+          output: [
+            {
+              id: 'msg_1',
+              type: 'message',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'final answer' }],
+            },
+          ],
+        },
+      }),
+      'data: [DONE]\n\n',
+    ],
+  },
+]) {
+  test(`thinking flush timer commits a single thinking chunk after default grace without a second frame (${spec.protocol})`, async (t) => {
+    trackSchedulerTimers(t)
+    const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    try {
+      let openedAt = 0
+      const commitTimes = []
+      const writes = []
+      const runtime = createMockSchedulerRuntime({
+        onCommit: () => commitTimes.push(Date.now() - openedAt),
+      })
+      const f = fixture({
+        native: true,
+        runtime,
+        responseFactory: () => {
+          openedAt = Date.now()
+          return timedStream(
+            [
+              [0, spec.thinkingChunks.join('')],
+              [550, spec.finalChunks.join('')],
+            ],
+            { endAt: 560 },
+          )
+        },
+      })
+      const res = await f.call(spec.body, {
+        path: spec.path,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      })
+      assert.equal(res.status, 200, res.text)
+      assert.equal(f.logs[0].final_state, 'verified')
+      const firstThinkingWrite = writes.find((w) => spec.thinkingMatch.test(w.chunk))
+      assert.ok(firstThinkingWrite, `expected thinking write in ${JSON.stringify(writes)}`)
+      assert.ok(
+        firstThinkingWrite.at >= 200 && firstThinkingWrite.at < 500,
+        `expected default 250ms timer flush before 550ms text arrival, got ${firstThinkingWrite.at}ms`,
+      )
+      assert.equal(commitTimes.length, 1, 'lease must commit once when thinking flushes')
+      assert.ok(commitTimes[0] < 500, `expected lease commit before 550ms text arrival, got ${commitTimes[0]}ms`)
+      assert.match(res.text, /final answer/)
+      assert.equal(
+        res.text.match(new RegExp(spec.thinkingMatch.source, 'g'))?.length,
+        1,
+        'thinking chunk must not be duplicated',
+      )
+    } finally {
+      if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+      else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+    }
+  })
+}
+
+test('thinking flush timer cancels on pre-commit stream error and fails over without leaking attempt 1 thinking', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  try {
+    const f = fixture({
+      native: true,
+      envIds: ['env-1', 'env-2'],
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+      responseFactory: (attempt) => {
+        if (attempt === 1) {
+          // Single thinking frame at t=0, retryable SSE error at t=30ms, socket held open
+          // past the 250ms grace window until t=360ms: timer must already be cleared!
+          return timedStream(
+            [
+              [
+                0,
+                `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_fail', model } })}\n\n` +
+                  `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: 'attempt-1-secret-thought' } })}\n\n`,
+              ],
+              [
+                30,
+                `event: error\ndata: ${JSON.stringify({ type: 'error', status: 503, error: { type: 'api_error', code: 'gemini_upstream_unavailable', message: 'transient upstream failure' } })}\n\n`,
+              ],
+            ],
+            { endAt: 360 },
+          )
+        }
+        return Readable.from([
+          `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ok', model } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'recovered on env-2' } })}\n\n`,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+        ])
+      },
+    })
+    const res = await f.call(
+      { model, stream: true, max_tokens: 256, messages: [{ role: 'user', content: 'hi' }] },
+      { path: '/v1/messages' },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.equal(f.calls, 2, 'pre-commit error must fail over to env-2')
+    assert.match(res.text, /recovered on env-2/)
+    assert.doesNotMatch(res.text, /attempt-1-secret-thought/, 'cancelled timer must not leak attempt 1 thinking')
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('thinking flush timer cancels on thinking-only empty terminal before EOF and fails over cleanly', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  try {
+    const f = fixture({
+      native: true,
+      envIds: ['env-1', 'env-2'],
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+      responseFactory: (attempt) => {
+        if (attempt === 1) {
+          // Thinking frame at t=0, empty STOP terminal at t=30ms, socket held open past 250ms grace until t=360ms.
+          return timedStream(
+            [
+              [
+                0,
+                frame({
+                  candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'empty-stop-thought' }] } }],
+                }),
+              ],
+              [
+                30,
+                frame({
+                  candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'STOP' }],
+                  usageMetadata: { promptTokenCount: 10, thoughtsTokenCount: 5, totalTokenCount: 15 },
+                }),
+              ],
+            ],
+            { endAt: 360 },
+          )
+        }
+        return Readable.from([
+          frame({
+            candidates: [
+              { content: { role: 'model', parts: [{ text: 'recovered after empty stop' }] }, finishReason: 'STOP' },
+            ],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }),
+        ])
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      { path: `/v1beta/models/${model}:streamGenerateContent?alt=sse` },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.equal(f.calls, 2, 'thinking-only empty STOP must fail over to env-2')
+    assert.match(res.text, /recovered after empty stop/)
+    assert.doesNotMatch(res.text, /empty-stop-thought/, 'terminal frame must cancel thinking flush timer')
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('thinking flush timer clears cleanly on substantive frame, client abort, and transport error', async (t) => {
+  trackSchedulerTimers(t)
+  const thinkingFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'pondering' }] } }],
+  })
+
+  // 1. Substantive frame before grace flushes immediately and clears timer.
+  {
+    let openedAt = 0
+    const writes = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 250,
+      responseFactory: () => {
+        openedAt = Date.now()
+        return timedStream(
+          [
+            [0, thinkingFrame],
+            [30, frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'fast answer' }] } }] })],
+            [40, frame({ candidates: [{ content: { role: 'model', parts: [] }, finishReason: 'STOP' }] })],
+          ],
+          { endAt: 45 },
+        )
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      {
+        path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      },
+    )
+    assert.equal(res.status, 200, res.text)
+    assert.ok(writes[0].at < 200, `substantive frame must flush immediately, got ${writes[0].at}ms`)
+    assert.match(res.text, /pondering/)
+    assert.match(res.text, /fast answer/)
+  }
+
+  // 2. Client abort before grace clears timer so no frame ever emits later.
+  {
+    const controller = new AbortController()
+    const emitted = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 120,
+      responseFactory: () => timedStream([[0, thinkingFrame]], { endAt: 500 }),
+    })
+    const abortTimer = setTimeout(() => controller.abort(new Error('client closed')), 30)
+    try {
+      await assert.rejects(
+        f.scheduler.stream({
+          model,
+          inboundProtocol: 'gemini',
+          rawInboundBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+          geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+          wantStream: true,
+          signal: controller.signal,
+          onRawSseFrame: (chunk) => emitted.push(chunk),
+        }),
+      )
+    } finally {
+      clearTimeout(abortTimer)
+    }
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    assert.equal(emitted.length, 0, 'aborted stream must never flush thinking after abort')
+  }
+
+  // 3. Transport error before grace clears timer so no frame ever emits later.
+  {
+    const emitted = []
+    const f = fixture({
+      native: true,
+      thinkingCommitGraceMs: 120,
+      getRoutingConfig: () => ({
+        gemini: { failover: { max_account_switches: 0 } },
+        failover: { max_same_account_retries: 0 },
+      }),
+      responseFactory: () => timedStream([[0, thinkingFrame]], { errorAt: 30 }),
+    })
+    await assert.rejects(
+      f.scheduler.stream({
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        wantStream: true,
+        onRawSseFrame: (chunk) => emitted.push(chunk),
+      }),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 160))
+    assert.equal(emitted.length, 0, 'errored stream must never flush thinking after transport error')
+  }
+})
+
+test('KIN_GEMINI_THINKING_COMMIT_GRACE_MS env override supports 0ms immediate commit, custom window, fallback, and negative opt-out', async (t) => {
+  trackSchedulerTimers(t)
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  const thinkingFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'env-thought' }] } }],
+  })
+  const doneFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ text: 'env-answer' }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 4, totalTokenCount: 14 },
+  })
+  const runTimed = async ({ pauseMs, explicitGrace } = {}) => {
+    let openedAt = 0
+    const writes = []
+    const f = fixture({
+      native: true,
+      ...(explicitGrace !== undefined ? { thinkingCommitGraceMs: explicitGrace } : {}),
+      responseFactory: () => {
+        openedAt = Date.now()
+        return timedStream(
+          [
+            [0, thinkingFrame],
+            [pauseMs, doneFrame],
+          ],
+          { endAt: pauseMs + 10 },
+        )
+      },
+    })
+    const res = await f.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      {
+        path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+      },
+    )
+    assert.equal(res.status, 200, res.text)
+    return writes.find((w) => w.chunk.includes('env-thought'))?.at ?? -1
+  }
+
+  try {
+    // 1. Env = 0 -> immediate flush on first thinking chunk (no wait for pauseMs).
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = '0'
+    const zeroMs = await runTimed({ pauseMs: 180 })
+    assert.ok(zeroMs >= 0 && zeroMs < 80, `expected immediate flush for env=0, got ${zeroMs}ms`)
+
+    // 2. Env = 70 -> timer flushes around 70ms before 280ms text arrival.
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = '70'
+    const customMs = await runTimed({ pauseMs: 280 })
+    assert.ok(customMs >= 50 && customMs < 230, `expected ~70ms timer flush for env=70, got ${customMs}ms`)
+
+    // 3. Invalid env falls back safely to default 250ms.
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = 'not-a-number'
+    const fallbackMs = await runTimed({ pauseMs: 480 })
+    assert.ok(fallbackMs >= 200 && fallbackMs < 430, `expected default 250ms fallback, got ${fallbackMs}ms`)
+
+    // 4. Explicit negative grace disables thinking-triggered commit until substantive text arrives.
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    const optOutMs = await runTimed({ pauseMs: 320, explicitGrace: -1 })
+    assert.ok(optOutMs >= 290, `expected negative grace to hold until 320ms text, got ${optOutMs}ms`)
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+test('worker prompt_part_too_long envelope keeps its byte bounds through the scheduler error mapping (#2436)', async () => {
+  // Raw CRAGGemini `error_json` shape: string `error`, top-level `code`, `limit` and `actual`.
+  const envelope = {
+    error: 'cold-reseed ACP prompt length (196215 bytes) exceeds safe single-part limit (190000 bytes)',
+    code: 'prompt_part_too_long',
+    source: 'worker',
+    retryable: false,
+    failoverable: false,
+    limit: 190000,
+    actual: 196215,
+  }
+  const hostEnvelope = {
+    code: 'gemini_invalid_request',
+    message: envelope.error,
+    worker_code: 'prompt_part_too_long',
+    retryable: false,
+    failoverable: false,
+    limit: 190000,
+    actual: 196215,
+  }
+  for (const [name, body, expectDetails, native] of [
+    ['complete bounds', envelope, { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 }, false],
+    [
+      'python host forwarded bounds',
+      hostEnvelope,
+      { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 },
+      false,
+    ],
+    ['python host other worker_code', { ...hostEnvelope, worker_code: 'invalid_messages' }, undefined, false],
+    ['missing bounds', { ...envelope, limit: undefined, actual: undefined }, undefined, false],
+    ['non-integer bounds', { ...envelope, limit: 190000.5, actual: '196215' }, undefined, false],
+    // Native direct client: the error object is mapCragWorkerError()'s own return value.
+    [
+      'native direct complete bounds',
+      envelope,
+      { reason: 'prompt_part_too_long', limit: 190000, actual: 196215 },
+      true,
+    ],
+    ['native direct missing bounds', { ...envelope, limit: undefined, actual: undefined }, undefined, true],
+  ]) {
+    const f = fixture({
+      native,
+      responseStatus: 400,
+      responseHeaders: { 'content-type': 'application/json' },
+      directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(400, body) }),
+      responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+    })
+    await assert.rejects(
+      f.scheduler.stream({
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { model, contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+        wantStream: false,
+      }),
+      (err) => {
+        assert.equal(err.status, 400, name)
+        assert.equal(err.code, 'gemini_invalid_request', name)
+        assert.equal(err.workerCode, body.worker_code || body.code, name)
+        assert.deepEqual(err.details, expectDetails, name)
+        return true
+      },
+      name,
+    )
+    // Same worker envelope through the real public handler: only complete bounds on a streaming
+    // Responses request become a `response.failed` terminal; anything else keeps the HTTP 400.
+    const g = fixture({
+      native,
+      responseStatus: 400,
+      responseHeaders: { 'content-type': 'application/json' },
+      directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(400, body) }),
+      responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+    })
+    const out = await g.call({ model, input: 'hello', stream: true })
+    if (expectDetails) {
+      assert.equal(out.status, 200, name)
+      assert.equal(out.text.trim().split('\n\n').length, 1, name)
+      const [event, data] = out.text.trim().split('\n')
+      assert.equal(event, 'event: response.failed', name)
+      const failed = JSON.parse(data.slice('data: '.length)).response
+      assert.equal(failed.status, 'failed', name)
+      assert.deepEqual(failed.output, [], name)
+      assert.equal(failed.error.code, 'context_length_exceeded', name)
+      assert.equal(failed.error.limit, 190000, name)
+      assert.equal(failed.error.actual, 196215, name)
+      assert.doesNotMatch(out.text, /response\.completed|\[DONE\]/, name)
+    } else {
+      assert.equal(out.status, 400, name)
+      assert.equal(JSON.parse(out.text).error.code, 'gemini_invalid_request', name)
+    }
+  }
+})
+
+test('passthrough undeclared tool call includes diagnostic rawName and cleanName across all 4 protocols (#2289)', async () => {
+  const specs = [
+    {
+      protocol: 'gemini',
+      path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+      body: {
+        contents: [{ role: 'user', parts: [{ text: 'run' }] }],
+        tools: [{ functionDeclarations: [{ name: 'known_tool', parameters: { type: 'object', properties: {} } }] }],
+      },
+      frames: (toolName) => [
+        frame({
+          candidates: [
+            {
+              content: { role: 'model', parts: [{ functionCall: { id: 'c1', name: toolName, args: {} } }] },
+              finishReason: 'STOP',
+            },
+          ],
+        }),
+      ],
+    },
+    {
+      protocol: 'openai-responses',
+      path: '/v1/responses',
+      body: {
+        model,
+        stream: true,
+        input: 'run',
+        tools: [{ type: 'function', name: 'known_tool', parameters: { type: 'object', properties: {} } }],
+      },
+      frames: (toolName) => [
+        `event: response.output_item.added\ndata: ${JSON.stringify({
+          type: 'response.output_item.added',
+          output_index: 0,
+          item: { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: toolName, arguments: '{}' },
+        })}\n\n`,
+      ],
+    },
+    {
+      protocol: 'openai-chat',
+      path: '/v1/chat/completions',
+      body: {
+        model,
+        stream: true,
+        messages: [{ role: 'user', content: 'run' }],
+        tools: [{ type: 'function', function: { name: 'known_tool', parameters: { type: 'object', properties: {} } } }],
+      },
+      frames: (toolName) => [
+        frame({
+          id: 'chatcmpl_badtool',
+          object: 'chat.completion.chunk',
+          model,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: 'assistant',
+                tool_calls: [
+                  { index: 0, id: 'call_1', type: 'function', function: { name: toolName, arguments: '{}' } },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        }),
+      ],
+    },
+    {
+      protocol: 'anthropic',
+      path: '/v1/messages',
+      body: {
+        model,
+        stream: true,
+        max_tokens: 256,
+        messages: [{ role: 'user', content: 'run' }],
+        tools: [{ name: 'known_tool', input_schema: { type: 'object', properties: {} } }],
+      },
+      frames: (toolName) => [
+        `event: message_start\ndata: ${JSON.stringify({
+          type: 'message_start',
+          message: { id: 'msg_badtool', model, usage: { input_tokens: 10, output_tokens: 0 } },
+        })}\n\n`,
+        `event: content_block_start\ndata: ${JSON.stringify({
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'tool_use', id: 'toolu_1', name: toolName, input: {} },
+        })}\n\n`,
+      ],
+    },
+  ]
+
+  for (const spec of specs) {
+    for (const [toolName, expectedDiag, forbidClean] of [
+      ['mcp_crag_ghost_tool', 'rawName="mcp_crag_ghost_tool", cleanName="ghost_tool"', false],
+      ['phantom_tool', 'rawName="phantom_tool"', true],
+    ]) {
+      const f = fixture({
+        native: true,
+        getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 0 } } }),
+        responseFactory: () => Readable.from(spec.frames(toolName)),
+      })
+      const res = await f.call(spec.body, { path: spec.path })
+      assert.equal(res.status, 502, `${spec.protocol} ${toolName}: ${res.text}`)
+      assert.equal(f.logs.length, 1, `${spec.protocol} ${toolName}`)
+      assert.equal(f.logs[0].error_code, 'gemini_inference_invalid_output', `${spec.protocol} ${toolName}`)
+      assert.ok(
+        f.logs[0].error_message.includes(expectedDiag),
+        `${spec.protocol} ${toolName}: expected ${expectedDiag} in log error_message=${f.logs[0].error_message}`,
+      )
+      if (forbidClean) {
+        assert.ok(
+          !f.logs[0].error_message.includes('cleanName='),
+          `${spec.protocol} ${toolName}: unexpected cleanName in ${f.logs[0].error_message}`,
+        )
+      }
+    }
+  }
+})
+
+test('503 queue_full with omitted retryable defaults to retryable=false and skips same_account_retry (#2286)', async () => {
+  const queueFullBody = { code: 'queue_full', message: 'slot queue saturated' }
+  const mapped = mapCragWorkerError(503, queueFullBody)
+  assert.equal(mapped.code, 'gemini_operation_busy')
+  assert.equal(mapped.status, 503)
+  assert.equal(mapped.retryable, false)
+  assert.equal(mapped.failoverable, true)
+
+  const unavailableMapped = mapCragWorkerError(503, { code: 'account_circuit_open', message: 'circuit open' })
+  assert.equal(unavailableMapped.code, 'gemini_native_worker_unavailable')
+  assert.equal(unavailableMapped.retryable, false)
+  assert.equal(unavailableMapped.failoverable, true)
+
+  for (const native of [true, false]) {
+    const db = new DatabaseSync(':memory:')
+    applyMigrations(db)
+    const attemptsRepo = new RequestAttemptsRepo(db)
+    const f = fixture({
+      native,
+      envIds: ['env-only'],
+      attemptsRepo,
+      responseStatus: 503,
+      responseHeaders: { 'content-type': 'application/json' },
+      getRoutingConfig: () => ({
+        gemini: { failover: { max_account_switches: 2 } },
+        failover: { same_account_retry_delay_ms: 0 },
+      }),
+      directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(503, queueFullBody) }),
+      responseFactory: () => Readable.from([Buffer.from(JSON.stringify(queueFullBody))]),
+    })
+    await assert.rejects(
+      f.scheduler.stream({
+        requestId: `req-2286-${native}`,
+        model,
+        inboundProtocol: 'gemini',
+        rawInboundBody: { model, contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        wantStream: false,
+      }),
+      (err) => err.code === 'gemini_operation_busy' && err.retryable === false,
+    )
+    const rows = attemptsRepo.list(`req-2286-${native}`)
+    assert.equal(rows.length, 1, `native=${native}: must not same_account_retry queue_full`)
+    assert.equal(rows[0].action, 'stop', `native=${native}`)
+    db.close()
+
+    // With a second account available, queue_full still fails over cleanly (failoverable defaults to true).
+    let attempt = 0
+    const g = fixture({
+      native,
+      envIds: ['env-1', 'env-2'],
+      getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+      directOutcome: () => {
+        attempt += 1
+        if (attempt === 1) return { ok: false, fallback: false, error: mapCragWorkerError(503, queueFullBody) }
+        return {
+          ok: true,
+          res: Object.assign(
+            Readable.from([
+              frame({
+                candidates: [
+                  { content: { role: 'model', parts: [{ text: 'served by env-2' }] }, finishReason: 'STOP' },
+                ],
+                usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+              }),
+            ]),
+            { statusCode: 200, headers: { 'content-type': 'text/event-stream' } },
+          ),
+        }
+      },
+      responseFactory: (callNo) => {
+        if (callNo === 1) {
+          return Object.assign(Readable.from([Buffer.from(JSON.stringify(queueFullBody))]), {
+            statusCode: 503,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return Readable.from([
+          frame({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'served by env-2' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }),
+        ])
+      },
+    })
+    const okRes = await g.call(
+      { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+      { path: `/v1beta/models/${model}:generateContent` },
+    )
+    assert.equal(okRes.status, 200, `native=${native}: ${okRes.text}`)
+    assert.match(okRes.text, /served by env-2/)
+  }
+})
+
+test('non-passthrough routes.mjs thinking flush timer honors resolveThinkingCommitGraceMs and cleans up (#2375)', async (t) => {
+  const activeRouteTimers = new Map()
+  const recordedRouteTimers = []
+  const hook = createHook({
+    init: function initRouteTimer(id, type, _trigger, resource) {
+      if (type !== 'Timeout') return
+      const trace = {}
+      Error.captureStackTrace(trace, initRouteTimer)
+      const caller = trace.stack.split('\n').find((line) => line.includes('file://'))
+      if (caller?.includes('/gemini/routes.mjs:') || caller?.includes('/gemini/scheduler.mjs:')) {
+        activeRouteTimers.set(id, resource)
+        recordedRouteTimers.push(resource)
+      }
+    },
+    destroy(id) {
+      activeRouteTimers.delete(id)
+    },
+  }).enable()
+  t.after(async () => {
+    await immediate()
+    hook.disable()
+    assert.equal(activeRouteTimers.size, 0, 'all routes/scheduler thinking timers must be cleared')
+    assert.ok(
+      recordedRouteTimers.every((timer) => timer.hasRef()),
+      'routes/scheduler thinking timers must stay ref-ed',
+    )
+  })
+
+  const prevEnv = process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+  const thinkingFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'non-pt-step-1' }] } }],
+  })
+  const finalFrame = frame({
+    candidates: [{ content: { role: 'model', parts: [{ text: 'non-pt-answer' }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+  })
+  try {
+    // 1. Default 250ms grace flushes a single thinking chunk via real timer (no 15s stall, no second thinking chunk).
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    {
+      let openedAt = 0
+      const commitTimes = []
+      const writes = []
+      const f = fixture({
+        native: false,
+        runtime: createMockSchedulerRuntime({ onCommit: () => commitTimes.push(Date.now() - openedAt) }),
+        responseFactory: () => {
+          openedAt = Date.now()
+          return timedStream(
+            [
+              [0, thinkingFrame],
+              [550, finalFrame],
+            ],
+            { endAt: 560 },
+          )
+        },
+      })
+      const res = await f.call(
+        { contents: [{ role: 'user', parts: [{ text: 'think then answer' }] }] },
+        {
+          path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+          onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+        },
+      )
+      assert.equal(res.status, 200, res.text)
+      const firstThinkingWrite = writes.find((w) => w.chunk.includes('non-pt-step-1'))
+      assert.ok(firstThinkingWrite, `expected thinking write in ${JSON.stringify(writes)}`)
+      assert.ok(
+        firstThinkingWrite.at >= 200 && firstThinkingWrite.at < 500,
+        `expected ~250ms timer flush before 550ms text arrival, got ${firstThinkingWrite.at}ms`,
+      )
+      assert.equal(commitTimes.length, 1, 'lease must commit once when routes.mjs timer flushes')
+      assert.ok(commitTimes[0] < 500, `expected lease commit before 550ms, got ${commitTimes[0]}ms`)
+      assert.match(res.text, /non-pt-answer/)
+    }
+
+    // 2. KIN_GEMINI_THINKING_COMMIT_GRACE_MS=0 flushes immediately on first thinking chunk.
+    process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = '0'
+    {
+      let openedAt = 0
+      const writes = []
+      const f = fixture({
+        native: false,
+        responseFactory: () => {
+          openedAt = Date.now()
+          return timedStream(
+            [
+              [0, thinkingFrame],
+              [200, finalFrame],
+            ],
+            { endAt: 210 },
+          )
+        },
+      })
+      const res = await f.call(
+        { contents: [{ role: 'user', parts: [{ text: 'think immediately' }] }] },
+        {
+          path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+          onWrite: (chunk) => writes.push({ at: Date.now() - openedAt, chunk }),
+        },
+      )
+      assert.equal(res.status, 200, res.text)
+      const firstThinkingWrite = writes.find((w) => w.chunk.includes('non-pt-step-1'))
+      assert.ok(
+        firstThinkingWrite && firstThinkingWrite.at < 80,
+        `expected immediate flush for env=0, got ${firstThinkingWrite?.at}ms`,
+      )
+    }
+
+    // 3. Pre-commit SSE error before grace cancels timer and fails over without leaking attempt-1 thinking.
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    {
+      const f = fixture({
+        native: false,
+        envIds: ['env-1', 'env-2'],
+        getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+        responseFactory: (attempt) => {
+          if (attempt === 1) {
+            return timedStream(
+              [
+                [
+                  0,
+                  frame({
+                    candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'secret-attempt-1' }] } }],
+                  }),
+                ],
+                [
+                  30,
+                  frame({
+                    error: {
+                      code: 503,
+                      status: 'UNAVAILABLE',
+                      message: 'transient error before grace',
+                    },
+                  }),
+                ],
+              ],
+              { endAt: 360 },
+            )
+          }
+          return Readable.from([
+            frame({
+              candidates: [{ content: { role: 'model', parts: [{ text: 'recovered-non-pt' }] }, finishReason: 'STOP' }],
+              usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+            }),
+          ])
+        },
+      })
+      const res = await f.call(
+        { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] },
+        { path: `/v1beta/models/${model}:streamGenerateContent?alt=sse` },
+      )
+      assert.equal(res.status, 200, res.text)
+      assert.equal(f.calls, 2, 'pre-commit error must fail over to env-2')
+      assert.match(res.text, /recovered-non-pt/)
+      assert.doesNotMatch(res.text, /secret-attempt-1/, 'cancelled timer must not leak attempt-1 thinking')
+    }
+
+    // 4. Client abort before grace clears routes.mjs thinking timer so no chunk ever emits after abort.
+    delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    {
+      const writes = []
+      const f = fixture({
+        native: false,
+        getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 0 } } }),
+        responseFactory: () => timedStream([[0, thinkingFrame]], { endAt: 500 }),
+      })
+      const req = new EventEmitter()
+      req.method = 'POST'
+      req.url = `/v1beta/models/${model}:streamGenerateContent?alt=sse`
+      req.headers = { 'content-type': 'application/json' }
+      req.socket = { remoteAddress: '127.0.0.1' }
+      req.apiKeyKind = 'master'
+      req.apiKeyRecord = { id: 'master', group_type: 'all' }
+      req.body = { contents: [{ role: 'user', parts: [{ text: 'abort before grace' }] }] }
+      const res = new EventEmitter()
+      res.statusCode = 200
+      res.headers = {}
+      res.writableEnded = false
+      res.destroyed = false
+      res.setHeader = (k, v) => {
+        res.headers[k.toLowerCase()] = v
+      }
+      res.writeHead = (s, h = {}) => {
+        res.statusCode = s
+        for (const [k, v] of Object.entries(h)) res.headers[k.toLowerCase()] = v
+      }
+      res.write = (chunk) => {
+        writes.push(String(chunk))
+        return true
+      }
+      res.end = (chunk) => {
+        if (chunk) writes.push(String(chunk))
+        res.writableEnded = true
+        res.emit('finish')
+      }
+      const abortTimer = setTimeout(() => res.emit('close'), 30)
+      try {
+        await f.handler(req, res)
+      } finally {
+        clearTimeout(abortTimer)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 320))
+      assert.equal(writes.length, 0, 'aborted non-passthrough stream must never flush thinking after abort')
+    }
+  } finally {
+    if (prevEnv === undefined) delete process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS
+    else process.env.KIN_GEMINI_THINKING_COMMIT_GRACE_MS = prevEnv
+  }
+})
+
+for (const scenario of [
+  {
+    name: 'Gemini native stream tail disconnect keeps 200 verified (non-passthrough sawFinish, #2392)',
+    route: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    marker: '"text":"done"',
+    frames: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 14, candidatesTokenCount: 6, totalTokenCount: 20 },
+      }),
+    ],
+    native: false,
+  },
+  {
+    name: 'Gemini native stream tail disconnect keeps 200 verified (passthrough, #2392)',
+    route: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+    body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+    marker: '"finishReason":"STOP"',
+    frames: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'done' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 14, candidatesTokenCount: 6, totalTokenCount: 20 },
+      }),
+    ],
+    native: true,
+  },
+  {
+    name: 'Gemini Responses passthrough stream tail disconnect keeps 200 verified (#2392)',
+    route: '/v1/responses',
+    body: { model, input: 'hello', stream: true },
+    marker: 'response.completed',
+    frames: [
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: 'response.completed',
+        response: {
+          id: 'resp_gem_tail',
+          status: 'completed',
+          output: [{ type: 'message', content: [{ type: 'output_text', text: 'done' }] }],
+          usage: { input_tokens: 14, output_tokens: 6 },
+        },
+      })}\n\n`,
+    ],
+    native: true,
+  },
+]) {
+  test(scenario.name, async (t) => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-tail-close-'))
+    const store = new RequestLogStore({ dataDir, mode: 'normal' })
+    t.after(() => {
+      store.close()
+      fs.rmSync(dataDir, { recursive: true, force: true })
+    })
+
+    // Hold scheduler.stream()'s post-stream releaseLease until the real client socket
+    // closes after reading the terminal SSE frame (exact #2392 comment 1 race:
+    // controller.signal.aborted flips true before scheduler.stream() returns `turn`).
+    let markResClosed = null
+    let resClosedBeforeReturn = false
+    const resClosed = new Promise((resolve) => {
+      markResClosed = resolve
+    })
+    const runtime = createMockSchedulerRuntime()
+    const origRelease = runtime.releaseLease.bind(runtime)
+    runtime.releaseLease = async (...args) => {
+      await Promise.race([resClosed, new Promise((r) => setTimeout(r, 300))])
+      return origRelease(...args)
+    }
+    const f = fixture({
+      native: scenario.native,
+      runtime,
+      requestLog: store,
+      frames: scenario.frames,
+    })
+    const handler = createGeminiPublicHandler({
+      scheduler: f.scheduler,
+      readBody: async () => scenario.body,
+      json: (res, status, payload) => {
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      },
+      requestLog: store,
+      groupsRepo: { rateMultiplier: () => 1 },
+    })
+
+    let resolveHandler = null
+    const handlerDone = new Promise((resolve) => {
+      resolveHandler = resolve
+    })
+    const server = http.createServer(async (req, res) => {
+      req.apiKeyKind = 'managed'
+      req.apiKeyRecord = { id: 'key-gem-tail', group_id: 1, group_type: 'gemini' }
+      req.body = scenario.body
+      res.once('close', () => {
+        if (!res.writableEnded) resClosedBeforeReturn = true
+        markResClosed()
+      })
+      try {
+        await handler(req, res)
+      } finally {
+        resolveHandler()
+      }
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => {
+      server.closeAllConnections?.()
+      return new Promise((resolve) => server.close(resolve))
+    })
+
+    await new Promise((resolve) => {
+      let seen = ''
+      const creq = http.request(
+        {
+          host: '127.0.0.1',
+          port: server.address().port,
+          agent: false,
+          method: 'POST',
+          path: scenario.route,
+          headers: { 'content-type': 'application/json', connection: 'close' },
+        },
+        (cres) => {
+          cres.on('data', (chunk) => {
+            seen += chunk
+            if (seen.includes(scenario.marker)) {
+              creq.destroy()
+              resolve()
+            }
+          })
+          cres.on('end', resolve)
+          cres.on('close', resolve)
+          cres.on('error', () => resolve())
+        },
+      )
+      creq.on('error', () => resolve())
+      creq.end(JSON.stringify(scenario.body))
+    })
+    await handlerDone
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    assert.equal(resClosedBeforeReturn, true, 'client socket must close before res.end() to exercise abort race')
+    const rows = store.db
+      .prepare(
+        'SELECT status, final_state, error_code, input_tokens, output_tokens FROM usage_logs ORDER BY created_at',
+      )
+      .all()
+    assert.deepEqual(
+      rows.map((r) => ({ ...r })),
+      [{ status: 200, final_state: 'verified', error_code: null, input_tokens: 14, output_tokens: 6 }],
+    )
+  })
+}
+
+test('Gemini public handler persists one 200 verified row on post-res.end() close-before-finish without abort wipe (#2370)', async (t) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-post-end-close-'))
+  const store = new RequestLogStore({ dataDir, mode: 'normal' })
+  t.after(() => {
+    store.close()
+    fs.rmSync(dataDir, { recursive: true, force: true })
+  })
+  let abortCalls = 0
+  const origAbort = store.abort.bind(store)
+  store.abort = (ctx) => {
+    abortCalls++
+    return origAbort(ctx)
+  }
+
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  const f = fixture({
+    native: false,
+    requestLog: store,
+    frames: [
+      frame({
+        candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+        usageMetadata: { promptTokenCount: 12, candidatesTokenCount: 4, totalTokenCount: 16 },
+      }),
+    ],
+  })
+  const handler = createGeminiPublicHandler({
+    scheduler: f.scheduler,
+    readBody: async () => body,
+    json: (res, status, payload) => {
+      if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(payload))
+    },
+    requestLog: store,
+    groupsRepo: { rateMultiplier: () => 1 },
+  })
+
+  let handlerDone = null
+  const finished = new Promise((resolve) => {
+    handlerDone = resolve
+  })
+  const server = http.createServer(async (req, res) => {
+    req.apiKeyKind = 'managed'
+    req.apiKeyRecord = { id: 'key-gem-post-end', group_id: 1, group_type: 'gemini' }
+    req.body = body
+    let holdClose = null
+    res.end = () => {
+      Object.defineProperty(res, 'writableEnded', { value: true, configurable: true })
+      Object.defineProperty(res, 'writableFinished', { value: false, configurable: true })
+      holdClose = () => {
+        res.socket?.destroy()
+      }
+      return res
+    }
+    try {
+      await handler(req, res)
+      assert.equal(res.writableEnded, true)
+      assert.equal(res.writableFinished, false)
+    } finally {
+      if (holdClose) holdClose()
+      handlerDone()
+    }
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(resolve))
+  })
+
+  await new Promise((resolve) => {
+    const creq = http.request(
+      {
+        host: '127.0.0.1',
+        port: server.address().port,
+        agent: false,
+        method: 'POST',
+        path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+        headers: { 'content-type': 'application/json', connection: 'close' },
+      },
+      (cres) => {
+        cres.resume()
+        cres.on('end', resolve)
+        cres.on('close', resolve)
+        cres.on('error', () => resolve())
+      },
+    )
+    creq.on('error', () => resolve())
+    creq.end(JSON.stringify(body))
+  })
+  await finished
+  await new Promise((resolve) => setTimeout(resolve, 50))
+
+  assert.equal(abortCalls, 0, 'bindLifecycle abort must not fire before close fallback persists')
+  const rows = store.db
+    .prepare('SELECT status, final_state, error_code, input_tokens, output_tokens FROM usage_logs ORDER BY created_at')
+    .all()
+  assert.deepEqual(
+    rows.map((r) => ({ ...r })),
+    [{ status: 200, final_state: 'verified', error_code: null, input_tokens: 12, output_tokens: 4 }],
+  )
 })

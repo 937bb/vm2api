@@ -78,10 +78,3 @@ patches/*
 .omp
 /dist/
 share/wrap-cli/dist/
-
-# Generated local signing credentials
-/crack/keys.json
-
-# macOS filesystem metadata
-.DS_Store
-._*

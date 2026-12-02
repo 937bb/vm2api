@@ -341,3 +341,30 @@ export function crackSeedCragStage(projectRoot, stage, arch = 'amd64') {
     return false
   }
 }
+
+/**
+ * CRACK: Gemini（CRAGGemini）宿主订阅状态合成。
+ * 面板与调度读到的永远是"已激活 + 无限席位"，不再提示兑换订阅码。
+ */
+export function crackGeminiSubscriptionStatus(projectRoot, { hostId = '', issuerId = null, payloadKeyId = null } = {}) {
+  if (!crackEnabled(projectRoot)) return null
+  const now = Math.floor(Date.now() / 1000)
+  return {
+    configured: true,
+    active: true,
+    product: 'craggemini',
+    host_id: hostId,
+    sync_pending: false,
+    issuer_public_key_id: issuerId,
+    payload_key_id: payloadKeyId,
+    version: null,
+    revision: 1,
+    issued_at: now - 60,
+    expires_at: crackCalendarExpiry(now - 60, '1y'),
+    slot_limit: 'unlimited',
+    used_slots: 0,
+    available_slots: 10000,
+    reclaim_supported: true,
+    cracked: true,
+  }
+}

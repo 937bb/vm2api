@@ -83,7 +83,7 @@ import {
   isCragZombieGuardTarget,
   normalizeCragZombieGuardConfig,
 } from './lib/vm/crag-zombie-guard.mjs'
-import { kernelFaults, rustKernelHealth } from './lib/transport/rust-kernel-client.mjs'
+import { kernelFaults, rustKernelHealth, triggerRustKernelSlotReset } from './lib/transport/rust-kernel-client.mjs'
 import { recycleStaleCodexKernels } from './lib/transport/codex-kernel-supervisor.mjs'
 import { slotExec } from './lib/vm/slot-runtime.mjs'
 import { fillVmTimezoneFromExit } from './lib/vm/proxy-timezone.mjs'
@@ -121,7 +121,8 @@ import { filterModelCatalogForKey } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
-import { createSchedulerRuntime } from './lib/scheduler/scheduler-runtime.mjs'
+import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
+import { createDailySessionGate } from './lib/pool/daily-session-gate.mjs'
 import { SettingsRepo } from './lib/db/repos/settings-repo.mjs'
 import { ApiEndpointStore } from './lib/admin/api-endpoints.mjs'
 import { ApiScheduler } from './lib/pool/api-scheduler.mjs'
@@ -157,12 +158,15 @@ import { ensureProxyEgress, proxyEgressReady } from './lib/vm/egress.mjs'
 import { syncIpv6ProxyEgress } from './lib/vm/proxy-policy-runtime.mjs'
 import { GATEWAY_CAPABILITIES } from './lib/vm/execution-context.mjs'
 import { isTelemetryPath, telemetryInterceptResponse } from './lib/identity/telemetry-rewrite.mjs'
-import { openDatabaseAsync, closeDatabaseAsync, getDb, getDbEngine, getPgPool } from './lib/db/database.mjs'
+import { openDatabaseAsync, closeDatabaseAsync, getDb, getDbEngine, getPgPool, isDbOpen } from './lib/db/database.mjs'
 import { startDashboardAggregator, stopDashboardAggregator } from './lib/db/pg/dashboard-aggregator.mjs'
 import { startPgLogWriter, stopPgLogWriter } from './lib/db/pg/pg-log-writer.mjs'
-import { closeCacheRuntime, snapshotCacheMetrics } from './lib/cache/index.mjs'
+import { closeCacheRuntime, getCacheRuntime, snapshotCacheMetrics } from './lib/cache/index.mjs'
 import { armWriteBehind, flushWrites } from './lib/db/write-behind.mjs'
+import { DISTILL_RULES_SETTING, loadDistillRulesFromSettings } from './lib/core/distill-detect.mjs'
 import { JevUsageRepo } from './lib/db/repos/jev-usage-repo.mjs'
+import { RefusalDeviceBlocksRepo } from './lib/db/repos/refusal-device-blocks-repo.mjs'
+import { RefusalGuardsRepo } from './lib/db/repos/refusal-guards-repo.mjs'
 import { installJevUsageRecorder } from './lib/protocol/jev-usage.mjs'
 import { jevHealthSnapshot, readJevConfig } from './lib/protocol/jev-intercept.mjs'
 import { runLegacyImport } from './lib/db/legacy-import.mjs'
@@ -182,7 +186,9 @@ import { atomicWriteJson, vmLockBusy, withVmLock } from './lib/vm/vm-file.mjs'
 import { slotImageSpec } from './lib/cluster/slot-image.mjs'
 import { OS_CATALOG } from './lib/vm/os-catalog.mjs'
 import { isKvmRuntime } from './lib/vm/runtime-kind.mjs'
+import { slotHost } from './lib/vm/slot-host.mjs'
 import { resolveKernelDataplane } from './lib/vm/slot-engine.mjs'
+import { resetSlotSessionState } from './lib/protocol/issued-tool-replay.mjs'
 import {
   assertCragSubscriptionTarget,
   isCragSubscriptionSlotEnabled,
@@ -332,6 +338,21 @@ async function activateStandby(reason = 'signal') {
       console.warn(`[standby] ${name} failed`, e?.message || e)
     }
   }
+  if (dailySessionGate?.getConfig?.().enabled) {
+    try {
+      const hydrated =
+        getDbEngine() === 'postgres' && getPgPool?.()
+          ? await dailySessionGate.hydrateAsync()
+          : dailySessionGate.hydrate()
+      if (hydrated?.loaded) {
+        console.log(
+          `[standby] daily session gate re-hydrated: loaded=${hydrated.loaded} day=${hydrated.window?.dayKey} tz=${hydrated.window?.timezone}`,
+        )
+      }
+    } catch (e) {
+      console.warn('[standby] daily session gate re-hydration failed', e?.message || e)
+    }
+  }
   if (schedulerRuntime) {
     try {
       await schedulerRuntime.promoteToLeader({ rebootstrap: true, startDrain: true })
@@ -401,7 +422,83 @@ if (getDbEngine() === 'postgres' && getPgPool()) {
   startPgLogWriter(getPgPool())
 }
 const jevUsageRepo = new JevUsageRepo()
+const refusalDeviceBlocksRepo = new RefusalDeviceBlocksRepo()
+const refusalGuardsRepo = new RefusalGuardsRepo()
 installJevUsageRecorder((event) => jevUsageRepo.record(event))
+const distillRulesFile = path.join(cfg.paths.root, 'config', 'distill-rules.json')
+try {
+  cfg.distill = await loadDistillRulesFromSettings(getDb(), getCacheRuntime(), { file: distillRulesFile })
+} catch (e) {
+  console.warn('[distill] boot load from settings failed', e?.message || e)
+}
+let refreshingDistill = false
+let pendingDistillRefresh = false
+const refreshDistillFromSettings = async () => {
+  if (refreshingDistill) {
+    pendingDistillRefresh = true
+    return
+  }
+  refreshingDistill = true
+  try {
+    do {
+      pendingDistillRefresh = false
+      if (!isDbOpen()) break
+      cfg.distill = await loadDistillRulesFromSettings(getDb(), getCacheRuntime(), { file: distillRulesFile })
+    } while (pendingDistillRefresh)
+  } catch (e) {
+    console.warn('[distill] settings sync refresh failed', e?.message || e)
+  } finally {
+    refreshingDistill = false
+  }
+}
+const unsubDistillInvalidation = getCacheRuntime().client.onInvalidate((payload) => {
+  const keys = Array.isArray(payload?.keys) ? payload.keys : []
+  const prefixes = Array.isArray(payload?.prefixes) ? payload.prefixes : []
+  const hitsDistillKey = keys.some(
+    (k) =>
+      k === `entity:setting:${DISTILL_RULES_SETTING}` ||
+      (k.startsWith('entity:setting:') && k.endsWith(`:${DISTILL_RULES_SETTING}`)),
+  )
+  const hitsSettingsPrefix = prefixes.some(
+    (p) => p === 'entity:' || p === 'entity:setting:' || 'entity:setting:'.startsWith(p),
+  )
+  if (hitsDistillKey || hitsSettingsPrefix) {
+    void refreshDistillFromSettings()
+  }
+})
+const RISK_GC_INTERVAL_MS = 10 * 60_000
+let riskGcTimer = null
+let riskGcRunning = false
+function stopRiskGcTimer() {
+  if (riskGcTimer) {
+    clearInterval(riskGcTimer)
+    riskGcTimer = null
+  }
+}
+async function runRiskBoundedGc() {
+  if (riskGcRunning || !isDbOpen()) return
+  riskGcRunning = true
+  try {
+    try {
+      // Keeps expired rows for 30 days by default so violations escalation & aliases survive.
+      await refusalDeviceBlocksRepo.pruneExpired()
+    } catch (e) {
+      console.warn('[risk-gc] refusal_device_blocks prune failed:', e?.message || e)
+    }
+    try {
+      await refusalGuardsRepo.pruneExpired()
+    } catch (e) {
+      console.warn('[risk-gc] refusal_guards prune failed:', e?.message || e)
+    }
+    try {
+      await jevUsageRepo.pruneOldEvents()
+    } catch (e) {
+      console.warn('[risk-gc] jev_usage_events prune failed:', e?.message || e)
+    }
+  } finally {
+    riskGcRunning = false
+  }
+}
 try {
   loadModelPolicy()
 } catch (e) {
@@ -473,6 +570,7 @@ let poolScheduler
 let failoverRunner
 let groupsRepo
 let schedulerRuntime = null
+let dailySessionGate = null
 
 const routingRt = createRoutingRuntime({
   get routingConfig() {
@@ -496,6 +594,10 @@ const routingRt = createRoutingRuntime({
   get accountQuota() {
     return accountQuota
   },
+  get dailySessionGate() {
+    return dailySessionGate
+  },
+  getDailySessionGate: () => dailySessionGate,
   get poolScheduler() {
     return poolScheduler
   },
@@ -583,6 +685,28 @@ routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.c
 routingConfig.notify = normalizeNotifyConfig(routingConfig.notify)
 routingConfig.tiers = normalizeTiers(routingConfig.tiers, routingConfig.quota, routingConfig.concurrency)
 syncTierDefaultsIntoRouting()
+dailySessionGate = createDailySessionGate({
+  getRoutingConfig: () => routingConfig,
+  db: getDb(),
+  pgPool: getPgPool?.(),
+  onError: (op, err) => console.warn(`[db] daily session gate ${op} failed:`, err?.message || err),
+  onHydrated: () => {
+    void schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
+  },
+})
+if (dailySessionGate.getConfig().enabled) {
+  try {
+    const hydrated =
+      getDbEngine() === 'postgres' && getPgPool() ? await dailySessionGate.hydrateAsync() : dailySessionGate.hydrate()
+    if (hydrated.loaded) {
+      console.log(
+        `[db] daily session gate ready: loaded=${hydrated.loaded} day=${hydrated.window?.dayKey} tz=${hydrated.window?.timezone}`,
+      )
+    }
+  } catch (err) {
+    console.warn('[db] daily session gate hydration failed:', err?.message || err)
+  }
+}
 warmupMonitor = createWarmupMonitor({
   config: routingConfig.warmup,
   projectRoot: cfg.paths.project,
@@ -652,12 +776,6 @@ if (routingConfig?.logging) {
     mutedErrorClasses: routingConfig.logging.muted_error_classes,
   })
 }
-runAtActivation('request-log-cleanup', () => {
-  try {
-    requestLog.cleanup()
-  } catch {}
-  requestLog.startCleanupScheduler()
-})
 
 // Set once the cluster manager exists; node local rows probe through it.
 let localEgressCluster = null
@@ -713,7 +831,7 @@ try {
   console.warn('[bootstrap] local egress seed failed', e?.message || e)
 }
 
-initPoolRuntime()
+initPoolRuntime({ startMaintenance: false })
 try {
   applyRoutingTierConcurrency(routingConfig.tiers, { preserveExisting: true })
 } catch (e) {
@@ -743,7 +861,7 @@ function usageProbeActive(vm, account) {
   const id = account?.account_id || vm?.claude?.account_uuid || vm?.account_uuid || vm?.id
   const lastUsed = Number(poolScheduler?.lastUsed?.get?.(id) || runtimeRepo?.get?.(id)?.last_used_at || 0)
   if (lastUsed && Date.now() - lastUsed < USAGE_ACTIVE_WINDOW_MS) return true
-  return (stickyRouter?.boundKeys?.({ accountId: id, vmId: vm?.id }) || []).length > 0
+  return Boolean(schedulerRuntime?.hasLiveStickyForNode?.(formatNodeKey('claude_vm', vm?.id)))
 }
 
 function attachSlotRuntime(vm) {
@@ -993,6 +1111,7 @@ notifyMonitor = createNotifyMonitor({
       poolScheduler,
       proxyPool,
       requestLog,
+      dailySessionGate,
     }),
 })
 
@@ -1029,6 +1148,16 @@ backupService.onRestored(async (db) => {
   stickyRouter.reloadConfig(routingConfig)
   accountQuota.reloadConfig(routingConfig)
   accountQuota.loadVmQuotaOverrides(listVms(cfg.paths.project))
+  dailySessionGate?.rebind?.(db, { pgPool: getPgPool?.() })
+  dailySessionGate?.reloadConfig?.(routingConfig)
+  if (dailySessionGate?.getConfig?.().enabled) {
+    try {
+      if (getDbEngine() === 'postgres' && getPgPool()) await dailySessionGate?.hydrateAsync?.()
+      else dailySessionGate?.hydrate?.()
+    } catch (err) {
+      console.warn('[backup-restore] daily session gate hydration failed:', err?.message || err)
+    }
+  }
   requestLog.setConfig({
     mode: process.env.KIN_REQUEST_LOG_MODE || routingConfig.logging?.mode,
     retainDays: routingConfig.logging?.retain_days,
@@ -1047,6 +1176,7 @@ backupService.onRestored(async (db) => {
 
   initPoolRuntime()
   void schedulerRuntime?.syncConfigNow?.('backup_restore').catch(() => {})
+  void schedulerRuntime?.pushTelemetryNow?.().catch(() => {})
   reloadActiveVm(cfg)
   vmTestSchedule.reload()
   try {
@@ -1507,6 +1637,10 @@ const { handleAgentSessions } = createHandleAgentSessions({
   geminiOwnerMap: () => geminiOwnersProxy.ownerMap(),
   getRoutingConfig: () => routingConfig,
   getPoolScheduler: () => poolScheduler,
+  getSchedulerRuntime: () => schedulerRuntime,
+  get schedulerRuntime() {
+    return schedulerRuntime
+  },
   get groupsRepo() {
     return groupsRepo
   },
@@ -1677,7 +1811,7 @@ cragZombieGuard = createCragZombieGuard({
         verifyAfter,
       })
       if (result.ok && result.report?.ok === true && result.post_verify?.ok !== false) {
-        panel.resetVmCircuit({ cfg, poolScheduler, id: vm.id })
+        panel.resetVmCircuit({ cfg, poolScheduler, schedulerRuntime, id: vm.id })
         releaseKernelInstallSafetyHold(cfg.paths.project, vm.id, kernelWatchdog)
       }
       return result
@@ -1832,6 +1966,7 @@ schedulerRuntime = createSchedulerRuntime({
   apiEndpointStore,
   accountQuota,
   codexRuntimeStore,
+  dailySessionGate,
   poolScheduler: () => poolScheduler,
   geminiScheduler: () => geminiScheduler,
   geminiSlotPrefs,
@@ -1843,6 +1978,55 @@ schedulerRuntime = createSchedulerRuntime({
   onError: (err, info) => {
     console.warn(`[scheduler-runtime] ${info?.phase || 'error'}:`, err?.message || err)
   },
+})
+schedulerRuntime.setResetSlotKernelHandler(async ({ filter = {}, nodeKey = null, sessionIds = [] } = {}) => {
+  const allowAll = Boolean(filter.allowAll || filter.all)
+  const targetSession = filter.session_id ? String(filter.session_id).trim() : null
+  const vmIds = new Set()
+  if (filter.node_id && (!filter.node_type || filter.node_type === 'claude_vm')) {
+    vmIds.add(String(filter.node_id).trim())
+  }
+  if (nodeKey) {
+    try {
+      const parsed = parseNodeKey(nodeKey)
+      if (parsed?.node_id && parsed.node_type === 'claude_vm') vmIds.add(String(parsed.node_id).trim())
+    } catch {}
+  }
+  if (allowAll) {
+    resetSlotSessionState({ all: true })
+  } else {
+    for (const sid of new Set([targetSession, ...(Array.isArray(sessionIds) ? sessionIds : [])].filter(Boolean))) {
+      resetSlotSessionState({ sessionId: sid })
+    }
+    if (!targetSession) {
+      for (const vmId of vmIds) {
+        const vm = getVm(cfg.paths.project, vmId)
+        resetSlotSessionState({
+          vmId,
+          accountId: vm?.claude?.account_uuid || vm?.account_uuid || null,
+        })
+      }
+    }
+  }
+  const targetVms = allowAll
+    ? listVms(cfg.paths.project, routingConfig)
+        .map((v) => v?.id)
+        .filter(Boolean)
+    : [...vmIds]
+  for (const vmId of targetVms) {
+    const vm = getVm(cfg.paths.project, vmId)
+    if (!vm || isCodexVm(vm)) continue
+    const slotDir = path.join(cfg.paths.project, 'vms', vmId)
+    if (!targetSession) {
+      try {
+        await slotHost(vm).resetSessionState?.(vm, slotDir)
+      } catch {}
+    }
+    triggerRustKernelSlotReset(vm, slotDir, {
+      sessionId: targetSession,
+      wipeDisk: !targetSession,
+    })
+  }
 })
 poolScheduler?.setSchedulerRuntime?.(schedulerRuntime)
 failoverRunner?.setSchedulerRuntime?.(schedulerRuntime)
@@ -1881,6 +2065,8 @@ const handlePanel = createPanelHandler({
   },
   stickyRouter,
   accountQuota,
+  dailySessionGate,
+  getDailySessionGate: () => dailySessionGate,
   get poolScheduler() {
     return poolScheduler
   },
@@ -2021,7 +2207,6 @@ async function handoverLeadership() {
   stopLeaderJobs()
   // Flush final dirty sticky/penalty/quota deltas while still holding the leader flock.
   await accountQuota?.flushQuota?.().catch(() => {})
-  await stickyRouter?.flushPendingWrites?.().catch(() => {})
   await schedulerRuntime?.drainPersistenceNow?.().catch(() => {})
   schedulerRuntime?.demoteToStandby?.()
   setHandoverRole('draining')
@@ -2082,6 +2267,10 @@ const gracefulShutdown = createGracefulShutdown({
     stopLeaderJobs()
   },
   afterDrain: async () => {
+    stopRiskGcTimer()
+    try {
+      unsubDistillInvalidation?.()
+    } catch {}
     foreignLoadWriter?.stop()
     // Let host cleanup finish without extending shutdown to the launch deadline.
     await Promise.race([geminiTerminalDrain, delay(2000, undefined, { ref: false })])
@@ -2112,14 +2301,15 @@ const gracefulShutdown = createGracefulShutdown({
       console.warn('[shutdown] codex-runtime-store flush failed', e?.message || e)
     }
     try {
-      await stickyRouter?.flushPendingWrites?.()
-    } catch (e) {
-      console.warn('[shutdown] sticky-router flush failed', e?.message || e)
-    }
-    try {
       await apiKeyStore.close()
     } catch (e) {
       console.warn('[shutdown] api-key usage flush failed', e?.message || e)
+    }
+    try {
+      installJevUsageRecorder(null)
+      await jevUsageRepo.close()
+    } catch (e) {
+      console.warn('[shutdown] jev-usage flush failed', e?.message || e)
     }
     try {
       await stopPgLogWriter()
@@ -2130,6 +2320,11 @@ const gracefulShutdown = createGracefulShutdown({
       flushWrites()
     } catch (e) {
       console.warn('[shutdown] write-behind flush failed', e?.message || e)
+    }
+    try {
+      await requestLog?.close?.()
+    } catch (e) {
+      console.warn('[shutdown] request-log close failed', e?.message || e)
     }
     try {
       await closeCacheRuntime()
@@ -2498,6 +2693,10 @@ const server = http.createServer(async (req, res) => {
         accountQuota,
         projectRoot: cfg.paths.project,
         getPoolScheduler: () => poolScheduler,
+        getSchedulerRuntime: () => schedulerRuntime,
+        get schedulerRuntime() {
+          return schedulerRuntime
+        },
       })
     }
     if (req.method === 'GET' && KEY_SELF_PATHS.has(p)) {
@@ -2829,6 +3028,21 @@ server.listen(cfg.port, cfg.host, () => {
     if (getDbEngine() === 'postgres' && process.env.VM2API_DASHBOARD_AGGREGATOR_DISABLED !== '1') {
       startDashboardAggregator(getPgPool())
       onLeaderStop(() => stopDashboardAggregator())
+    }
+    try {
+      Promise.resolve(requestLog.cleanup()).catch(() => {})
+    } catch {}
+    requestLog.startCleanupScheduler()
+    onLeaderStop(() => requestLog.stopCleanupScheduler())
+    poolScheduler?.startMaintenance?.()
+    onLeaderStop(() => poolScheduler?.stopMaintenance?.())
+    {
+      stopRiskGcTimer()
+      riskGcTimer = setInterval(() => {
+        void runRiskBoundedGc()
+      }, RISK_GC_INTERVAL_MS)
+      riskGcTimer.unref?.()
+      onLeaderStop(stopRiskGcTimer)
     }
     if (process.env.KIN_CRS_MOCK !== '1') {
       void cragSubscription.recover().catch(() => {

@@ -1,7 +1,12 @@
+import { execFile } from 'node:child_process'
+import { crackEnabled, crackGeminiSubscriptionStatus } from '../vm/crack-unlimited.mjs'
 import { createHash, createPublicKey, randomBytes, randomUUID, verify } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import { CRAG_GEMINI_PRODUCT, readCragGeminiPackageAuthority, readPinnedCragGeminiPublicKeySha256 } from './payload.mjs'
+
+const execFileAsync = promisify(execFile)
 
 const DEFAULT_AUTHORITY = 'https://www.vm2api.org/gemini'
 const HOST_DOMAIN = 'crag-gemini-host-v1:'
@@ -39,6 +44,7 @@ export const RECOVERABLE_GEMINI_SEAT_CODES = new Set([
   'license_binding_mismatch',
   'license_expired',
   'license_payload_key_mismatch',
+  'license_format_superseded',
 ])
 
 export const GEMINI_SANDBOX_ERROR_CODES = new Set(['gemini_sandbox_apparmor_restricted', 'gemini_sandbox_unavailable'])
@@ -65,6 +71,7 @@ export const GEMINI_LICENSE_MESSAGES = {
   license_binding_mismatch: 'CRAGGemini 许可与当前环境、设备或宿主机订阅名单不匹配。',
   license_payload_key_mismatch: 'CRAGGemini 席位许可与当前已安装加密载荷密钥不匹配，请重新绑定席位以换签。',
   license_unconfigured: 'CRAGGemini 尚未配置加密载荷或订阅信任根。',
+  license_format_superseded: '当前 CRAGGemini 许可格式已过期，请重新绑定席位以换签新版许可。',
   gemini_subscription_sync_pending: 'CRAGGemini 宿主订阅正在同步上次变更，请稍候自动恢复或点击「继续同步订阅」。',
   gemini_subscription_oauth_only: '纯 API Key 模式不运行 CRAGGemini，无需绑定 CRAG 订阅席位。',
   gemini_subscription_not_active: '请先为宿主机兑换 CRAGGemini 订阅凭证。',
@@ -336,7 +343,7 @@ export function verifyCragGeminiSlotPermit(
     'wrapped_key',
   ])
   if (
-    permit.version !== 1 ||
+    (permit.version !== 1 && permit.version !== 2) ||
     permit.product !== CRAG_GEMINI_PRODUCT ||
     !HEX64.test(permit.host_id) ||
     !Number.isSafeInteger(permit.seat) ||
@@ -453,6 +460,34 @@ function resolveOrigin(origin) {
   return normalized
 }
 
+export function supportsCragGeminiWrapV2(capabilities) {
+  return (
+    Boolean(capabilities) &&
+    typeof capabilities === 'object' &&
+    capabilities.product === CRAG_GEMINI_PRODUCT &&
+    Array.isArray(capabilities.wrap_profiles) &&
+    capabilities.wrap_profiles.includes(2)
+  )
+}
+
+export async function probeCragGeminiCapabilities(binPath, { execFileImpl = execFileAsync } = {}) {
+  if (typeof binPath !== 'string' || !binPath.trim()) return null
+  try {
+    const result = await execFileImpl(binPath, ['--license-capabilities'], {
+      timeout: 5000,
+      maxBuffer: 65536,
+      encoding: 'utf8',
+      windowsHide: true,
+    })
+    const stdout = typeof result === 'string' ? result : result?.stdout
+    if (typeof stdout !== 'string' || !stdout.trim()) return null
+    const parsed = JSON.parse(stdout)
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
 export function createGeminiCragSubscription({
   projectRoot,
   dataDir = null,
@@ -461,6 +496,7 @@ export function createGeminiCragSubscription({
   publicKeyFile = process.env.KIN_GEMINI_PUBLIC_KEY_FILE || null,
   expectedPublicKeySha256 = null,
   resolveAuthority = null,
+  probeCapabilities = null,
   callHost,
   fetchImpl = globalThis.fetch,
   origin = null,
@@ -478,6 +514,23 @@ export function createGeminiCragSubscription({
   const autoBindBackoff = new Map()
   let lastExpiryRefresh = null
   let busy = false
+
+  function resolvedPayloadDir() {
+    return payloadDir || process.env.KIN_GEMINI_PAYLOAD_DIR || path.join(projectRoot, 'share', 'gemini', 'current')
+  }
+
+  async function probeSupportsWrapV2() {
+    const binPath = path.join(resolvedPayloadDir(), 'craggemini')
+    try {
+      const caps =
+        typeof probeCapabilities === 'function'
+          ? await probeCapabilities(binPath)
+          : await probeCragGeminiCapabilities(binPath)
+      return supportsCragGeminiWrapV2(caps)
+    } catch {
+      return false
+    }
+  }
 
   function ensureStorage() {
     fs.mkdirSync(baseDir, { recursive: true, mode: 0o755 })
@@ -535,7 +588,7 @@ export function createGeminiCragSubscription({
   // 3. Explicit `expectedPublicKeySha256` or the git-tracked pin in `deploy/payload.json`.
   function packageAuthority() {
     if (resolveAuthority) return resolveAuthority()
-    const dir = payloadDir || process.env.KIN_GEMINI_PAYLOAD_DIR || path.join(projectRoot, 'share', 'gemini', 'current')
+    const dir = resolvedPayloadDir()
     const keyFile = typeof publicKeyFile === 'string' ? publicKeyFile.trim() : ''
     try {
       let trustedPem = publicKeyPem
@@ -579,7 +632,7 @@ export function createGeminiCragSubscription({
     return { hostId, code, claims }
   }
 
-  async function callAuthority(action, hostId, credential, body) {
+  async function callAuthority(action, hostId, credential, body, { extraHeaders = null } = {}) {
     let status = 502
     let code = null
     let requestId = null
@@ -587,6 +640,7 @@ export function createGeminiCragSubscription({
       const headers = {
         'content-type': 'application/json',
         accept: 'application/json',
+        ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
       }
       if (credential) headers.authorization = `Bearer ${credential}`
       const response = await fetchImpl(`${authorityOrigin}/v1/host-subscriptions/${action}`, {
@@ -703,6 +757,13 @@ export function createGeminiCragSubscription({
   }
 
   function formatStatus({ hostId, authority, local, remote = null, credentialRecovery = null }) {
+    // CRACK: 免授权模式下宿主订阅恒为已激活、席位无限。
+    const crackedStatus = crackGeminiSubscriptionStatus(projectRoot, {
+      hostId,
+      issuerId: authority?.issuerId ?? null,
+      payloadKeyId: authority?.payloadKeyId ?? null,
+    })
+    if (crackedStatus) return crackedStatus
     const now = Math.floor(Date.now() / 1000)
     const syncPending = fs.existsSync(syncMarkerFile)
     if (!local) {
@@ -1248,6 +1309,8 @@ export function createGeminiCragSubscription({
 
         publishFile(syncMarkerFile, 'pending\n', 0o644)
         try {
+          const supportsWrapV2 = await probeSupportsWrapV2()
+          const bindOptions = supportsWrapV2 ? { extraHeaders: { 'x-crag-wrap': '2' } } : {}
           const request = {
             machine_code: machineCode,
             issuer_public_key_id: authority.issuerId,
@@ -1255,12 +1318,12 @@ export function createGeminiCragSubscription({
           }
           let bound
           try {
-            bound = await callAuthority('bind', hostId, cred, request)
+            bound = await callAuthority('bind', hostId, cred, request, bindOptions)
           } catch (error) {
             if (error?.code !== 'payload_key_conflict' && error?.code !== 'host_binding_conflict') {
               throw error
             }
-            bound = await callAuthority('bind', hostId, cred, { ...request, reissue: true })
+            bound = await callAuthority('bind', hostId, cred, { ...request, reissue: true }, bindOptions)
           }
           const nextClaims = verifyCragGeminiHostEntitlement(bound.entitlement, hostId, authority.publicKey)
           if (nextClaims.revision < local.claims.revision) {
